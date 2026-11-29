@@ -67,6 +67,11 @@ async fn report(
     State(deployment): State<DeploymentImpl>,
     Json(incident): Json<ForceRefreshIncident>,
 ) -> Result<Json<ApiResponse<ForceRefreshReceipt>>, ApiError> {
+    if std::env::var("VK_FORCE_REFRESH_INVESTIGATIONS").as_deref() != Ok("1") {
+        return Err(ApiError::Forbidden(
+            "The host administrator has not enabled refresh investigations".into(),
+        ));
+    }
     if let Some(build) = incident.build.as_deref()
         && (!(7..=40).contains(&build.len()) || !build.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -146,7 +151,7 @@ async fn deliver(
         "Investigate and fix the VK condition that required the user to force-refresh. Correlate the incident time and view with connection and request logs. Verify the underlying fix.\n\nBrowser observations\n\n```json\n{}\n```\n\n{pipeline}",
         serde_json::to_string_pretty(&incident).expect("typed incident serializes")
     );
-    let (workspace_id, linked) = reserve_workspace(pool, incident.id).await?;
+    let (workspace_id, accepted, linked) = reserve_workspace(pool, incident.id).await?;
     let issue = match client.get_issue(incident.id).await {
         Ok(issue) => issue,
         Err(RemoteClientError::Http { status: 404, .. }) => {
@@ -202,6 +207,8 @@ async fn deliver(
             });
         }
         Some(existing)
+    } else if accepted {
+        None
     } else {
         let (variant, _) = resolve_variant(&config);
         let started = start_workspace_with_id(
@@ -295,13 +302,13 @@ async fn deliver(
 async fn reserve_workspace(
     pool: &sqlx::SqlitePool,
     incident_id: Uuid,
-) -> Result<(Uuid, bool), ApiError> {
+) -> Result<(Uuid, bool, bool), ApiError> {
     sqlx::query_as(
         "INSERT INTO force_refresh_launches (incident_id, workspace_id)
          SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM force_refresh_launches WHERE incident_id = ?1)
              OR (SELECT COUNT(*) FROM force_refresh_launches WHERE created_at > datetime('now', '-1 hour')) < 20
          ON CONFLICT (incident_id) DO UPDATE SET incident_id = excluded.incident_id
-         RETURNING workspace_id, linked",
+         RETURNING workspace_id, accepted, linked",
     )
     .bind(incident_id)
     .bind(Uuid::new_v4())
@@ -317,7 +324,11 @@ mod tests {
     #[tokio::test]
     async fn duplicate_deliveries_reserve_one_workspace() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query(include_str!(
+        sqlx::query("CREATE TABLE workspaces (id BLOB PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
             "../../../db/migrations/20261129000000_force_refresh_launches.sql"
         ))
         .execute(&pool)
@@ -331,6 +342,19 @@ mod tests {
         let first = first.unwrap();
         assert_eq!(retry.unwrap(), first);
         assert!(!first.1);
+        sqlx::query("INSERT INTO workspaces (id) VALUES (?)")
+            .bind(first.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM workspaces")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reserve_workspace(&pool, incident).await.unwrap(),
+            (first.0, true, false)
+        );
         sqlx::query("UPDATE force_refresh_launches SET linked = 1 WHERE incident_id = ?")
             .bind(incident)
             .execute(&pool)
@@ -338,7 +362,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             reserve_workspace(&pool, incident).await.unwrap(),
-            (first.0, true)
+            (first.0, true, true)
         );
         for _ in 1..20 {
             assert_ne!(
@@ -352,7 +376,7 @@ mod tests {
         ));
         assert_eq!(
             reserve_workspace(&pool, incident).await.unwrap(),
-            (first.0, true)
+            (first.0, true, true)
         );
     }
 }

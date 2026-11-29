@@ -47,6 +47,7 @@ function incidentId() {
 }
 
 const marker = '_vk_force_refresh';
+let offlineReloadRequested = false;
 const delivering = new Set<string>();
 const week = 7 * 24 * 60 * 60 * 1000;
 
@@ -75,7 +76,7 @@ export function installForceRefresh(
       ? pendingLogin
       : 'vk.forceRefresh.' + (userId ?? 'anonymous') + '.';
   const storage = () => (userId === undefined ? sessionStorage : localStorage);
-  let navigating = false;
+  let navigating = offlineReloadRequested;
   let retry: number | undefined;
   let disposed = false;
 
@@ -177,6 +178,7 @@ export function installForceRefresh(
               key,
               JSON.stringify({
                 ...entry,
+                attempts: entry.attempts + 1,
                 retryAfter: Date.now() + 60 * 60 * 1000,
               })
             );
@@ -231,10 +233,12 @@ export function installForceRefresh(
       toast.info(
         'Refresh queued. This view will reload when the connection returns.'
       );
-      window.addEventListener('online', reconnect, { once: true });
+      offlineReloadRequested = true;
     }
   }
   function reconnect() {
+    if (!offlineReloadRequested) return;
+    offlineReloadRequested = false;
     const url = new URL(location.href);
     url.searchParams.set(marker, incidentId());
     navigate(url);
@@ -244,7 +248,9 @@ export function installForceRefresh(
     url.searchParams.delete(marker);
     history.replaceState(history.state, '', url);
   }
+  if (navigator.onLine) reconnect();
   void drain();
+  window.addEventListener('online', reconnect);
   window.addEventListener(FORCE_REFRESH_EVENT, activate);
   window.addEventListener('online', drain);
   return () => {
