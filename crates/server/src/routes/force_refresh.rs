@@ -98,7 +98,8 @@ async fn deliver(
     let (workspace_id, accepted, linked) = reserve_workspace(pool, incident.id).await?;
     if accepted || linked {
         let issue = client.get_issue(incident.id).await?;
-        validate_issue_marker(&issue.extension_metadata, incident.id)?;
+        validate_issue_marker(&issue.extension_metadata, incident.id)
+            .map_err(ApiError::Conflict)?;
         let mut workspace_linked = linked;
         if let Some(workspace) = Workspace::find_by_id(pool, workspace_id).await? {
             if workspace.creation_status == WorkspaceCreationStatus::Failed {
@@ -203,11 +204,9 @@ async fn deliver(
         }
         Err(err) => return Err(err.into()),
     };
-    validate_issue_marker(&issue.extension_metadata, incident.id)?;
+    validate_issue_marker(&issue.extension_metadata, incident.id).map_err(ApiError::Conflict)?;
     if issue.project_id != project_id {
-        return Err(ApiError::Conflict(
-            "Refresh incident ID belongs to another issue".into(),
-        ));
+        return Err("Refresh incident ID belongs to another issue".into());
     }
     let workspace = {
         let (variant, _) = resolve_variant(&config);
@@ -298,13 +297,11 @@ async fn deliver(
     })
 }
 
-fn validate_issue_marker(metadata: &serde_json::Value, incident_id: Uuid) -> Result<(), ApiError> {
+fn validate_issue_marker(metadata: &serde_json::Value, incident_id: Uuid) -> Result<(), String> {
     if metadata.get("force_refresh_incident") == Some(&serde_json::json!(incident_id)) {
         Ok(())
     } else {
-        Err(ApiError::Conflict(
-            "Refresh incident ID belongs to another issue".into(),
-        ))
+        Err("Refresh incident ID belongs to another issue".into())
     }
 }
 
@@ -352,7 +349,7 @@ pub(crate) async fn record_setup_failure(deployment: &DeploymentImpl, workspace_
         if let Some(issue_id) = incident_id {
             let client = deployment.remote_client()?;
             let issue = client.get_issue(issue_id).await?;
-            validate_issue_marker(&issue.extension_metadata, issue_id)?;
+            validate_issue_marker(&issue.extension_metadata, issue_id).map_err(ApiError::Conflict)?;
             client.create_issue_comment(&CreateIssueCommentRequest {
                 id: Some(issue_id),
                 issue_id,
