@@ -43,7 +43,7 @@ To enable issue filing and agent launches on a trusted self-hosted instance, set
 
 The investigation uses the maintenance project and repositories in auto error remediation settings. If either setting is empty, VK looks for a unique project named **Vibe Kanban** or repository named **vibe-kanban**, respectively. You can use this command with automatic remediation switched off.
 
-If your device is offline, VK keeps the current page open and reloads when the connection returns. The browser holds up to 20 pending reports and retries each one up to five times within seven days. To bound agent launches, the service accepts up to 20 new incidents per hour. The browser retains reports above that limit for later delivery.
+If your device is offline, VK keeps the current page open and reloads when the connection returns. The browser holds up to 20 pending reports and allows five failed delivery attempts within seven days. An hourly limit defers delivery without consuming an attempt. To bound agent launches, the service accepts up to 20 new incidents per hour. The browser retains reports above that limit for later delivery.
 
 ### Workspace Actions
 

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use db::models::{
     repo::Repo,
     requests::{CreateAndStartWorkspaceRequest, LinkedIssueInfo, WorkspaceRepoInput},
-    workspace::Workspace,
+    workspace::{Workspace, WorkspaceCreationStatus, WorkspaceError},
 };
 use deployment::Deployment;
 use executors::profile::ExecutorConfig;
@@ -95,22 +95,25 @@ async fn deliver(
         .await;
     let client = deployment.remote_client()?;
     let pool = &deployment.db().pool;
-    let complete: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM force_refresh_launches WHERE incident_id = ? AND linked = 1)",
-    )
-    .bind(incident.id)
-    .fetch_one(pool)
-    .await?;
-    if complete {
-        // Read the original issue under the current remote credentials. No new
-        // launch will be made, so current routing and pipeline settings do not apply.
-        let original = client.get_issue(incident.id).await?;
+    let (workspace_id, accepted, linked) = reserve_workspace(pool, incident.id).await?;
+    if accepted || linked {
+        let issue = client.get_issue(incident.id).await?;
+        validate_issue_marker(&issue.extension_metadata, incident.id)?;
+        let mut workspace_linked = linked;
+        if let Some(workspace) = Workspace::find_by_id(pool, workspace_id).await? {
+            if workspace.creation_status == WorkspaceCreationStatus::Failed {
+                record_setup_failure(&deployment, workspace.id).await;
+            }
+            if !linked {
+                link_investigation(&deployment, workspace, issue.project_id, issue.id).await?;
+                workspace_linked = true;
+            }
+        }
         return Ok(ForceRefreshReceipt {
-            issue: original.simple_id,
-            workspace_linked: true,
+            issue: issue.simple_id,
+            workspace_linked,
         });
     }
-    let (workspace_id, accepted, linked) = reserve_workspace(pool, incident.id).await?;
     let config = deployment
         .config()
         .read()
@@ -200,31 +203,13 @@ async fn deliver(
         }
         Err(err) => return Err(err.into()),
     };
-    if issue.project_id != project_id
-        || issue.extension_metadata.get("force_refresh_incident")
-            != marker.get("force_refresh_incident")
-    {
+    validate_issue_marker(&issue.extension_metadata, incident.id)?;
+    if issue.project_id != project_id {
         return Err(ApiError::Conflict(
             "Refresh incident ID belongs to another issue".into(),
         ));
     }
-    if linked {
-        return Ok(ForceRefreshReceipt {
-            issue: issue.simple_id,
-            workspace_linked: true,
-        });
-    }
-    let workspace = if let Some(existing) = Workspace::find_by_id(pool, workspace_id).await? {
-        if existing.creation_status == db::models::workspace::WorkspaceCreationStatus::Failed {
-            return Ok(ForceRefreshReceipt {
-                issue: issue.simple_id,
-                workspace_linked: false,
-            });
-        }
-        Some(existing)
-    } else if accepted {
-        None
-    } else {
+    let workspace = {
         let (variant, _) = resolve_variant(&config);
         let started = async {
             let mut repos = Vec::with_capacity(repositories.len());
@@ -275,6 +260,13 @@ async fn deliver(
         .await;
         match started {
             Ok(result) => result.0.into_data().map(|data| data.workspace),
+            Err(ApiError::Workspace(WorkspaceError::Database(error)))
+                if error
+                    .as_database_error()
+                    .is_some_and(|err| err.message() == "force_refresh_launch_budget") =>
+            {
+                return Err(launch_budget_error());
+            }
             Err(error) if !matches!(error, ApiError::BadRequest(_) | ApiError::GitService(_)) => {
                 return Err(error);
             }
@@ -295,33 +287,7 @@ async fn deliver(
         }
     };
     let workspace_linked = if let Some(workspace) = workspace {
-        let needs_link = match client.get_workspace_by_local_id(workspace.id).await {
-            Ok(remote) if remote.issue_id == Some(issue.id) && remote.project_id == project_id => {
-                false
-            }
-            Ok(_) => {
-                return Err(ApiError::Conflict(
-                    "Workspace is already linked to another issue".into(),
-                ));
-            }
-            Err(RemoteClientError::Http { status: 404, .. }) => true,
-            Err(err) => return Err(err.into()),
-        };
-        if needs_link {
-            let _linked = links::link_workspace(
-                Extension(workspace),
-                State(deployment.clone()),
-                Json(links::LinkWorkspaceRequest {
-                    project_id,
-                    issue_id: issue.id,
-                }),
-            )
-            .await?;
-        }
-        sqlx::query("UPDATE force_refresh_launches SET linked = 1 WHERE incident_id = ?")
-            .bind(incident.id)
-            .execute(pool)
-            .await?;
+        link_investigation(&deployment, workspace, project_id, issue.id).await?;
         true
     } else {
         false
@@ -330,6 +296,79 @@ async fn deliver(
         issue: issue.simple_id,
         workspace_linked,
     })
+}
+
+fn validate_issue_marker(metadata: &serde_json::Value, incident_id: Uuid) -> Result<(), ApiError> {
+    if metadata.get("force_refresh_incident") == Some(&serde_json::json!(incident_id)) {
+        Ok(())
+    } else {
+        Err(ApiError::Conflict(
+            "Refresh incident ID belongs to another issue".into(),
+        ))
+    }
+}
+
+async fn link_investigation(
+    deployment: &DeploymentImpl,
+    workspace: Workspace,
+    project_id: Uuid,
+    issue_id: Uuid,
+) -> Result<(), ApiError> {
+    let client = deployment.remote_client()?;
+    match client.get_workspace_by_local_id(workspace.id).await {
+        Ok(remote) if remote.issue_id == Some(issue_id) && remote.project_id == project_id => {}
+        Ok(_) => {
+            return Err(ApiError::Conflict(
+                "Workspace is already linked to another issue".into(),
+            ));
+        }
+        Err(RemoteClientError::Http { status: 404, .. }) => {
+            let _ = links::link_workspace(
+                Extension(workspace),
+                State(deployment.clone()),
+                Json(links::LinkWorkspaceRequest {
+                    project_id,
+                    issue_id,
+                }),
+            )
+            .await?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    sqlx::query("UPDATE force_refresh_launches SET linked = 1 WHERE incident_id = ?")
+        .bind(issue_id)
+        .execute(&deployment.db().pool)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn record_setup_failure(deployment: &DeploymentImpl, workspace_id: Uuid) {
+    let result = async {
+        let incident_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT incident_id FROM force_refresh_launches WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&deployment.db().pool)
+                .await?;
+        if let Some(issue_id) = incident_id {
+            let client = deployment.remote_client()?;
+            let issue = client.get_issue(issue_id).await?;
+            validate_issue_marker(&issue.extension_metadata, issue_id)?;
+            client.create_issue_comment(&CreateIssueCommentRequest {
+                id: Some(issue_id),
+                issue_id,
+                message: "VK queued the refresh investigation, but workspace setup failed. Open the workspace for the setup error, then start a new workspace from this issue when the cause is resolved.".into(),
+                parent_id: None,
+            }).await?;
+        }
+        Ok::<_, ApiError>(())
+    }.await;
+    if let Err(error) = result {
+        tracing::warn!(%error, %workspace_id, "Could not record refresh investigation setup failure");
+    }
+}
+
+fn launch_budget_error() -> ApiError {
+    ApiError::TooManyRequests("Refresh investigation budget reached. Retry in one hour.".into())
 }
 
 async fn reserve_workspace(
@@ -347,26 +386,78 @@ async fn reserve_workspace(
     .bind(Uuid::new_v4())
     .fetch_optional(pool)
     .await?
-    .ok_or_else(|| ApiError::TooManyRequests("Refresh investigation budget reached. Retry in one hour.".into()))
+    .ok_or_else(launch_budget_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn duplicate_deliveries_reserve_one_workspace() {
+    async fn launch_pool() -> sqlx::SqlitePool {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::query("CREATE TABLE workspaces (id BLOB PRIMARY KEY)")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../db/migrations/20261129000000_force_refresh_launches.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        for migration in [
+            include_str!("../../../db/migrations/20261129000000_force_refresh_launches.sql"),
+            include_str!("../../../db/migrations/20261129000001_force_refresh_launch_budget.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn an_old_unaccepted_reservation_still_needs_launch_budget() {
+        let pool = launch_pool().await;
+        let incident = Uuid::new_v4();
+        let (reserved, _, _) = reserve_workspace(&pool, incident).await.unwrap();
+        sqlx::query("UPDATE force_refresh_launches SET created_at = datetime('now', '-2 hours')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for _ in 0..20 {
+            let (id, _, _) = reserve_workspace(&pool, Uuid::new_v4()).await.unwrap();
+            sqlx::query("INSERT INTO workspaces VALUES (?)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let error = sqlx::query("INSERT INTO workspaces VALUES (?)")
+            .bind(reserved)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().message(),
+            "force_refresh_launch_budget"
+        );
+        assert_eq!(
+            reserve_workspace(&pool, incident).await.unwrap(),
+            (reserved, false, false)
+        );
+
+        sqlx::query("UPDATE force_refresh_launches SET accepted_at = datetime('now', '-2 hours')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO workspaces VALUES (?)")
+            .bind(reserved)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reserve_workspace(&pool, incident).await.unwrap(),
+            (reserved, true, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_deliveries_reserve_one_workspace() {
+        let pool = launch_pool().await;
         let incident = Uuid::new_v4();
         let (first, retry) = tokio::join!(
             reserve_workspace(&pool, incident),

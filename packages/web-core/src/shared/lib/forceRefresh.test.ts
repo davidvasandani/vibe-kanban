@@ -17,6 +17,10 @@ const activate = forceRefreshAction.execute;
 let cleanup: (() => void) | undefined;
 
 beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: 'OK' })))
+  );
   vi.stubGlobal('matchMedia', () => ({ matches: false }));
   localStorage.clear();
   sessionStorage.clear();
@@ -45,7 +49,7 @@ describe('manual force refresh', () => {
     cleanup = installForceRefresh('owner', observe, navigate);
     activate();
     activate();
-    expect(navigate).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
     const url = navigate.mock.calls[0][0] as URL;
     expect(url.pathname + url.searchParams.get('filter') + url.hash).toBe(
       '/projects/boardprivate#here'
@@ -70,20 +74,39 @@ describe('manual force refresh', () => {
     ).not.toContain('private');
     expect(location.search).toBe('?filter=private');
   });
-  it('keeps the current offline shell until reconnect', () => {
-    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  it('keeps the current offline shell until reconnect', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
     const navigate = vi.fn();
     cleanup = installForceRefresh('owner', observe, navigate);
     activate();
     expect(localStorage.length).toBe(1);
     expect(navigate).not.toHaveBeenCalled();
+    online.mockReturnValue(true);
     window.dispatchEvent(new Event('online'));
-    expect(navigate).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
   });
+  it('keeps the shell when the device is online but VK is unavailable', async () => {
+    const probe = vi.mocked(fetch);
+    probe.mockRejectedValueOnce(new Error('proxy unreachable'));
+    const navigate = vi.fn();
+    cleanup = installForceRefresh('owner', observe, navigate);
+    activate();
+    await Promise.resolve();
+    expect(navigate).not.toHaveBeenCalled();
+    const key = localStorage.key(0)!;
+    const { incident } = JSON.parse(localStorage.getItem(key)!);
+    window.dispatchEvent(new Event('online'));
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
+    expect(
+      navigate.mock.calls[0][0].searchParams.get('_vk_force_refresh')
+    ).toBe(incident.id);
+  });
+
   it('retries the saved UUID after a failed request and skips damaged entries', async () => {
     const navigate = vi.fn();
     cleanup = installForceRefresh('owner', observe, navigate);
     activate();
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
     cleanup();
     localStorage.setItem('vk.forceRefresh.owner.0', '{');
     vi.mocked(reportForceRefresh).mockRejectedValueOnce(new Error('offline'));
@@ -98,9 +121,11 @@ describe('manual force refresh', () => {
   });
 
   it('delivers an incident captured while auth was loading after identity resolves', async () => {
-    cleanup = installForceRefresh(undefined, observe, vi.fn());
+    const navigate = vi.fn();
+    cleanup = installForceRefresh(undefined, observe, navigate);
     activate();
     expect(sessionStorage.length).toBe(1);
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
     cleanup();
     cleanup = installForceRefresh('owner', observe, vi.fn());
     await vi.waitFor(() => expect(reportForceRefresh).toHaveBeenCalledTimes(1));

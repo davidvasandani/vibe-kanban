@@ -47,7 +47,7 @@ function incidentId() {
 }
 
 const marker = '_vk_force_refresh';
-let offlineReloadRequested = false;
+let pendingReload: URL | undefined;
 const delivering = new Set<string>();
 const week = 7 * 24 * 60 * 60 * 1000;
 
@@ -76,7 +76,9 @@ export function installForceRefresh(
       ? pendingLogin
       : 'vk.forceRefresh.' + (userId ?? 'anonymous') + '.';
   const storage = () => (userId === undefined ? sessionStorage : localStorage);
-  let navigating = offlineReloadRequested;
+  let navigating = false;
+  let probing = false;
+  let reloadRetry: number | undefined;
   let retry: number | undefined;
   let disposed = false;
 
@@ -197,8 +199,7 @@ export function installForceRefresh(
   }
 
   function activate() {
-    if (navigating) return;
-    navigating = true;
+    if (navigating || pendingReload) return;
     const id = incidentId();
     const { serverConnected, version } = observe();
     const incident: RefreshIncident = {
@@ -231,27 +232,46 @@ export function installForceRefresh(
     }
     const url = new URL(location.href);
     url.searchParams.set(marker, id);
-    if (navigator.onLine) navigate(url);
-    else {
-      toast.info(
-        'Refresh queued. This view will reload when the connection returns.'
-      );
-      offlineReloadRequested = true;
-    }
+    pendingReload = url;
+    void reconnect();
   }
-  function reconnect() {
-    if (!offlineReloadRequested) return;
-    offlineReloadRequested = false;
-    const url = new URL(location.href);
-    url.searchParams.set(marker, incidentId());
-    navigate(url);
+
+  async function reconnect() {
+    if (!pendingReload || probing || disposed) return;
+    window.clearTimeout(reloadRetry);
+    const url = pendingReload;
+    probing = true;
+    try {
+      if (navigator.onLine) {
+        const response = await fetch('/api/health', {
+          cache: 'no-store',
+          redirect: 'error',
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (response.ok && (await response.json()).data === 'OK' && !disposed) {
+          pendingReload = undefined;
+          navigating = true;
+          navigate(url);
+          return;
+        }
+      }
+    } catch {
+      // Keep the loaded shell when the VK server or proxy is unavailable.
+    } finally {
+      probing = false;
+    }
+    if (disposed) return;
+    if (reloadRetry === undefined) {
+      toast.info('Refresh queued. This view will reload when VK is reachable.');
+    }
+    reloadRetry = window.setTimeout(reconnect, 5_000);
   }
   const url = new URL(location.href);
   if (url.searchParams.has(marker)) {
     url.searchParams.delete(marker);
     history.replaceState(history.state, '', url);
   }
-  if (navigator.onLine) reconnect();
+  void reconnect();
   void drain();
   window.addEventListener('online', reconnect);
   window.addEventListener(FORCE_REFRESH_EVENT, activate);
@@ -259,6 +279,7 @@ export function installForceRefresh(
   return () => {
     disposed = true;
     window.clearTimeout(retry);
+    window.clearTimeout(reloadRetry);
     window.removeEventListener('online', reconnect);
     window.removeEventListener('online', drain);
     window.removeEventListener(FORCE_REFRESH_EVENT, activate);

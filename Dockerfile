@@ -30,6 +30,7 @@ COPY packages/ui/ packages/ui/
 COPY packages/web-core/ packages/web-core/
 COPY shared/ shared/
 
+ARG VK_BUILD_GIT_SHA
 RUN pnpm -C packages/local-web build
 
 FROM rust:1.93-slim-bookworm AS builder

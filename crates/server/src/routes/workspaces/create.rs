@@ -295,7 +295,13 @@ async fn fail_creation_with_retry(
 ) -> Result<bool, sqlx::Error> {
     for attempt in 1..=CREATION_STATUS_WRITE_ATTEMPTS {
         match Workspace::fail_creation(&deployment.db().pool, workspace_id, message).await {
-            Ok(failed) => return Ok(failed),
+            Ok(failed) => {
+                if failed {
+                    crate::routes::force_refresh::record_setup_failure(deployment, workspace_id)
+                        .await;
+                }
+                return Ok(failed);
+            }
             Err(error) if attempt < CREATION_STATUS_WRITE_ATTEMPTS => {
                 tracing::warn!(
                     "Workspace creation {} failure-write attempt {} failed: {}",
