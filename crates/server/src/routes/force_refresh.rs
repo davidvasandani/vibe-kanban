@@ -146,6 +146,7 @@ async fn deliver(
         "Investigate and fix the VK condition that required the user to force-refresh. Correlate the incident time and view with connection and request logs. Verify the underlying fix.\n\nBrowser observations\n\n```json\n{}\n```\n\n{pipeline}",
         serde_json::to_string_pretty(&incident).expect("typed incident serializes")
     );
+    let (workspace_id, linked) = reserve_workspace(pool, incident.id).await?;
     let issue = match client.get_issue(incident.id).await {
         Ok(issue) => issue,
         Err(RemoteClientError::Http { status: 404, .. }) => {
@@ -187,7 +188,6 @@ async fn deliver(
             "Refresh incident ID belongs to another issue".into(),
         ));
     }
-    let (workspace_id, linked) = reserve_workspace(pool, incident.id).await?;
     if linked {
         return Ok(ForceRefreshReceipt {
             issue: issue.simple_id,
@@ -195,6 +195,12 @@ async fn deliver(
         });
     }
     let workspace = if let Some(existing) = Workspace::find_by_id(pool, workspace_id).await? {
+        if existing.creation_status == db::models::workspace::WorkspaceCreationStatus::Failed {
+            return Ok(ForceRefreshReceipt {
+                issue: issue.simple_id,
+                workspace_linked: false,
+            });
+        }
         Some(existing)
     } else {
         let (variant, _) = resolve_variant(&config);
@@ -249,13 +255,19 @@ async fn deliver(
         }
     };
     let workspace_linked = if let Some(workspace) = workspace {
-        let links = client.list_issue_workspaces(issue.id).await?;
-        if links.archived_count == 0
-            && !links
-                .workspaces
-                .iter()
-                .any(|w| w.local_workspace_id == Some(workspace.id))
-        {
+        let needs_link = match client.get_workspace_by_local_id(workspace.id).await {
+            Ok(remote) if remote.issue_id == Some(issue.id) && remote.project_id == project_id => {
+                false
+            }
+            Ok(_) => {
+                return Err(ApiError::Conflict(
+                    "Workspace is already linked to another issue".into(),
+                ));
+            }
+            Err(RemoteClientError::Http { status: 404, .. }) => true,
+            Err(err) => return Err(err.into()),
+        };
+        if needs_link {
             let _linked = links::link_workspace(
                 Extension(workspace),
                 State(deployment.clone()),
@@ -283,16 +295,19 @@ async fn deliver(
 async fn reserve_workspace(
     pool: &sqlx::SqlitePool,
     incident_id: Uuid,
-) -> Result<(Uuid, bool), sqlx::Error> {
+) -> Result<(Uuid, bool), ApiError> {
     sqlx::query_as(
-        "INSERT INTO force_refresh_launches (incident_id, workspace_id) VALUES (?, ?)
+        "INSERT INTO force_refresh_launches (incident_id, workspace_id)
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM force_refresh_launches WHERE incident_id = ?1)
+             OR (SELECT COUNT(*) FROM force_refresh_launches WHERE created_at > datetime('now', '-1 hour')) < 20
          ON CONFLICT (incident_id) DO UPDATE SET incident_id = excluded.incident_id
          RETURNING workspace_id, linked",
     )
     .bind(incident_id)
     .bind(Uuid::new_v4())
-    .fetch_one(pool)
-    .await
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| ApiError::TooManyRequests("Refresh investigation budget reached. Retry in one hour.".into()))
 }
 
 #[cfg(test)]
@@ -325,9 +340,19 @@ mod tests {
             reserve_workspace(&pool, incident).await.unwrap(),
             (first.0, true)
         );
-        assert_ne!(
-            reserve_workspace(&pool, Uuid::new_v4()).await.unwrap().0,
-            first.0
+        for _ in 1..20 {
+            assert_ne!(
+                reserve_workspace(&pool, Uuid::new_v4()).await.unwrap().0,
+                first.0
+            );
+        }
+        assert!(matches!(
+            reserve_workspace(&pool, Uuid::new_v4()).await,
+            Err(ApiError::TooManyRequests(_))
+        ));
+        assert_eq!(
+            reserve_workspace(&pool, incident).await.unwrap(),
+            (first.0, true)
         );
     }
 }

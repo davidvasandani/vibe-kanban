@@ -30,13 +30,14 @@ pub(crate) async fn create_workspace_record(
     deployment: &DeploymentImpl,
     name: Option<String>,
 ) -> Result<Workspace, ApiError> {
-    create_workspace_record_with_id(deployment, name, Uuid::new_v4()).await
+    create_workspace_record_with_id(deployment, name, Uuid::new_v4(), false).await
 }
 
 async fn create_workspace_record_with_id(
     deployment: &DeploymentImpl,
     name: Option<String>,
     workspace_id: Uuid,
+    queued: bool,
 ) -> Result<Workspace, ApiError> {
     let branch_label = name
         .as_deref()
@@ -47,8 +48,9 @@ async fn create_workspace_record_with_id(
         .git_branch_from_workspace(&workspace_id, branch_label)
         .await;
 
+    let mut tx = deployment.db().pool.begin().await?;
     let workspace = Workspace::create(
-        &deployment.db().pool,
+        &mut *tx,
         &CreateWorkspace {
             branch: git_branch_name,
             name: name.filter(|workspace_name| !workspace_name.is_empty()),
@@ -57,6 +59,12 @@ async fn create_workspace_record_with_id(
     )
     .await?;
 
+    if queued && !Workspace::queue_creation(&mut *tx, workspace_id).await? {
+        return Err(ApiError::Conflict(format!(
+            "Workspace creation {workspace_id} could not be queued"
+        )));
+    }
+    tx.commit().await?;
     Ok(workspace)
 }
 
@@ -589,13 +597,7 @@ pub(crate) async fn start_workspace_with_id(
         None
     };
 
-    let workspace = create_workspace_record_with_id(&deployment, name, workspace_id).await?;
-    if !Workspace::queue_creation(&deployment.db().pool, workspace.id).await? {
-        return Err(ApiError::Conflict(format!(
-            "Workspace creation {} could not be queued",
-            workspace.id
-        )));
-    }
+    let workspace = create_workspace_record_with_id(&deployment, name, workspace_id, true).await?;
     let workspace = Workspace::find_by_id(&deployment.db().pool, workspace.id)
         .await?
         .ok_or(db::models::workspace::WorkspaceError::WorkspaceNotFound)?;

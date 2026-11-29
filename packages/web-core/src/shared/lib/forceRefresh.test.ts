@@ -19,6 +19,7 @@ let cleanup: (() => void) | undefined;
 beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: false }));
   localStorage.clear();
+  sessionStorage.clear();
   history.replaceState({}, '', '/projects/board?filter=private#here');
   vi.mocked(reportForceRefresh)
     .mockReset()
@@ -94,6 +95,16 @@ describe('manual force refresh', () => {
     cleanup = installForceRefresh('owner', observe, navigate);
     await vi.waitFor(() => expect(localStorage.length).toBe(0));
     expect(reportForceRefresh).toHaveBeenLastCalledWith(original);
+  });
+
+  it('delivers an incident captured while auth was loading after identity resolves', async () => {
+    cleanup = installForceRefresh(undefined, observe, vi.fn());
+    activate();
+    expect(sessionStorage.length).toBe(1);
+    cleanup();
+    cleanup = installForceRefresh('owner', observe, vi.fn());
+    await vi.waitFor(() => expect(reportForceRefresh).toHaveBeenCalledTimes(1));
+    expect(sessionStorage.length).toBe(0);
   });
 
   it('reads only route categories and UUIDs', () => {

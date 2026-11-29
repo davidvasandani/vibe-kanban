@@ -51,7 +51,7 @@ const delivering = new Set<string>();
 const week = 7 * 24 * 60 * 60 * 1000;
 
 export function useForceRefresh(
-  userId: string | null,
+  userId: string | null | undefined,
   serverConnected: boolean,
   version: string | null
 ) {
@@ -65,29 +65,55 @@ export function useForceRefresh(
 }
 
 export function installForceRefresh(
-  userId: string | null,
+  userId: string | null | undefined,
   observe: () => { serverConnected: boolean; version: string | null },
   navigate: (url: URL) => void = (url) => location.replace(url)
 ) {
-  const prefix = 'vk.forceRefresh.' + (userId ?? 'anonymous') + '.';
+  const pendingLogin = 'vk.forceRefresh.pendingLogin.';
+  const prefix =
+    userId === undefined
+      ? pendingLogin
+      : 'vk.forceRefresh.' + (userId ?? 'anonymous') + '.';
+  const storage = () => (userId === undefined ? sessionStorage : localStorage);
   let navigating = false;
   let retry: number | undefined;
   let disposed = false;
 
   function keys() {
-    return Object.keys(localStorage)
+    return Object.keys(storage())
       .filter((key) => key.startsWith(prefix))
       .sort();
   }
 
+  function scheduleRetry() {
+    if (disposed || retry !== undefined) return;
+    retry = window.setTimeout(() => {
+      retry = undefined;
+      void drain();
+    }, 60_000);
+  }
+
   async function drain() {
-    if (disposed || !navigator.onLine) return;
+    if (disposed || userId === undefined || !navigator.onLine) return;
     try {
+      // Incidents captured before auth loaded are held only in the initiating tab.
+      for (const key of Object.keys(sessionStorage).filter((key) =>
+        key.startsWith(pendingLogin)
+      )) {
+        const raw = sessionStorage.getItem(key);
+        if (raw)
+          storage().setItem(prefix + key.slice(pendingLogin.length), raw);
+        sessionStorage.removeItem(key);
+      }
       for (const key of keys()) {
         if (disposed || delivering.has(key)) continue;
-        const raw = localStorage.getItem(key);
+        const raw = storage().getItem(key);
         if (!raw) continue;
-        let entry: { incident: RefreshIncident; attempts: number };
+        let entry: {
+          incident: RefreshIncident;
+          attempts: number;
+          retryAfter?: number;
+        };
         try {
           entry = JSON.parse(raw);
           if (
@@ -98,7 +124,7 @@ export function installForceRefresh(
             throw new Error('Invalid stored incident');
           }
         } catch {
-          localStorage.removeItem(key);
+          storage().removeItem(key);
           toast.warning('A damaged refresh report could not be delivered.');
           continue;
         }
@@ -106,20 +132,24 @@ export function installForceRefresh(
           Date.now() - Date.parse(entry.incident.captured_at) > week ||
           entry.attempts >= 5
         ) {
-          localStorage.removeItem(key);
+          storage().removeItem(key);
           toast.error(
             'The refresh investigation could not be reported. Check VK connectivity and remediation settings.'
           );
           continue;
         }
+        if (entry.retryAfter && Date.now() < entry.retryAfter) {
+          scheduleRetry();
+          continue;
+        }
         delivering.add(key);
         try {
-          localStorage.setItem(
+          storage().setItem(
             key,
             JSON.stringify({ ...entry, attempts: entry.attempts + 1 })
           );
           const receipt = await reportForceRefresh(entry.incident);
-          localStorage.removeItem(key);
+          storage().removeItem(key);
           if (receipt.workspace_linked)
             toast.success('Refresh investigation queued on ' + receipt.issue);
           else
@@ -133,7 +163,7 @@ export function installForceRefresh(
             error instanceof ApiError &&
             [400, 403, 409, 413, 422].includes(error.statusCode ?? 0)
           ) {
-            localStorage.removeItem(key);
+            storage().removeItem(key);
             toast.error(
               'Refresh report was declined. Check access and the VK maintenance project and repository settings.'
             );
@@ -142,10 +172,16 @@ export function installForceRefresh(
           toast.warning(
             'Refresh report pending. Check connectivity and the maintenance project and repository in remediation settings.'
           );
-          if (!disposed) {
-            window.clearTimeout(retry);
-            retry = window.setTimeout(drain, 60_000);
+          if (error instanceof ApiError && error.statusCode === 429) {
+            storage().setItem(
+              key,
+              JSON.stringify({
+                ...entry,
+                retryAfter: Date.now() + 60 * 60 * 1000,
+              })
+            );
           }
+          scheduleRetry();
         } finally {
           delivering.delete(key);
         }
@@ -174,12 +210,12 @@ export function installForceRefresh(
     };
     try {
       const pending = keys();
-      localStorage.setItem(
+      storage().setItem(
         prefix + incident.captured_at + '.' + id,
         JSON.stringify({ incident, attempts: 0 })
       );
       if (pending.length >= 20) {
-        localStorage.removeItem(pending[0]);
+        storage().removeItem(pending[0]);
         toast.warning('The oldest pending refresh report expired.');
       }
     } catch {
