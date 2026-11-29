@@ -7,6 +7,9 @@ import { LexicalComposer } from '@lexical/react/LexicalComposer';
 import { RichTextPlugin } from '@lexical/react/LexicalRichTextPlugin';
 import { ContentEditable } from '@lexical/react/LexicalContentEditable';
 import { LexicalErrorBoundary } from '@lexical/react/LexicalErrorBoundary';
+import { TableNode, TableRowNode, TableCellNode } from '@lexical/table';
+import { TablePlugin } from '@lexical/react/LexicalTablePlugin';
+import { TABLE_TRANSFORMER } from '@vibe/ui/lib/table-transformer';
 import { HeadingNode, QuoteNode } from '@lexical/rich-text';
 import { ListItemNode, ListNode } from '@lexical/list';
 import { CodeHighlightNode, CodeNode } from '@lexical/code';
@@ -71,6 +74,8 @@ describe('findUrlMatches', () => {
   });
 });
 
+const transformers = [TABLE_TRANSFORMER, ...TRANSFORMERS];
+
 // Mirrors WYSIWYGEditor: markdown arrives through MarkdownSyncPlugin, and the
 // auto-link plugin is mounted only while read-only.
 function Editor({
@@ -87,7 +92,11 @@ function Editor({
       initialConfig={{
         namespace: 'auto-links',
         editable: false,
+        theme: { tableScrollableWrapper: 'table-scroll' },
         nodes: [
+          TableNode,
+          TableRowNode,
+          TableCellNode,
           HeadingNode,
           QuoteNode,
           ListNode,
@@ -109,8 +118,9 @@ function Editor({
         value={markdown}
         onChange={onChange}
         editable={!readOnly}
-        transformers={TRANSFORMERS}
+        transformers={transformers}
       />
+      <TablePlugin hasHorizontalScroll />
       <RichTextPlugin
         contentEditable={<ContentEditable />}
         placeholder={null}
@@ -314,4 +324,68 @@ describe('ReadOnlyAutoLinkPlugin', () => {
       'See https://a.io/x\\_(y). Also **bold https://b.io** and `https://c.io`.\n\n- [named](https://d.io) http://localhost:3000'
     );
   });
+});
+
+it.each(['\n\nMore text', ' $10'])(
+  'preserves table focus and scroll after streaming %j',
+  async (chunk) => {
+    const markdown =
+      '| Label | Price |\n| --- | --- |\n| Pickup | $9.49 |\n| Delivery |';
+    await act(async () => root.render(<Editor markdown={markdown} />));
+
+    const wrapper = container.querySelector<HTMLDivElement>('.table-scroll')!;
+    expect(wrapper.getAttribute('tabindex')).toBe('0');
+    wrapper.focus();
+    wrapper.scrollLeft = 150;
+
+    await act(async () => root.render(<Editor markdown={markdown + chunk} />));
+
+    const replacement =
+      container.querySelector<HTMLDivElement>('.table-scroll')!;
+    expect(replacement).not.toBe(wrapper);
+    expect(document.activeElement).toBe(replacement);
+    expect(replacement.scrollLeft).toBe(150);
+
+    await act(async () =>
+      root.render(<Editor markdown={markdown + chunk} readOnly={false} />)
+    );
+    expect(replacement.hasAttribute('tabindex')).toBe(false);
+  }
+);
+
+it('does not transfer focus or scroll to a replacement table', async () => {
+  const markdown = '| Label | Price |\n| --- | --- |\n| Pickup | $9.49 |';
+  await act(async () => root.render(<Editor markdown={markdown} />));
+
+  const wrapper = container.querySelector<HTMLDivElement>('.table-scroll')!;
+  wrapper.focus();
+  wrapper.scrollLeft = 150;
+
+  await act(async () =>
+    root.render(<Editor markdown={markdown.replace('Pickup', 'Delivery')} />)
+  );
+
+  const replacement = container.querySelector<HTMLDivElement>('.table-scroll')!;
+  expect(document.activeElement).not.toBe(replacement);
+  expect(replacement.scrollLeft).toBe(0);
+});
+
+it('does not transfer focus when an incomplete table becomes prose', async () => {
+  const markdown = 'Intro\n| Label | Price |';
+  await act(async () => root.render(<Editor markdown={markdown} />));
+
+  const wrapper = container.querySelector<HTMLDivElement>('.table-scroll')!;
+  wrapper.focus();
+  wrapper.scrollLeft = 150;
+
+  await act(async () =>
+    root.render(
+      <Editor markdown={markdown + ' incomplete\n\n| New | Table |'} />
+    )
+  );
+
+  const replacement = container.querySelector<HTMLDivElement>('.table-scroll')!;
+  expect(replacement.textContent).toBe('NewTable');
+  expect(document.activeElement).not.toBe(replacement);
+  expect(replacement.scrollLeft).toBe(0);
 });
