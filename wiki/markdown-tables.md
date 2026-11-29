@@ -56,6 +56,17 @@ plain `createEditor` (no `@lexical/headless` dependency needed) and
 `[TABLE_TRANSFORMER, ...TRANSFORMERS]`. It asserts rows, cell text and
 header state, then checks that import → export → import is stable.
 
+## Narrow-pane display
+
+The shared WYSIWYG editor uses Lexical's own horizontal table wrapper. Keep
+the width floor on cells and the overflow on the wrapper so prose beside
+the table stays inside the pane. The Markdown sync plugin makes read-only
+wrappers tabbable for browsers that require explicit focus. A Markdown
+append rebuilds the table DOM, so restore offsets and focus to surviving
+table blocks after reconciliation. Do not transfer focus after a full
+Markdown replacement.
+
 ## Contributed by
 
 - vk/37ef-fix-tables
+- vk/7b9b-table-readabilit
