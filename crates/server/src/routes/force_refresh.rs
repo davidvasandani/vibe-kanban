@@ -110,6 +110,7 @@ async fn deliver(
             workspace_linked: true,
         });
     }
+    let (workspace_id, accepted, linked) = reserve_workspace(pool, incident.id).await?;
     let config = deployment
         .config()
         .read()
@@ -166,7 +167,6 @@ async fn deliver(
         "Investigate and fix the VK condition that required the user to force-refresh. Correlate the incident time and view with connection and request logs. Verify the underlying fix.\n\nBrowser observations\n\n```json\n{}\n```\n\n{pipeline}",
         serde_json::to_string_pretty(&incident).expect("typed incident serializes")
     );
-    let (workspace_id, accepted, linked) = reserve_workspace(pool, incident.id).await?;
     let issue = match client.get_issue(incident.id).await {
         Ok(issue) => issue,
         Err(RemoteClientError::Http { status: 404, .. }) => {
@@ -275,6 +275,9 @@ async fn deliver(
         .await;
         match started {
             Ok(result) => result.0.into_data().map(|data| data.workspace),
+            Err(error) if !matches!(error, ApiError::BadRequest(_) | ApiError::GitService(_)) => {
+                return Err(error);
+            }
             Err(error) => {
                 tracing::warn!(%error, issue_id = %issue.id, "Refresh investigation workspace was not accepted");
                 // The failure receipt names the issue, so the user can recover from it.

@@ -182,7 +182,6 @@ export function installForceRefresh(
               key,
               JSON.stringify({
                 ...entry,
-                attempts: entry.attempts + 1,
                 retryAfter: Date.now() + 60 * 60 * 1000,
               })
             );
