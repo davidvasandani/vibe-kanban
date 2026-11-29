@@ -113,6 +113,9 @@ describe('manual force refresh', () => {
       context_id: null,
     });
     const id = crypto.randomUUID();
+    expect(
+      refreshView('/hosts/host/projects/board/issues/issue/workspaces/' + id)
+    ).toEqual({ view: 'workspace', context_id: id });
     expect(refreshView('/workspaces/' + id)).toEqual({
       view: 'workspace',
       context_id: id,

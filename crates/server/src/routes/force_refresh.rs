@@ -211,37 +211,51 @@ async fn deliver(
         None
     } else {
         let (variant, _) = resolve_variant(&config);
-        let started = start_workspace_with_id(
-            deployment.clone(),
-            CreateAndStartWorkspaceRequest {
-                parent_session_id: None,
-                name: Some(title.into()),
-                repos: repositories
+        let started = async {
+            let mut repos = Vec::with_capacity(repositories.len());
+            for repo in repositories {
+                let branches = deployment.git().get_all_branches(&repo.path)?;
+                let target = repo
+                    .default_target_branch
+                    .as_deref()
                     .into_iter()
-                    .map(|r| WorkspaceRepoInput {
-                        repo_id: r.id,
-                        target_branch: r.default_target_branch.unwrap_or_else(|| "main".into()),
-                    })
-                    .collect(),
-                linked_issue: Some(LinkedIssueInfo {
-                    remote_project_id: project_id,
-                    issue_id: issue.id,
-                }),
-                executor_config: ExecutorConfig {
-                    executor: config.executor,
-                    variant,
-                    model_id: config.model_id,
-                    agent_id: None,
-                    reasoning_id: None,
-                    permission_policy: None,
+                    .chain(["origin/main", "origin/master"])
+                    .find_map(|name| branches.iter().find(|b| b.name == name))
+                    .or_else(|| branches.iter().find(|b| b.is_current))
+                    .or_else(|| branches.first())
+                    .ok_or("No target branch for the investigation repository")?;
+                repos.push(WorkspaceRepoInput {
+                    repo_id: repo.id,
+                    target_branch: target.name.clone(),
+                });
+            }
+            start_workspace_with_id(
+                deployment.clone(),
+                CreateAndStartWorkspaceRequest {
+                    parent_session_id: None,
+                    name: Some(title.into()),
+                    repos,
+                    linked_issue: Some(LinkedIssueInfo {
+                        remote_project_id: project_id,
+                        issue_id: issue.id,
+                    }),
+                    executor_config: ExecutorConfig {
+                        executor: config.executor,
+                        variant,
+                        model_id: config.model_id,
+                        agent_id: None,
+                        reasoning_id: None,
+                        permission_policy: None,
+                    },
+                    prompt,
+                    attachment_ids: None,
+                    run_on_coordinator: false,
+                    requested_worker_node_id: None,
                 },
-                prompt,
-                attachment_ids: None,
-                run_on_coordinator: false,
-                requested_worker_node_id: None,
-            },
-            workspace_id,
-        )
+                workspace_id,
+            )
+            .await
+        }
         .await;
         match started {
             Ok(result) => result.0.into_data().map(|data| data.workspace),

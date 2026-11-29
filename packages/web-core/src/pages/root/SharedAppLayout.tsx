@@ -97,7 +97,11 @@ export function SharedAppLayout() {
   const { hostId: routeHostId } = useParams({ strict: false });
   const navigate = useNavigate();
   const { isWorkspacesListLoading, isServerConnected } = useWorkspaceContext();
-  useForceRefresh(isLoaded ? userId : undefined, isServerConnected, appVersion);
+  useForceRefresh(
+    isLoaded ? userId : undefined,
+    isServerConnected,
+    import.meta.env.VITE_VK_BUILD_REVISION ?? null
+  );
   const showRestartBanner = shouldShowRestartBanner(
     isWorkspacesListLoading,
     isServerConnected

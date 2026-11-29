@@ -10,8 +10,8 @@ export function refreshView(
 ): Pick<RefreshIncident, 'view' | 'context_id'> {
   const parts = path.split('/');
   for (const [segment, view] of [
-    ['issues', 'issue'],
     ['workspaces', 'workspace'],
+    ['issues', 'issue'],
     ['settings', 'settings'],
     ['projects', 'project'],
   ] as const) {
