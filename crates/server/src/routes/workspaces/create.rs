@@ -30,7 +30,14 @@ pub(crate) async fn create_workspace_record(
     deployment: &DeploymentImpl,
     name: Option<String>,
 ) -> Result<Workspace, ApiError> {
-    let workspace_id = Uuid::new_v4();
+    create_workspace_record_with_id(deployment, name, Uuid::new_v4()).await
+}
+
+async fn create_workspace_record_with_id(
+    deployment: &DeploymentImpl,
+    name: Option<String>,
+    workspace_id: Uuid,
+) -> Result<Workspace, ApiError> {
     let branch_label = name
         .as_deref()
         .filter(|branch_label| !branch_label.is_empty())
@@ -510,6 +517,14 @@ pub async fn create_and_start_workspace(
     State(deployment): State<DeploymentImpl>,
     Json(payload): Json<CreateAndStartWorkspaceRequest>,
 ) -> Result<ResponseJson<ApiResponse<CreateAndStartWorkspaceResponse>>, ApiError> {
+    start_workspace_with_id(deployment, payload, Uuid::new_v4()).await
+}
+
+pub(crate) async fn start_workspace_with_id(
+    deployment: DeploymentImpl,
+    payload: CreateAndStartWorkspaceRequest,
+    workspace_id: Uuid,
+) -> Result<ResponseJson<ApiResponse<CreateAndStartWorkspaceResponse>>, ApiError> {
     let CreateAndStartWorkspaceRequest {
         parent_session_id,
         name,
@@ -574,7 +589,7 @@ pub async fn create_and_start_workspace(
         None
     };
 
-    let workspace = create_workspace_record(&deployment, name).await?;
+    let workspace = create_workspace_record_with_id(&deployment, name, workspace_id).await?;
     if !Workspace::queue_creation(&deployment.db().pool, workspace.id).await? {
         return Err(ApiError::Conflict(format!(
             "Workspace creation {} could not be queued",

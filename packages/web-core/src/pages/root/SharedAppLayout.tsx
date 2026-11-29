@@ -1,3 +1,4 @@
+import { useForceRefresh } from '@/shared/lib/forceRefresh';
 import {
   GlobalSearchDialog,
   useGlobalSearchShortcut,
@@ -81,7 +82,7 @@ export function SharedAppLayout() {
   // Whether the workspaces drawer is on screen (it auto-hides when the
   // workspace layout has no room for it); otherwise offer the hover preview.
   const isLeftSidebarShown = useUiPreferencesStore(selectIsLeftSidebarShown);
-  const { isSignedIn } = useAuth();
+  const { isSignedIn, userId } = useAuth();
   const { appVersion, deploymentTimestamp } = useUserSystem();
   const updateVersion = useAppUpdateStore((s) => s.updateVersion);
   const restartForUpdate = useAppUpdateStore((s) => s.restart);
@@ -96,6 +97,7 @@ export function SharedAppLayout() {
   const { hostId: routeHostId } = useParams({ strict: false });
   const navigate = useNavigate();
   const { isWorkspacesListLoading, isServerConnected } = useWorkspaceContext();
+  useForceRefresh(userId, isServerConnected, appVersion);
   const showRestartBanner = shouldShowRestartBanner(
     isWorkspacesListLoading,
     isServerConnected

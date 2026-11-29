@@ -2419,3 +2419,19 @@ export const workspaceWakeupsApi = {
     return handleApiResponse<boolean>(response);
   },
 };
+
+export async function reportForceRefresh(
+  incident: import('shared/types').ForceRefreshIncident
+) {
+  const response = await makeLocalApiRequest('/api/force-refresh', {
+    hostScope: 'none',
+    headers: { 'Content-Type': 'application/json' },
+    method: 'POST',
+    body: JSON.stringify(incident),
+    keepalive: true,
+    signal: AbortSignal.timeout(30_000),
+  });
+  return handleApiResponse<import('shared/types').ForceRefreshReceipt>(
+    response
+  );
+}

@@ -35,6 +35,14 @@ Access these from the root command bar page:
 | Workspaces Guide | Open the onboarding guide |
 | Settings | Open application settings |
 
+### Force Refresh
+
+In self-hosted VK, open the command bar and select **General → Force Refresh**. VK reloads your current view and files an issue to investigate the stale state. The report includes the incident time, screen type, visible record ID when available, browser build revision and connection state. After delivery, a notification identifies the issue and tells you whether VK queued a linked workspace.
+
+The investigation uses the maintenance project and repositories in auto error remediation settings. If either setting is empty, VK looks for a unique project named **Vibe Kanban** or repository named **vibe-kanban**, respectively. You can use this command with automatic remediation switched off.
+
+If your device is offline, VK keeps the current page open and reloads when the connection returns. The browser holds up to 20 pending reports and retries each one up to five times within seven days.
+
 ### Workspace Actions
 
 Manage the current workspace:

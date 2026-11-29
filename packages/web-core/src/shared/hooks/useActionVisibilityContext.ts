@@ -1,3 +1,4 @@
+import { useAppRuntime } from '@/shared/hooks/useAppRuntime';
 import { useMemo } from 'react';
 import { useParams } from '@tanstack/react-router';
 import {
@@ -39,6 +40,7 @@ interface ActionVisibilityOptions {
 export function useActionVisibilityContext(
   options?: ActionVisibilityOptions
 ): ActionVisibilityContext {
+  const appRuntime = useAppRuntime();
   const { workspace, workspaceId, isCreateMode, repos } = useWorkspaceContext();
   // Use workspace-specific panel state (pass undefined when in create mode)
   const panelState = useWorkspacePanelState(
@@ -126,6 +128,7 @@ export function useActionVisibilityContext(
       false;
 
     return {
+      appRuntime,
       layoutMode,
       rightMainPanelMode: panelState.rightMainPanelMode,
       isLeftSidebarVisible: panelState.isLeftSidebarVisible,
@@ -153,6 +156,7 @@ export function useActionVisibilityContext(
       isSignedIn,
     };
   }, [
+    appRuntime,
     layoutMode,
     panelState.rightMainPanelMode,
     panelState.isLeftSidebarVisible,

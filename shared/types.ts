@@ -84,6 +84,12 @@ export type BrowserSessionError = { "code": "CONTROL_CONFLICT", controller: Brow
 
 export type BrowserSessionWithState = { session: BrowserSession, live: BrowserSessionLiveState | null, };
 
+export type ForceRefreshView = "project" | "issue" | "workspace" | "settings" | "other";
+
+export type ForceRefreshIncident = { id: string, captured_at: string, view: ForceRefreshView, context_id: string | null, build: string | null, online: boolean, mobile: boolean, standalone: boolean, uptime_seconds: number, server_connected: boolean, local_offset_minutes: number, };
+
+export type ForceRefreshReceipt = { issue: string, workspace_linked: boolean, };
+
 export type ExecutionProcessLogSnapshot = { entries: Array<PatchType>, 
 /**
  * True only when `entries` is settled. False while the process still has

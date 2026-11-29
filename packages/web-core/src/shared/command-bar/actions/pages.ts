@@ -43,6 +43,7 @@ export const Pages: Record<StaticPageId, CommandBarPage> = {
           { type: 'action', action: Actions.ProjectsGuide },
           { type: 'action', action: Actions.ProjectSettings },
           { type: 'action', action: Actions.Settings },
+          { type: 'action', action: Actions.ForceRefresh },
         ],
       },
     ],
