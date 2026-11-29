@@ -1,3 +1,4 @@
+import { forceRefreshAction } from './forceRefreshAction';
 import { forwardRef, createElement } from 'react';
 import type { Icon, IconProps } from '@phosphor-icons/react';
 import type { ExecutorConfig, Merge, Workspace } from 'shared/types';
@@ -483,6 +484,8 @@ export const Actions = {
       ctx.appNavigation.goToWorkspaces();
     },
   } satisfies GlobalActionDefinition,
+
+  ForceRefresh: forceRefreshAction,
 
   Feedback: {
     id: 'feedback',

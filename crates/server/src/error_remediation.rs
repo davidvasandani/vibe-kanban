@@ -494,7 +494,9 @@ async fn resolve_repos(
 
 /// The configured variant when it is defined for the executor; otherwise the
 /// default variant, returning the missing name so the issue can say so.
-fn resolve_variant(config: &AutoErrorRemediationConfig) -> (Option<String>, Option<String>) {
+pub(crate) fn resolve_variant(
+    config: &AutoErrorRemediationConfig,
+) -> (Option<String>, Option<String>) {
     let Some(variant) = config
         .variant
         .as_deref()
@@ -526,7 +528,10 @@ fn resolve_variant(config: &AutoErrorRemediationConfig) -> (Option<String>, Opti
 /// Fails closed: a configured pipeline that is missing or does not parse
 /// aborts the launch before any issue or workspace exists, rather than running
 /// an unattended, merging agent without that pipeline's stages (e.g. review).
-fn compose_block(pipeline_ids: &[String], merge_stage_ids: &[String]) -> Result<String, String> {
+pub(crate) fn compose_block(
+    pipeline_ids: &[String],
+    merge_stage_ids: &[String],
+) -> Result<String, String> {
     let available = pipelines::load_pipelines(&utils::path::pipelines_dir());
     let selected = select_pipelines(&available, pipeline_ids)?;
     let enabled = remediation_stage_ids(&selected, merge_stage_ids);

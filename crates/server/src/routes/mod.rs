@@ -17,6 +17,7 @@ pub mod attachments;
 pub mod chng;
 pub mod events;
 pub mod execution_processes;
+pub mod force_refresh;
 pub mod frontend;
 pub mod github_owner_tokens;
 pub mod global_search;
@@ -70,6 +71,7 @@ pub fn router(
         .merge(tags::router(&deployment))
         .merge(oauth::router())
         .merge(organizations::router())
+        .merge(force_refresh::router())
         .merge(filesystem::router())
         .merge(repo::router())
         .merge(github_owner_tokens::router())

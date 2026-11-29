@@ -647,8 +647,8 @@ impl Workspace {
         .await
     }
 
-    pub async fn create(
-        pool: &SqlitePool,
+    pub async fn create<'e>(
+        pool: impl sqlx::SqliteExecutor<'e>,
         data: &CreateWorkspace,
         id: Uuid,
     ) -> Result<Self, WorkspaceError> {
@@ -668,8 +668,8 @@ impl Workspace {
         .await?)
     }
 
-    pub async fn queue_creation(
-        pool: &SqlitePool,
+    pub async fn queue_creation<'e>(
+        pool: impl sqlx::SqliteExecutor<'e>,
         workspace_id: Uuid,
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query!(

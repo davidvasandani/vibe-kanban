@@ -105,6 +105,7 @@ export interface ActionExecutorContext {
 
 // Context for evaluating action visibility and state conditions
 export interface ActionVisibilityContext {
+  appRuntime?: AppRuntime;
   // Layout state
   layoutMode: LayoutMode;
   rightMainPanelMode:

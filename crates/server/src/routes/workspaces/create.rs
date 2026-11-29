@@ -30,7 +30,15 @@ pub(crate) async fn create_workspace_record(
     deployment: &DeploymentImpl,
     name: Option<String>,
 ) -> Result<Workspace, ApiError> {
-    let workspace_id = Uuid::new_v4();
+    create_workspace_record_with_id(deployment, name, Uuid::new_v4(), false).await
+}
+
+async fn create_workspace_record_with_id(
+    deployment: &DeploymentImpl,
+    name: Option<String>,
+    workspace_id: Uuid,
+    queued: bool,
+) -> Result<Workspace, ApiError> {
     let branch_label = name
         .as_deref()
         .filter(|branch_label| !branch_label.is_empty())
@@ -40,8 +48,9 @@ pub(crate) async fn create_workspace_record(
         .git_branch_from_workspace(&workspace_id, branch_label)
         .await;
 
+    let mut tx = deployment.db().pool.begin().await?;
     let workspace = Workspace::create(
-        &deployment.db().pool,
+        &mut *tx,
         &CreateWorkspace {
             branch: git_branch_name,
             name: name.filter(|workspace_name| !workspace_name.is_empty()),
@@ -50,6 +59,12 @@ pub(crate) async fn create_workspace_record(
     )
     .await?;
 
+    if queued && !Workspace::queue_creation(&mut *tx, workspace_id).await? {
+        return Err(ApiError::Conflict(format!(
+            "Workspace creation {workspace_id} could not be queued"
+        )));
+    }
+    tx.commit().await?;
     Ok(workspace)
 }
 
@@ -280,7 +295,13 @@ async fn fail_creation_with_retry(
 ) -> Result<bool, sqlx::Error> {
     for attempt in 1..=CREATION_STATUS_WRITE_ATTEMPTS {
         match Workspace::fail_creation(&deployment.db().pool, workspace_id, message).await {
-            Ok(failed) => return Ok(failed),
+            Ok(failed) => {
+                if failed {
+                    crate::routes::force_refresh::record_setup_failure(deployment, workspace_id)
+                        .await;
+                }
+                return Ok(failed);
+            }
             Err(error) if attempt < CREATION_STATUS_WRITE_ATTEMPTS => {
                 tracing::warn!(
                     "Workspace creation {} failure-write attempt {} failed: {}",
@@ -510,6 +531,14 @@ pub async fn create_and_start_workspace(
     State(deployment): State<DeploymentImpl>,
     Json(payload): Json<CreateAndStartWorkspaceRequest>,
 ) -> Result<ResponseJson<ApiResponse<CreateAndStartWorkspaceResponse>>, ApiError> {
+    start_workspace_with_id(deployment, payload, Uuid::new_v4()).await
+}
+
+pub(crate) async fn start_workspace_with_id(
+    deployment: DeploymentImpl,
+    payload: CreateAndStartWorkspaceRequest,
+    workspace_id: Uuid,
+) -> Result<ResponseJson<ApiResponse<CreateAndStartWorkspaceResponse>>, ApiError> {
     let CreateAndStartWorkspaceRequest {
         parent_session_id,
         name,
@@ -574,13 +603,7 @@ pub async fn create_and_start_workspace(
         None
     };
 
-    let workspace = create_workspace_record(&deployment, name).await?;
-    if !Workspace::queue_creation(&deployment.db().pool, workspace.id).await? {
-        return Err(ApiError::Conflict(format!(
-            "Workspace creation {} could not be queued",
-            workspace.id
-        )));
-    }
+    let workspace = create_workspace_record_with_id(&deployment, name, workspace_id, true).await?;
     let workspace = Workspace::find_by_id(&deployment.db().pool, workspace.id)
         .await?
         .ok_or(db::models::workspace::WorkspaceError::WorkspaceNotFound)?;

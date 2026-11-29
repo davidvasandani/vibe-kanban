@@ -174,6 +174,13 @@ occurrence there and launches nothing.
   backend call needs `Serialize`. Add `skip_serializing_if` on the optional
   client id; ts-rs output is unchanged.
 
+## Manual refresh investigations
+
+The self-hosted command palette records a refresh incident before probing the VK health endpoint and reloading. The incident UUID doubles as the issue ID. SQLite reserves one workspace ID per incident so a lost response can be retried after navigation. The service checks the hourly launch limit when it queues the workspace, including on a retry of an old reservation.
+
+Set `VK_FORCE_REFRESH_INVESTIGATIONS=1` on the coordinator to enable investigations. If setup fails, inspect the linked workspace for the error. When startup detects interrupted setup, it also attempts to post a recovery note on the original issue.
+
 ## Contributed by
 
 - `vk/7e4f-auto-error-remed`
+- `vk/3d1c-forced-refresh-t`
