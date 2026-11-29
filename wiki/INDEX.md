@@ -336,7 +336,7 @@ contributed to it.
   so history goes over HTTP with a `complete` flag. Identical streams share
   one socket, settled turns are fetched once per scope, and hidden mobile
   panels wait for the chat (`vk/45a2-make-workspace-c`).
-- [auto-error-remediation.md](auto-error-remediation.md) — Self-spawned
+- [auto-error-remediation.md](auto-error-remediation.md) — Manual Force Refresh investigations, workspace deduplication, restart recovery and self-spawned
   agent work: trigger at `finalize_task` and hand off over a broadcast
   channel. Subscribe before boot resumes agents. Reserve guard slots before
   I/O. The durable `Auto-fix: ` recursion guard. Fail closed on missing
