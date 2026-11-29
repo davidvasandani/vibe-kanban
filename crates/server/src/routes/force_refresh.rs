@@ -94,6 +94,22 @@ async fn deliver(
         .lock()
         .await;
     let client = deployment.remote_client()?;
+    let pool = &deployment.db().pool;
+    let complete: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM force_refresh_launches WHERE incident_id = ? AND linked = 1)",
+    )
+    .bind(incident.id)
+    .fetch_one(pool)
+    .await?;
+    if complete {
+        // Read the original issue under the current remote credentials. No new
+        // launch will be made, so current routing and pipeline settings do not apply.
+        let original = client.get_issue(incident.id).await?;
+        return Ok(ForceRefreshReceipt {
+            issue: original.simple_id,
+            workspace_linked: true,
+        });
+    }
     let config = deployment
         .config()
         .read()
@@ -120,7 +136,6 @@ async fn deliver(
             }
         }
     };
-    let pool = &deployment.db().pool;
     let repositories = if config.repo_ids.is_empty() {
         let mut matches = Repo::list_all(pool)
             .await?
@@ -215,15 +230,16 @@ async fn deliver(
             let mut repos = Vec::with_capacity(repositories.len());
             for repo in repositories {
                 let branches = deployment.git().get_all_branches(&repo.path)?;
-                let target = repo
-                    .default_target_branch
-                    .as_deref()
-                    .into_iter()
-                    .chain(["origin/main", "origin/master"])
-                    .find_map(|name| branches.iter().find(|b| b.name == name))
-                    .or_else(|| branches.iter().find(|b| b.is_current))
-                    .or_else(|| branches.first())
-                    .ok_or("No target branch for the investigation repository")?;
+                let target = match repo.default_target_branch.as_deref() {
+                    Some(name) => branches
+                        .iter()
+                        .find(|branch| branch.name == name)
+                        .ok_or("The configured investigation branch does not exist")?,
+                    None => ["origin/main", "origin/master", "main", "master"]
+                        .into_iter()
+                        .find_map(|name| branches.iter().find(|branch| branch.name == name))
+                        .ok_or("Set an explicit target branch for the investigation repository")?,
+                };
                 repos.push(WorkspaceRepoInput {
                     repo_id: repo.id,
                     target_branch: target.name.clone(),

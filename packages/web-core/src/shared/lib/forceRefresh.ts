@@ -107,7 +107,11 @@ export function installForceRefresh(
         sessionStorage.removeItem(key);
       }
       for (const key of keys()) {
-        if (disposed || delivering.has(key)) continue;
+        if (disposed) return;
+        if (delivering.has(key)) {
+          scheduleRetry();
+          continue;
+        }
         const raw = storage().getItem(key);
         if (!raw) continue;
         let entry: {
