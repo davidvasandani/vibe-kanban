@@ -420,7 +420,8 @@ contributed to it.
   before `replace`, so decide from `match`, and restore the text when
   declining on import. Covers empty cells, backslash-parity splitting,
   header and divider rules, and the export normalisation that keeps tables
-  round-tripping (`vk/37ef-fix-tables`).
+  round-tripping (`vk/37ef-fix-tables`). Also covers horizontal overflow and
+  read-only focus retention during streaming (`vk/7b9b-table-readabilit`).
 - [frontend-linting.md](frontend-linting.md) — One shared ESLint rule set (`eslint.frontend.cjs`) for local-web, web-core and remote-web. Plugins resolve from the consuming package, and a tsconfig that covers tests prevents parse errors. Directive comments are banned outright, and layer boundaries forbid same-feature aliased imports. Covers the `ignoreRestSiblings` trap and patterns for fixing `exhaustive-deps` without changing when hooks fire (`vk/848f-lint-packages-we`).
 - [session-chat-history-search.md](session-chat-history-search.md) — Reading
   any part of a session's chat log through the MCP (`search_session_messages`,

@@ -1694,3 +1694,9 @@ retain on indeterminate, use a mount guard, act per entry, and log at `info!`.
 XXI governs naming the failure. XLIII and the coordinator-nfs-load
 single-flight pattern govern keeping the work off the request path. LIX's hook
 isolation still applies to the push.
+
+## Review for vk/7b9b-table-readabilit
+
+Principles II, III and IV govern this fix. Verify rendered table sizing in a
+narrow pane and reuse the shared editor so both frontends benefit. The existing
+principles cover this task.

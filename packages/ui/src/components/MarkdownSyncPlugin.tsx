@@ -5,6 +5,7 @@ import {
   $convertFromMarkdownString,
   type Transformer,
 } from '@lexical/markdown';
+import { TableNode } from '@lexical/table';
 import { $getRoot, type EditorState } from 'lexical';
 import { $hasAutoLinks, AUTO_LINK_UPDATE_TAG } from './ReadOnlyAutoLinkPlugin';
 
@@ -30,6 +31,7 @@ export function MarkdownSyncPlugin({
 }: MarkdownSyncPluginProps) {
   const [editor] = useLexicalComposerContext();
   const lastSerializedRef = useRef<string | undefined>(undefined);
+  const previousValueRef = useRef<string>();
   const prevTransformersRef = useRef(transformers);
 
   // Detect transformer changes and force re-parse
@@ -43,34 +45,114 @@ export function MarkdownSyncPlugin({
     editor.setEditable(editable);
   }, [editor, editable]);
 
+  useEffect(() => {
+    if (!editor.hasNodes([TableNode])) return;
+
+    return editor.registerMutationListener(TableNode, (mutations) => {
+      for (const key of mutations.keys()) {
+        const wrapper = editor.getElementByKey(key);
+        if (wrapper?.tagName === 'DIV') {
+          // Safari needs an explicit tab stop for keyboard scrolling.
+          if (!editable) wrapper.tabIndex = 0;
+          else wrapper.removeAttribute('tabindex');
+        }
+      }
+    });
+  }, [editor, editable]);
+
   // Handle controlled value changes (external → editor)
   useEffect(() => {
+    const previousValue = previousValueRef.current;
+    previousValueRef.current = value;
     if (value === lastSerializedRef.current) return;
 
     try {
-      editor.update(() => {
-        if (value.trim() === '') {
-          $getRoot().clear();
-        } else {
-          $convertFromMarkdownString(value, transformers);
-        }
-
-        // Only position cursor at end if editor already has focus (user is actively editing)
-        // This prevents unwanted focus when value changes externally (e.g., panel opening)
-        const rootElement = editor.getRootElement();
-        if (rootElement?.contains(document.activeElement)) {
-          const root = $getRoot();
-          const lastNode = root.getLastChild();
-          if (lastNode) {
-            lastNode.selectEnd();
+      const rootElement = editor.getRootElement();
+      const activeElement = rootElement?.ownerDocument.activeElement;
+      // Appended chunks retain the order of existing tables. A replacement
+      // document may reuse the same positions for different tables.
+      const isStreamingAppend =
+        previousValue !== undefined && value.startsWith(previousValue);
+      const scrollState: { index: number; offset: number; focused: boolean }[] =
+        [];
+      if (!editable && isStreamingAppend && rootElement) {
+        const previousLastLine = previousValue.slice(
+          previousValue.lastIndexOf('\n') + 1
+        );
+        const continuedLine = value
+          .slice(previousValue.length)
+          .split('\n', 1)[0];
+        const finalRowBecameProse =
+          previousLastLine.trimEnd().endsWith('|') &&
+          !(previousLastLine + continuedLine).trimEnd().endsWith('|');
+        for (const [index, child] of Array.from(
+          rootElement.children
+        ).entries()) {
+          if (
+            child instanceof HTMLDivElement &&
+            child.firstElementChild?.tagName === 'TABLE'
+          ) {
+            // The final table may consist solely of the row being extended.
+            if (
+              finalRowBecameProse &&
+              child === rootElement.lastElementChild &&
+              child.querySelectorAll('tr').length === 1
+            ) {
+              continue;
+            }
+            scrollState.push({
+              index,
+              offset: child.scrollLeft,
+              focused: child === activeElement,
+            });
           }
         }
-      });
+      }
+
+      editor.update(
+        () => {
+          if (value.trim() === '') {
+            $getRoot().clear();
+          } else {
+            $convertFromMarkdownString(value, transformers);
+          }
+
+          // Only position cursor at end if editor already has focus (user is actively editing)
+          // This prevents unwanted focus when value changes externally (e.g., panel opening)
+          if (editable && rootElement?.contains(document.activeElement)) {
+            const root = $getRoot();
+            const lastNode = root.getLastChild();
+            if (lastNode) {
+              lastNode.selectEnd();
+            }
+          }
+        },
+        {
+          onUpdate: () => {
+            if (scrollState.length === 0) return;
+
+            const document = rootElement?.ownerDocument;
+            scrollState.forEach(({ index, offset, focused }) => {
+              const wrapper = rootElement?.children[index];
+              if (
+                !(wrapper instanceof HTMLDivElement) ||
+                wrapper.firstElementChild?.tagName !== 'TABLE'
+              ) {
+                return;
+              }
+              if (focused && document?.activeElement === document?.body) {
+                wrapper.focus({ preventScroll: true });
+              }
+              wrapper.scrollLeft = offset;
+            });
+          },
+        }
+      );
       lastSerializedRef.current = value;
     } catch (err) {
       console.error('Failed to parse markdown', err);
     }
-  }, [editor, value, transformers]);
+  }, [editor, value, transformers, editable]);
 
   // Handle editor changes (editor → external)
   useEffect(() => {

@@ -425,8 +425,10 @@ const WYSIWYGEditor = forwardRef<WYSIWYGEditorRef, WysiwygProps>(
           code: 'block font-mono bg-secondary rounded-md px-3 py-2 my-2 whitespace-pre overflow-x-auto',
           codeHighlight: CODE_HIGHLIGHT_CLASSES,
           table: 'border-collapse my-2 w-full text-sm',
+          tableScrollableWrapper: 'max-w-full overflow-x-auto',
           tableRow: '',
-          tableCell: 'border border-low px-3 py-2 text-left align-top',
+          tableCell:
+            'min-w-32 border border-low px-3 py-2 text-left align-top [word-break:normal] [overflow-wrap:anywhere]',
           tableCellHeader:
             'bg-muted font-semibold border border-low px-3 py-2 text-left align-top',
         },
@@ -554,7 +556,7 @@ const WYSIWYGEditor = forwardRef<WYSIWYGEditorRef, WysiwygProps>(
 
                 <MarkdownShortcutPlugin transformers={allTransformers} />
                 <ListPlugin />
-                <TablePlugin />
+                <TablePlugin hasHorizontalScroll />
                 <CodeHighlightPlugin />
                 {/* Only include editing plugins when not in read-only mode */}
                 {!disabled && (
