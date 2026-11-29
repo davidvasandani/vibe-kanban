@@ -342,7 +342,7 @@ async fn link_investigation(
     Ok(())
 }
 
-pub(super) async fn record_setup_failure(deployment: &DeploymentImpl, workspace_id: Uuid) {
+pub(crate) async fn record_setup_failure(deployment: &DeploymentImpl, workspace_id: Uuid) {
     let result = async {
         let incident_id: Option<Uuid> =
             sqlx::query_scalar("SELECT incident_id FROM force_refresh_launches WHERE workspace_id = ?")

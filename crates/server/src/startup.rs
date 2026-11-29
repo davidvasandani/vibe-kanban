@@ -180,8 +180,22 @@ pub async fn initialize_deployment(
     // start new work in their sessions.
     deployment.container().reattach_worker_executions().await;
     deployment.container().recover_worker_dispatches().await;
+    let interrupted_refreshes: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT w.id FROM force_refresh_launches f JOIN workspaces w ON w.id = f.workspace_id
+         WHERE w.creation_status IN ('queued', 'running')",
+    )
+    .fetch_all(&deployment.db().pool)
+    .await?;
     let interrupted_creations =
         db::models::workspace::Workspace::fail_unfinished_creations(&deployment.db().pool).await?;
+    if !interrupted_refreshes.is_empty() {
+        let deployment = deployment.clone();
+        tokio::spawn(async move {
+            for id in interrupted_refreshes {
+                crate::routes::force_refresh::record_setup_failure(&deployment, id).await;
+            }
+        });
+    }
     if interrupted_creations > 0 {
         tracing::warn!(
             "Marked {} interrupted workspace creations as failed",
