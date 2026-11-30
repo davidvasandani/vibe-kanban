@@ -337,6 +337,13 @@ impl WorkerClient {
         for (name, value) in signed.headers() {
             ws_request.headers_mut().insert(name, value.clone());
         }
+        apply_preview_ws_protocols(
+            ws_request.headers_mut(),
+            request
+                .headers
+                .get("sec-websocket-protocol")
+                .map(String::as_str),
+        )?;
         let (stream, response) = tokio_tungstenite::connect_async(ws_request)
             .await
             .map_err(|error| WorkerClientError::WebSocket(error.to_string()))?;
@@ -571,6 +578,19 @@ fn preview_ws_query(request: &PreviewHttpRequest) -> String {
     serializer.finish()
 }
 
+fn apply_preview_ws_protocols(
+    headers: &mut tokio_tungstenite::tungstenite::http::HeaderMap,
+    protocols: Option<&str>,
+) -> Result<(), WorkerClientError> {
+    if let Some(protocols) = protocols {
+        let protocols = protocols.parse().map_err(|error| {
+            WorkerClientError::WebSocket(format!("invalid WebSocket subprotocol header: {error}"))
+        })?;
+        headers.insert("sec-websocket-protocol", protocols);
+    }
+    Ok(())
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, WorkerClientError> {
     let status = response.status();
     if status.is_success() {
@@ -740,5 +760,20 @@ mod tests {
             validate_event_batch(&batch(&[4, 6])),
             Err(WorkerClientError::ReplayGap { .. })
         ));
+    }
+
+    #[test]
+    fn preview_websocket_offers_browser_subprotocols_to_worker() {
+        let mut headers = tokio_tungstenite::tungstenite::http::HeaderMap::new();
+
+        apply_preview_ws_protocols(&mut headers, Some("vite-hmr"))
+            .expect("valid subprotocol header");
+
+        assert_eq!(
+            headers
+                .get("sec-websocket-protocol")
+                .and_then(|value| value.to_str().ok()),
+            Some("vite-hmr")
+        );
     }
 }
