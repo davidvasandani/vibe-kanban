@@ -30,5 +30,5 @@ performed together within a layer.
       `docs/knowledge-base/codex-profile-credential-isolation.md` and update
       `docs/knowledge-base/INDEX.md`, tagged `vk/ceea-codex-sweetgreen` (depends on
       T004).
-- [ ] **T006** Commit all task changes, open a pull request against `main`, wait
+- [x] **T006** Commit all task changes, open a pull request against `main`, wait
       for required checks, and merge it (depends on T005).
