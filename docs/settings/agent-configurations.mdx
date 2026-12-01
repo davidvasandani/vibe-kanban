@@ -245,7 +245,30 @@ Set environment variables in the **Environment Variables** section of the agent 
 </Frame>
 
 <Info>
-Profile environment variables override any variables already set in your shell. This means you can keep your default Anthropic credentials for normal use and create separate profiles that point to different providers — each profile is fully isolated.
+Profile environment variables override variables already set in your shell. For agents that authenticate directly from environment variables, this lets you keep default credentials for normal use and create separate profiles for other providers. A profile is not automatically a separate login store; check the agent-specific guidance below.
+</Info>
+
+### Using Separate Credentials with Codex
+
+<Warning>
+Do not enter a second OpenAI credential in a Codex profile yet. A named Codex configuration changes settings, but it does not own a separate Codex login.
+</Warning>
+
+For example, adding `OPENAI_API_KEY` to an intended work profile under **Settings → Agents → Codex → Environment Variables** does not create a separate saved Codex login. On deployments that use file-backed Codex credentials, Codex persists API-key and ChatGPT login state in `auth.json`. Clustered Vibe Kanban workers on those deployments link the machine's canonical authentication into each execution-scoped Codex home. The current integration does not guarantee which identity Codex uses for requests when both sources are present. Local installations may honour a profile-supplied `CODEX_HOME`, but pointing it at an independently managed login is not a portable profile contract and can break continuation and configuration handling.
+
+<Info>
+On a clustered deployment where the profiles are named **Personal Codex** and **Sweetgreen**, selecting **Sweetgreen** still places the canonical authentication used by **Personal Codex** in the execution's Codex home. Opening **Settings → Agents → Codex → Sweetgreen → Environment Variables** does not guarantee a separate request identity.
+</Info>
+
+To preserve your existing login:
+
+1. Leave your current personal Codex profile unchanged.
+2. Do not add `OPENAI_API_KEY` or `CODEX_HOME` to the intended second profile. If either variable is already saved there, remove its row and save the second profile. Do not change the personal profile.
+3. Do not run `codex login` to configure the second profile. The login can replace the machine's canonical authentication.
+4. Use your existing profile only for work that may run under that existing identity. Pause work that requires the second account until Vibe Kanban supports profile-specific, execution-scoped Codex authentication.
+
+<Info>
+This limitation applies to both an OpenAI API key and an interactive work ChatGPT/Codex login. Safe support requires Vibe Kanban to materialise the selected profile's authentication only inside that execution's scoped Codex home, without copying or replacing the canonical login.
 </Info>
 
 ### Using Third-Party Providers with Claude Code

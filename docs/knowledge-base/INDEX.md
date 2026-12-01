@@ -6,6 +6,7 @@ update pages (and this index) when a task ships something reusable.
 
 | Page | Summary | Contributing tasks |
 | --- | --- | --- |
+| [codex-profile-credential-isolation](codex-profile-credential-isolation.md) | Named Codex profiles are settings/environment variants, not independent login stores; environment variables do not prove saved-login or request-identity isolation, clustered workers replace profile homes and link file-backed canonical auth, while local `CODEX_HOME` behavior is not portable | `vk/ceea-codex-sweetgreen` |
 | [conversation-timestamp-provenance](conversation-timestamp-provenance.md) | Record stable live step observation times, preserve array identity and completed sidecars, exclude replay, and omit unknown step times instead of substituting process start | `vk/a22f-time-stamp-chat`, `vk/77a2-session-step-tim` |
 | [agent-facing-fail-loud-boundaries](agent-facing-fail-loud-boundaries.md) | Test typed API failures at the envelope surfaced by MCP, provide corrective messages, trace dead vendor fields through history, and enforce verified strict config at process launch | `vk/94c0-three-loose-ends` |
 | [locale-key-consistency](locale-key-consistency.md) | Trustworthy locale key-set gates: one collation for `sort` and `comm`, parse-failure preservation, placeholder identity, plural conventions, and full CI-boundary verification | `vk/94c0-three-loose-ends` |
