@@ -9,9 +9,11 @@ variants, which are public like their siblings.
 | Field | Type | Notes |
 |---|---|---|
 | `local` | normalized URL string | From `VK_OP_CONNECT_LOCAL_HOST`. |
-| `for_host` | normalized URL string | From `VK_OP_CONNECT_LOCAL_FOR_HOST`. |
+| `for_host` | normalized URL string | The ambient `OP_CONNECT_HOST` (the operator's VIP), read at resolve time. |
 
-`Option<LocalConnect>`: `None` when both are unset. Created per resolution,
+`Option<LocalConnect>`: `None` when `VK_OP_CONNECT_LOCAL_HOST` is unset or
+blank, or equals the VIP. `Err(LocalConnectConfig)` when it is set but the
+ambient `OP_CONNECT_HOST` is missing or invalid. Created per resolution,
 not stored. Never serialized or logged.
 
 ## Credentials (changed)

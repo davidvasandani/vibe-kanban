@@ -37,7 +37,7 @@
 
 ## Architecture & Approach
 
-### A. Host configuration (two non-secret variables)
+### A. Host configuration (one non-secret variable plus the ambient VIP)
 
 Read from the server process environment, the same trust source as
 `VK_SERVER_OP_CONNECT_TOKEN_FILE`. Never from organization Env Vars (FR-1).
@@ -45,28 +45,30 @@ Read from the server process environment, the same trust source as
 | Variable | Meaning |
 |---|---|
 | `VK_OP_CONNECT_LOCAL_HOST` | URL of this host's own Connect listener. Unset on the coordinator and any host without one. |
-| `VK_OP_CONNECT_LOCAL_FOR_HOST` | The VIP URL that listener replicates (`http://<vip>:8081` in the deployment). Required when the first is set. |
+| `OP_CONNECT_HOST` (ambient, already present) | The operator's VIP (`http://<vip>:8081` in the deployment). The server already pairs it with `VK_SERVER_OP_CONNECT_TOKEN_FILE`. It is the binding for the local listener. |
 
-**Why a second variable.** The spec only asks for a local address. The request
-adds a hard requirement: do not send operator or org tokens to untrusted
-endpoints. An organization may point `OP_CONNECT_HOST` at any Connect server it
-owns. The local listener belongs to the operator and serves the operator's
-vaults. Without a binding, such an org's token would be sent to the operator's
-listener. That is a token sent to an endpoint it was not issued for, and the
-listener would log a rejected credential. So the local attempt is made **only
-when the credential's own host equals `VK_OP_CONNECT_LOCAL_FOR_HOST`**. This
-is a pure string comparison on normalized URLs, so it needs no network call.
-The same rule covers the operator token, whose host is the ambient
-`OP_CONNECT_HOST`.
+**Why bind to the ambient VIP.** The request adds a hard requirement: do not
+send operator or org tokens to untrusted endpoints. An organization may point
+`OP_CONNECT_HOST` at any Connect server it owns. The local listener belongs to
+the operator and replicates the operator's VIP. Without a binding, such an
+org's token would be sent to the operator's listener, a token sent to an
+endpoint it was not issued for. So the local attempt is made **only when the
+credential's own normalized host equals the server process's ambient
+`OP_CONNECT_HOST`**. This is a pure string comparison on normalized URLs, so it
+needs no network call. The same rule covers the operator token, whose host is
+that ambient value. A second variable naming the VIP would only duplicate a
+value the process already has and could drift from it, so none is added.
 
 ### B. Parse once, fail loud (new pure function)
 
 `LocalConnect::from_env(env: impl Fn(&str) -> Option<String>)`. It follows the
 `server_credentials_from` pattern (line 284), so tests inject the environment.
 
-- Both unset (or blank): `Ok(None)`. No local attempt, no log (FR-4, FR-14).
-- Only one set, or either unparseable: configuration error naming the variable.
-  It never echoes the value. This is a new `EnvironmentSecretError` variant
+- `VK_OP_CONNECT_LOCAL_HOST` unset or blank: `Ok(None)`. No local attempt, no
+  log (FR-4, FR-14). The ambient `OP_CONNECT_HOST` is not inspected.
+- Local set but ambient `OP_CONNECT_HOST` missing, blank or unparseable, or
+  local unparseable: configuration error naming the variable. It never echoes
+  the value. This is a new `EnvironmentSecretError` variant
   (`LocalConnectConfig { variable }`), mapped to `BadRequest` like its
   siblings in `crates/server/src/error.rs:198`. A half-configured host must
   not quietly fall back to sending tokens somewhere unintended.
@@ -76,8 +78,8 @@ The same rule covers the operator token, whose host is the ambient
   - no userinfo, query or fragment;
   - the host is not an unspecified address (`0.0.0.0`, `::`).
 - Normalization: lowercase scheme and host, drop the default port and trailing
-  slash. It is applied to both variables and to the credential's host before
-  comparison.
+  slash. It is applied to the local address, the ambient VIP and the
+  credential's host before comparison.
 - If local equals the VIP after normalization, `from_env` returns a value that
   produces no local attempt (FR-14).
 
@@ -97,7 +99,7 @@ Endpoint { host: String, kind: Local | Vip }
 `[Local?, Vip]`. Local is included only when:
 
 1. a local address is configured, and
-2. the normalized credential host equals `LOCAL_FOR_HOST`, and
+2. the normalized credential host equals the ambient `OP_CONNECT_HOST`, and
 3. it differs from the credential host (so no duplicate, FR-11/FR-14).
 
 The existing literal-pair validation (`IncompleteConnect`, `usable_literal`)
@@ -159,14 +161,14 @@ existing outcome for an overrun, and it is documented, not changed.
 
 | Risk | Control |
 |---|---|
-| Org token sent to the operator's listener | Local attempt only when the credential's host equals `LOCAL_FOR_HOST` (A, C). |
+| Org token sent to the operator's listener | Local attempt only when the credential's host equals the ambient `OP_CONNECT_HOST` (A, C). |
 | Operator token sent to an org-chosen host | Unchanged: `server_credentials` pairs the file token with the ambient `OP_CONNECT_HOST`, never with org Env Vars. |
 | Local address taken from org input | Read only from the process environment; `OP_CONNECT_HOST` stays the org's (FR-1, FR-2). |
 | Another host's listener contacted | Each host reads only its own variable. No discovery. No code on workers. |
 | Worker re-derives the endpoint | No resolver call is added on workers. A test asserts the resolver's only callers are the existing ones (see Test plan). |
 | Token reaches logs, errors or argv | New messages carry names and categories only. `read_command` is reused as is. A capture test checks it. |
 | Token forwarded after redirect or alternate identity | None added. The token is never substituted. A missing or invalid org token fails exactly as before (FR-8). |
-| Half-configured host | `from_env` errors; it does not guess. |
+| Half-configured host (local set, no ambient VIP) | `from_env` errors; it does not guess. |
 | Service account tried while a Connect endpoint was never attempted | It still waits for every attempted endpoint. A binding mismatch skips the local attempt only; the VIP attempt still happens. |
 
 ### G. Nix deployment (homelab, to confirm)
@@ -175,14 +177,13 @@ Done in the `homelab` repository, not here. Steps:
 
 1. Find the VK service module and the option that already supplies
    `OP_CONNECT_HOST` (the VIP, `http://<vip>:8081`) and
-   `VK_SERVER_OP_CONNECT_TOKEN_FILE`. Reuse the same option for
-   `VK_OP_CONNECT_LOCAL_FOR_HOST`, so the two cannot drift.
+   `VK_SERVER_OP_CONNECT_TOKEN_FILE`. That ambient value is the binding; no
+   second VIP variable is needed.
 2. Add one per-host option, default `null`, for the node-local listener URL.
    It comes from the host's own configuration (the Connect module's listen
    address and port), not a literal.
-3. When non-null, set `VK_OP_CONNECT_LOCAL_HOST` and
-   `VK_OP_CONNECT_LOCAL_FOR_HOST` in the service environment. When null, set
-   neither. The coordinator and listener-less hosts stay null.
+3. When non-null, set `VK_OP_CONNECT_LOCAL_HOST` in the service environment.
+   When null, set nothing. The coordinator and listener-less hosts stay null.
 4. Add a Nix `assertions` entry: local set requires the VIP option set and
    different from it.
 5. No token in the unit environment or the Nix store. The token stays in the
@@ -198,8 +199,9 @@ Done in the `homelab` repository, not here. Steps:
   suppression, the case with no local address, the binding rule, and the new
   two-endpoint error row.
 - `docs/settings/projects-repositories.mdx` (lines 221-229, server credential
-  table): add the two variables, noting they are host configuration and not
-  secrets.
+  table): add `VK_OP_CONNECT_LOCAL_HOST`, noting it is host configuration and
+  not a secret, and that it applies only to credentials whose host is the
+  ambient `OP_CONNECT_HOST`.
 
 ## Test plan (constitution II)
 
@@ -217,10 +219,10 @@ host, so order and counts are assertable.
 | No local address | Calls, results and errors equal the existing tests. |
 | Silent local, silent VIP | Paused clock. Local times out, later lookup skips local and reaches VIP; after 60 s local is retried. Mirror for a silent VIP. |
 | Service account and invalid-value unchanged | Existing tests run unmodified. |
-| Binding | Org host differs from `LOCAL_FOR_HOST`: no `local` call, the token never reaches the local host. Equal after normalization (case, default port, trailing slash): local called. |
-| Config | `from_env`: both unset, one set, userinfo, query, bad scheme, `0.0.0.0`, local equals VIP. |
-| Operator token | `server_credentials` plus binding: local attempted only for the matching `OP_CONNECT_HOST`. |
-| Child isolation | Extend `reader_does_not_put_token_in_argv...` (line 815): the local-endpoint child has no `VK_OP_CONNECT_LOCAL_*` and no service-account token. |
+| Binding | Org host differs from the ambient `OP_CONNECT_HOST`: no `local` call, the token never reaches the local host. Equal after normalization (case, default port, trailing slash): local called. |
+| Config | `from_env`: both unset, only local set (no ambient VIP), userinfo, query, bad scheme, `0.0.0.0`, local equals VIP. |
+| Operator token | `server_credentials` plus binding: local attempted for the operator token, whose host is the ambient `OP_CONNECT_HOST`. |
+| Child isolation | Extend `reader_does_not_put_token_in_argv...` (line 815): the local-endpoint child has no `VK_OP_CONNECT_LOCAL_HOST` and no service-account token. |
 | No worker resolver | A test greps the source tree for `environment_secrets::` use outside the allow-listed files, so a new caller fails the suite (FR-15). |
 
 Then `pnpm run format`, `cargo test -p services environment_secrets`,
@@ -261,12 +263,10 @@ Checked against `.specify/memory/constitution.md` (principles I-LXI, plus the
 - **XIX** (observability is read-only): no metric or health probe decides
   routing. The decision is a lookup outcome, not a liveness read.
 
-**Open deviation 1 (constitution text vs. spec).** The constitution's last line
-for this feature says to fall back only on transport failure, and never on a
-rejected token or not-found. The spec (FR-5 and its review note) deliberately
-reversed that, because `op` hides the real cause and a local listener can fail
-for reasons the VIP does not share. This plan follows the spec. The constitution
-line should be reconciled with `/speckit.constitution`.
+**Resolved deviation 1.** The constitution's earlier transport-only fallback
+line conflicted with the spec (FR-5). The constitution's review section for
+this feature now states the spec's rule: retry on any non-terminal failure,
+because `op read` hides the real cause. It also records the ambient-VIP binding.
 
 **Open deviation 2.** The review asks for a "Connect unreachable" cause. This
 plan reports per-endpoint naming instead (E), because a new cause would change
@@ -279,9 +279,11 @@ for the two-endpoint message only.
   the per-host listener address come from the request, not from the homelab
   repo. The request wording "existing VIP.:8081" was read as "the VIP URL on
   port 8081". Confirm before step G.
-- **Pairing variable is new surface.** A missing `LOCAL_FOR_HOST` is a loud
-  config error by design. A wrong one silently disables local-first, and the
-  host falls back to the VIP exactly as today. That is the safe direction.
+- **Ambient VIP dependency.** Local-first works only where the server process
+  has `OP_CONNECT_HOST`. A missing one with the local variable set is a loud
+  config error by design. An org token for a different host silently skips the
+  local attempt and uses its own host exactly as today. That is the safe
+  direction.
 - **Retry on every failure.** A rejected token at the local listener is retried
   at the VIP, so a bad token produces two failed requests in the audit trail.
   The error then says both failed.
@@ -297,5 +299,6 @@ for the two-endpoint message only.
 2. Restrict `VK_OP_CONNECT_LOCAL_HOST` to loopback? The spec says nothing is
    derived from a fixed loopback address, and a containerised listener may
    have a private address. The plan allows any validated address, since the
-   binding in A already protects org tokens. Operator to decide.
-3. Reconcile the constitution's transport-only fallback line with FR-5.
+   ambient-VIP binding in A already protects org tokens. Operator to decide.
+3. Resolved: the constitution's fallback line now matches FR-5 (see Resolved
+   deviation 1).

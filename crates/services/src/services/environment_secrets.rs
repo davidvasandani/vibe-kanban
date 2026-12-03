@@ -180,6 +180,9 @@ fn without_quoted(text: &str) -> String {
 pub enum Via {
     ServiceAccount,
     Connect,
+    /// The Connect listener on the resolving host. Names the input, never its
+    /// address.
+    ConnectLocal,
 }
 
 impl std::fmt::Display for Via {
@@ -187,6 +190,7 @@ impl std::fmt::Display for Via {
         f.write_str(match self {
             Self::ServiceAccount => "the service account (OP_SERVICE_ACCOUNT_TOKEN)",
             Self::Connect => "1Password Connect (OP_CONNECT_HOST)",
+            Self::ConnectLocal => "the local 1Password Connect listener (VK_OP_CONNECT_LOCAL_HOST)",
         })
     }
 }
@@ -216,6 +220,24 @@ pub enum EnvironmentSecretError {
         via: Via,
         cause: LookupFailure,
     },
+    /// Both the local listener and the VIP were tried and failed. `op` reports
+    /// several causes as one generic failure, so each cause is a best-effort
+    /// label. Holds no address, token, reference or value.
+    #[error(
+        "1Password lookup{} failed through {}: {local}; and through {}: {vip}",
+        variable.as_ref().map(|name| format!(" for {name}")).unwrap_or_default(),
+        Via::ConnectLocal,
+        Via::Connect
+    )]
+    ConnectFailed {
+        variable: Option<String>,
+        local: LookupFailure,
+        vip: LookupFailure,
+    },
+    #[error(
+        "{variable} is not usable for local-first 1Password Connect reads; it needs a valid http(s) address, and the server's OP_CONNECT_HOST must name the VIP it replicates"
+    )]
+    LocalConnectConfig { variable: &'static str },
     #[error("1Password lookup timed out; check service connectivity and retry")]
     TimedOut,
     #[error("1Password field must be NUL-free UTF-8 text of at most 64 KiB")]
@@ -239,6 +261,11 @@ impl EnvironmentSecretError {
     pub fn without_variable(self) -> Self {
         match self {
             Self::ReadFailed { via, cause, .. } => Self::read_failed(via, cause),
+            Self::ConnectFailed { local, vip, .. } => Self::ConnectFailed {
+                variable: None,
+                local,
+                vip,
+            },
             other => other,
         }
     }
@@ -261,8 +288,88 @@ impl Credential<'_> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Credentials {
-    connect: Option<(String, String)>,
+    connect: Option<ConnectCredential>,
     service_account: Option<String>,
+}
+
+/// One Connect token and the endpoints it may be sent to, in order. The VIP is
+/// always last; the local listener precedes it only when bound to this host.
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectCredential {
+    token: String,
+    endpoints: Vec<Endpoint>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Endpoint {
+    host: String,
+    kind: EndpointKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointKind {
+    Local,
+    Vip,
+}
+
+impl EndpointKind {
+    fn via(self) -> Via {
+        match self {
+            Self::Local => Via::ConnectLocal,
+            Self::Vip => Via::Connect,
+        }
+    }
+}
+
+/// Names the address of the Connect listener on the host running this server.
+/// Host configuration, read only from the process environment.
+pub const LOCAL_CONNECT_HOST: &str = "VK_OP_CONNECT_LOCAL_HOST";
+
+/// The node-local listener and the VIP it replicates. The VIP is the server's
+/// ambient `OP_CONNECT_HOST`, so the binding cannot drift from the address the
+/// operator token already uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalConnect {
+    local: String,
+    vip: String,
+}
+
+impl LocalConnect {
+    /// `Ok(None)` when no local listener applies. A set but unusable
+    /// configuration is an error naming the variable, never a silent fallback.
+    /// No value is ever echoed.
+    fn from_env(
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, EnvironmentSecretError> {
+        let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+        let Some(local) = set(LOCAL_CONNECT_HOST) else {
+            return Ok(None);
+        };
+        let invalid = |variable| EnvironmentSecretError::LocalConnectConfig { variable };
+        let local = normalize_connect_url(&local).ok_or(invalid(LOCAL_CONNECT_HOST))?;
+        let vip = set(CONNECT_HOST)
+            .and_then(|vip| normalize_connect_url(&vip))
+            .ok_or(invalid(CONNECT_HOST))?;
+        Ok((local != vip).then_some(Self { local, vip }))
+    }
+}
+
+/// `http(s)://host[:port][/path]`, with no userinfo, query, fragment or
+/// unspecified address. Lowercased, default port and trailing slash removed.
+/// `None` for anything else.
+fn normalize_connect_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let usable = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && match url.host()? {
+            url::Host::Domain(domain) => !domain.is_empty(),
+            url::Host::Ipv4(ip) => !ip.is_unspecified(),
+            url::Host::Ipv6(ip) => !ip.is_unspecified(),
+        };
+    usable.then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Names a file holding the Connect token for the server's own lookups; it
@@ -342,20 +449,24 @@ pub async fn resolve_environment_secrets(
     resolve_with_provider(
         values,
         fallback.as_deref(),
+        || LocalConnect::from_env(|name| std::env::var(name).ok()),
         effective_binary_for(CliToolId::Op),
     )
     .await
 }
 
+/// `local` is read only once a Connect credential is selected, so literal-only
+/// environments and service-account installs never depend on it.
 async fn resolve_with_provider(
     values: HashMap<String, String>,
     fallback: Option<&str>,
+    local: impl FnOnce() -> Result<Option<LocalConnect>, EnvironmentSecretError>,
     binary: impl std::future::Future<Output = Option<std::path::PathBuf>>,
 ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
     if !has_references(&values) {
         return Ok(values);
     }
-    let credentials = select_credentials(&values, fallback)?;
+    let credentials = select_credentials(&values, fallback, local)?;
     tokio::time::timeout(RESOLVE_TIMEOUT, async {
         let binary = binary.await.ok_or(EnvironmentSecretError::MissingCli)?;
         resolve_with_binary(values, &credentials, &binary, &CONNECT_BREAKER).await
@@ -376,9 +487,13 @@ fn usable_literal(value: &str) -> bool {
 
 /// An explicitly configured but unusable credential is an error, never a
 /// silent fallback to another identity.
+///
+/// The local listener is added only when the credential's own host is the
+/// server's VIP, so a token issued for another Connect server never reaches it.
 fn select_credentials(
     values: &HashMap<String, String>,
     fallback: Option<&str>,
+    local: impl FnOnce() -> Result<Option<LocalConnect>, EnvironmentSecretError>,
 ) -> Result<Credentials, EnvironmentSecretError> {
     let configured = |name: &str| {
         values
@@ -389,7 +504,23 @@ fn select_credentials(
     let connect = match (configured(CONNECT_HOST), configured(CONNECT_TOKEN)) {
         (None, None) => None,
         (Some(host), Some(token)) if usable_literal(host) && usable_literal(token) => {
-            Some((host.to_owned(), token.to_owned()))
+            let mut endpoints = Vec::with_capacity(2);
+            if let Some(local) = local()?
+                && normalize_connect_url(host).as_deref() == Some(local.vip.as_str())
+            {
+                endpoints.push(Endpoint {
+                    host: local.local,
+                    kind: EndpointKind::Local,
+                });
+            }
+            endpoints.push(Endpoint {
+                host: host.to_owned(),
+                kind: EndpointKind::Vip,
+            });
+            Some(ConnectCredential {
+                token: token.to_owned(),
+                endpoints,
+            })
         }
         _ => return Err(EnvironmentSecretError::IncompleteConnect),
     };
@@ -430,6 +561,19 @@ async fn resolve_with_binary(
                             cause,
                         }
                     }
+                    EnvironmentSecretError::ConnectFailed { local, vip, .. } => {
+                        tracing::warn!(
+                            variable = %name,
+                            ?local,
+                            ?vip,
+                            "1Password lookup failed through both Connect endpoints"
+                        );
+                        EnvironmentSecretError::ConnectFailed {
+                            variable: Some(name.clone()),
+                            local,
+                            vip,
+                        }
+                    }
                     other => other,
                 })?;
         }
@@ -444,42 +588,59 @@ async fn read_with_credentials(
     name: &str,
     breaker: &ConnectBreaker,
 ) -> Result<String, EnvironmentSecretError> {
+    // One entry per Connect endpoint attempted, in order.
+    let mut failures: Vec<(EndpointKind, LookupFailure)> = Vec::new();
     let mut timed_out = false;
-    let connect_failure = match &credentials.connect {
-        Some((host, token)) if !breaker.is_silent(host) => {
-            let connect = Credential::Connect { host, token };
-            match tokio::time::timeout(
-                breaker.attempt_timeout,
-                read_reference(binary, &connect, reference),
-            )
-            .await
-            {
-                Ok(Ok(value)) => return Ok(value),
-                // The field itself is unusable; the service account would
-                // return the same bytes.
-                Ok(Err(EnvironmentSecretError::InvalidValue)) => {
-                    return Err(EnvironmentSecretError::InvalidValue);
+    if let Some(connect) = &credentials.connect {
+        for endpoint in &connect.endpoints {
+            // The cause is a best-effort label. `op read` reports connection,
+            // token and not-found failures alike, so it never decides whether
+            // the next endpoint is tried.
+            let mut attempt_timed_out = false;
+            let cause = if breaker.is_silent(&endpoint.host) {
+                LookupFailure::Unknown
+            } else {
+                let attempt = Credential::Connect {
+                    host: &endpoint.host,
+                    token: &connect.token,
+                };
+                match tokio::time::timeout(
+                    breaker.attempt_timeout,
+                    read_reference(binary, &attempt, reference),
+                )
+                .await
+                {
+                    Ok(Ok(value)) => return Ok(value),
+                    // The field itself is unusable; no other endpoint or the
+                    // service account would return different bytes.
+                    Ok(Err(EnvironmentSecretError::InvalidValue)) => {
+                        return Err(EnvironmentSecretError::InvalidValue);
+                    }
+                    Ok(Err(EnvironmentSecretError::ReadFailed { cause, .. })) => cause,
+                    Ok(Err(_)) => LookupFailure::Unknown,
+                    Err(_) => {
+                        attempt_timed_out = true;
+                        breaker.mark_silent(&endpoint.host);
+                        LookupFailure::Unknown
+                    }
                 }
-                Ok(Err(error)) => Some(error),
-                Err(_) => {
-                    timed_out = true;
-                    breaker.mark_silent(host);
-                    Some(EnvironmentSecretError::read_failed(
-                        Via::Connect,
-                        LookupFailure::Unknown,
-                    ))
-                }
+            };
+            timed_out |= attempt_timed_out;
+            if endpoint.kind == EndpointKind::Local {
+                tracing::warn!(
+                    variable = %name,
+                    ?cause,
+                    timed_out = attempt_timed_out,
+                    via = ?endpoint.kind.via(),
+                    "local 1Password Connect lookup failed; retrying through OP_CONNECT_HOST"
+                );
             }
+            failures.push((endpoint.kind, cause));
         }
-        Some(_) => Some(EnvironmentSecretError::read_failed(
-            Via::Connect,
-            LookupFailure::Unknown,
-        )),
-        None => None,
-    };
-    match (&credentials.service_account, connect_failure) {
-        (Some(token), failure) => {
-            if let Some(EnvironmentSecretError::ReadFailed { cause, .. }) = failure {
+    }
+    match (&credentials.service_account, failures.as_slice()) {
+        (Some(token), failures) => {
+            if let Some((_, cause)) = failures.last() {
                 tracing::warn!(
                     variable = %name,
                     ?cause,
@@ -489,8 +650,15 @@ async fn read_with_credentials(
             }
             read_reference(binary, &Credential::ServiceAccount(token), reference).await
         }
-        (None, Some(failure)) => Err(failure),
-        (None, None) => Err(EnvironmentSecretError::MissingToken),
+        (None, [(local_kind, local), (_, vip)]) if *local_kind == EndpointKind::Local => {
+            Err(EnvironmentSecretError::ConnectFailed {
+                variable: None,
+                local: *local,
+                vip: *vip,
+            })
+        }
+        (None, [.., (kind, cause)]) => Err(EnvironmentSecretError::read_failed(kind.via(), *cause)),
+        (None, []) => Err(EnvironmentSecretError::MissingToken),
     }
 }
 
@@ -504,6 +672,8 @@ fn read_command(binary: &Path, credential: &Credential<'_>, reference: &str) -> 
             command.env_remove(key);
         }
     }
+    // Host configuration for this server's endpoint choice, not for `op`.
+    command.env_remove(LOCAL_CONNECT_HOST);
     match credential {
         Credential::ServiceAccount(token) => {
             command.env(TOKEN, token);
@@ -571,6 +741,36 @@ async fn read_reference(
 mod tests {
     use super::*;
 
+    fn no_local() -> Result<Option<LocalConnect>, EnvironmentSecretError> {
+        Ok(None)
+    }
+
+    /// The pre-existing tests describe a host with no local listener.
+    fn select_credentials(
+        values: &HashMap<String, String>,
+        fallback: Option<&str>,
+    ) -> Result<Credentials, EnvironmentSecretError> {
+        super::select_credentials(values, fallback, no_local)
+    }
+
+    async fn resolve_with_provider(
+        values: HashMap<String, String>,
+        fallback: Option<&str>,
+        binary: impl std::future::Future<Output = Option<std::path::PathBuf>>,
+    ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
+        super::resolve_with_provider(values, fallback, no_local, binary).await
+    }
+
+    fn vip_only(host: &str, token: &str) -> ConnectCredential {
+        ConnectCredential {
+            token: token.to_owned(),
+            endpoints: vec![Endpoint {
+                host: host.to_owned(),
+                kind: EndpointKind::Vip,
+            }],
+        }
+    }
+
     fn credential_file(contents: &[u8]) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("credential");
@@ -633,7 +833,7 @@ mod tests {
         let selected = select_credentials(&both, None).unwrap();
         assert_eq!(
             selected.connect,
-            Some(("http://connect:8080".into(), "connect-secret".into()))
+            Some(vip_only("http://connect:8080", "connect-secret"))
         );
         assert_eq!(selected.service_account.as_deref(), Some("sa-secret"));
 
@@ -727,7 +927,7 @@ mod tests {
         assert_eq!(
             select_credentials(&connect, None).unwrap(),
             Credentials {
-                connect: Some(("http://connect:8080".into(), "ct".into())),
+                connect: Some(vip_only("http://connect:8080", "ct")),
                 service_account: None,
             }
         );
@@ -948,7 +1148,7 @@ fi
     #[cfg(unix)]
     fn connect_credentials(service_account: Option<&str>) -> Credentials {
         Credentials {
-            connect: Some(("http://connect:8080".into(), "ct".into())),
+            connect: Some(vip_only("http://connect:8080", "ct")),
             service_account: service_account.map(str::to_owned),
         }
     }
@@ -1331,6 +1531,534 @@ fi
         assert!(
             exited,
             "cancelled secret reader must not survive its request"
+        );
+    }
+
+    // ---- Local-first Connect reads (specs/vk/9cf3-multiple-hosts-f) ----
+
+    const LOCAL: &str = "http://local:8081";
+    const VIP: &str = "http://connect:8080";
+
+    fn env_of(pairs: &[(&'static str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let pairs: Vec<(&'static str, String)> =
+            pairs.iter().map(|(k, v)| (*k, v.to_string())).collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    fn local_vip() -> LocalConnect {
+        LocalConnect {
+            local: LOCAL.into(),
+            vip: VIP.into(),
+        }
+    }
+
+    fn org_connect(host: &str) -> HashMap<String, String> {
+        values(&[(CONNECT_HOST, host), (CONNECT_TOKEN, "ct")])
+    }
+
+    /// Credentials for a host whose listener replicates `VIP`.
+    fn local_first(host: &str, service_account: Option<&str>) -> Credentials {
+        super::select_credentials(&org_connect(host), service_account, || {
+            Ok(Some(local_vip()))
+        })
+        .unwrap()
+    }
+
+    fn kinds(credentials: &Credentials) -> Vec<(EndpointKind, &str)> {
+        credentials
+            .connect
+            .as_ref()
+            .unwrap()
+            .endpoints
+            .iter()
+            .map(|endpoint| (endpoint.kind, endpoint.host.as_str()))
+            .collect()
+    }
+
+    /// Like `fake_routed_op`, but answers per Connect host and logs which one
+    /// was called: `local`, `vip`, `sa`, or `other:<host>` for any other host.
+    #[cfg(unix)]
+    fn fake_hosts_op(local: &str, vip: &str, sa: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        fake_op(&format!(
+            r#"
+if [ -n "$OP_CONNECT_HOST" ] && [ -n "$OP_SERVICE_ACCOUNT_TOKEN" ]; then echo both >> "$0.log"; exit 99; fi
+case "$OP_CONNECT_HOST" in
+  {LOCAL}) [ "$OP_CONNECT_TOKEN" = ct ] || exit 98; echo local >> "$0.log"; {local};;
+  {VIP}) [ "$OP_CONNECT_TOKEN" = ct ] || exit 98; echo vip >> "$0.log"; {vip};;
+  "") [ "$OP_SERVICE_ACCOUNT_TOKEN" = sa ] || exit 97; echo sa >> "$0.log"; {sa};;
+  *) echo "other:$OP_CONNECT_HOST" >> "$0.log"; exit 95;;
+esac
+"#
+        ))
+    }
+
+    #[test]
+    fn local_configuration_is_validated_and_never_echoed() {
+        let from = |pairs: &[(&'static str, &str)]| LocalConnect::from_env(env_of(pairs));
+        // No local address: nothing is inspected, nothing is attempted.
+        assert_eq!(from(&[]).unwrap(), None);
+        assert_eq!(from(&[(CONNECT_HOST, VIP)]).unwrap(), None);
+        for blank in ["", "  "] {
+            assert_eq!(from(&[(LOCAL_CONNECT_HOST, blank)]).unwrap(), None);
+        }
+        // Normalized: case, default port, trailing slash, whitespace.
+        assert_eq!(
+            from(&[
+                (LOCAL_CONNECT_HOST, " HTTP://Local:8081/ "),
+                (CONNECT_HOST, "http://CONNECT:8080/"),
+            ])
+            .unwrap(),
+            Some(local_vip())
+        );
+        // The same listener as the VIP is no local attempt.
+        for (local, vip) in [
+            ("http://connect:8080/", "http://connect:8080"),
+            ("HTTP://Connect:80", "http://connect"),
+            ("https://connect:443/", "https://connect"),
+        ] {
+            assert_eq!(
+                from(&[(LOCAL_CONNECT_HOST, local), (CONNECT_HOST, vip)]).unwrap(),
+                None,
+                "{local} vs {vip}"
+            );
+        }
+        // Local without a usable ambient VIP is an error naming the VIP input.
+        for vip in [None, Some(""), Some("ftp://connect"), Some("nonsense")] {
+            let mut pairs = vec![(LOCAL_CONNECT_HOST, LOCAL)];
+            pairs.extend(vip.map(|vip| (CONNECT_HOST, vip)));
+            assert!(
+                matches!(
+                    from(&pairs),
+                    Err(EnvironmentSecretError::LocalConnectConfig {
+                        variable: CONNECT_HOST
+                    })
+                ),
+                "{vip:?}"
+            );
+        }
+        // An unusable local address is an error naming the local input.
+        for bad in [
+            "http://user:pw-secret@local:8081",
+            "http://local:8081/?token=pw-secret",
+            "http://local:8081/#pw-secret",
+            "ftp://local:8081",
+            "file:///var/run/connect",
+            "http://0.0.0.0:8081",
+            "http://0:8081",
+            "http://[::]:8081",
+            "http://",
+            "pw-secret",
+        ] {
+            let error = from(&[(LOCAL_CONNECT_HOST, bad), (CONNECT_HOST, VIP)]).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    EnvironmentSecretError::LocalConnectConfig {
+                        variable: LOCAL_CONNECT_HOST
+                    }
+                ),
+                "{bad}"
+            );
+            let rendered = format!("{error:?} {error}");
+            assert!(!rendered.contains("pw-secret") && !rendered.contains("local:8081"));
+        }
+    }
+
+    #[test]
+    fn the_local_listener_is_bound_to_the_ambient_vip() {
+        // The organization's host is the VIP: local first, then the VIP.
+        for host in [VIP, "HTTP://Connect:8080/"] {
+            assert_eq!(
+                kinds(&local_first(host, None)),
+                [(EndpointKind::Local, LOCAL), (EndpointKind::Vip, host)]
+            );
+        }
+        // Another Connect server's token never goes to the local listener.
+        assert_eq!(
+            kinds(&local_first("http://other:9999", None)),
+            [(EndpointKind::Vip, "http://other:9999")]
+        );
+        // A host that cannot be compared is not the VIP.
+        assert_eq!(
+            kinds(&local_first("http://u:p@connect:8080", None)),
+            [(EndpointKind::Vip, "http://u:p@connect:8080")]
+        );
+        // The operator token carries the ambient VIP, so it qualifies.
+        let (_dir, token_file) = credential_file(b"connect-secret\n");
+        let env = env_of(&[
+            (SERVER_CONNECT_TOKEN_FILE, &token_file),
+            (CONNECT_HOST, VIP),
+            (LOCAL_CONNECT_HOST, LOCAL),
+        ]);
+        let operator = server_credentials_from(&env).unwrap();
+        let selected =
+            super::select_credentials(&operator, None, || LocalConnect::from_env(&env)).unwrap();
+        assert_eq!(
+            kinds(&selected),
+            [(EndpointKind::Local, LOCAL), (EndpointKind::Vip, VIP)]
+        );
+        assert_eq!(selected.connect.unwrap().token, "connect-secret");
+        // Configuration errors surface only when a Connect credential needs them.
+        let broken = || LocalConnect::from_env(env_of(&[(LOCAL_CONNECT_HOST, LOCAL)]));
+        assert!(matches!(
+            super::select_credentials(&org_connect(VIP), None, broken),
+            Err(EnvironmentSecretError::LocalConnectConfig { .. })
+        ));
+        assert!(
+            super::select_credentials(&values(&[(TOKEN, "sa")]), None, broken).is_ok(),
+            "service-account installs do not depend on the local setting"
+        );
+        assert!(matches!(
+            super::select_credentials(&values(&[(CONNECT_HOST, VIP)]), None, broken),
+            Err(EnvironmentSecretError::IncompleteConnect)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_success_never_contacts_the_vip() {
+        let (_dir, binary) = fake_hosts_op("printf from-local", "printf from-vip", "exit 1");
+        let result = resolve_with_binary(
+            values(&[("A", "op://v/a/f")]),
+            &local_first(VIP, Some("sa")),
+            &binary,
+            &breaker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["A"], "from-local");
+        assert_eq!(calls(&binary), ["local"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn any_local_failure_is_retried_once_on_the_vip() {
+        for failure in [
+            "exit 1",
+            "exit 127",
+            "echo '[ERROR] dial tcp: connection refused' >&2; exit 1",
+            "echo '[ERROR] (401) Unauthorized' >&2; exit 1",
+            "echo '[ERROR] (403) Forbidden' >&2; exit 1",
+            "echo '\"x\" isn'\"'\"'t an item in the \"v\" vault' >&2; exit 1",
+            "echo '[ERROR] (429) Too Many Requests' >&2; exit 1",
+        ] {
+            let (_dir, binary) = fake_hosts_op(failure, "printf from-vip", "exit 1");
+            let result = resolve_with_binary(
+                values(&[("A", "op://v/a/f")]),
+                &local_first(VIP, Some("sa")),
+                &binary,
+                &breaker(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["A"], "from-vip", "{failure}");
+            assert_eq!(calls(&binary), ["local", "vip"], "{failure}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unusable_local_value_is_terminal() {
+        for body in [
+            "printf '\\000'",
+            "printf '\\377'",
+            "i=0; while [ $i -lt 65537 ]; do printf x; i=$((i+1)); done",
+        ] {
+            let (_dir, binary) = fake_hosts_op(body, "printf from-vip", "printf from-sa");
+            assert!(matches!(
+                resolve_with_binary(
+                    values(&[("A", "op://v/a/f")]),
+                    &local_first(VIP, Some("sa")),
+                    &binary,
+                    &breaker(),
+                )
+                .await,
+                Err(EnvironmentSecretError::InvalidValue)
+            ));
+            assert_eq!(calls(&binary), ["local"]);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn both_endpoints_failing_names_both_inputs_and_leaks_nothing() {
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let (_dir, binary) = fake_hosts_op(
+            "printf 'private-value'; echo '[ERROR] (401) Unauthorized for op://private/ref' >&2; exit 1",
+            "printf 'private-value'; echo '\"x\" isn'\"'\"'t an item' >&2; exit 1",
+            "exit 1",
+        );
+        let error = resolve_with_binary(
+            values(&[("GH_TOKEN", "op://private/ref/field")]),
+            &local_first(VIP, None),
+            &binary,
+            &breaker(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            EnvironmentSecretError::ConnectFailed {
+                variable: Some(name),
+                local: LookupFailure::Unauthorized,
+                vip: LookupFailure::NotFound,
+            } if name == "GH_TOKEN"
+        ));
+        assert_eq!(calls(&binary), ["local", "vip"]);
+        let message = error.to_string();
+        for named in [
+            "GH_TOKEN",
+            "VK_OP_CONNECT_LOCAL_HOST",
+            "OP_CONNECT_HOST",
+            "rejected the token",
+            "was not found",
+        ] {
+            assert!(message.contains(named), "{named} missing: {message}");
+        }
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("GH_TOKEN"), "{captured}");
+        for rendered in [format!("{error:?} {error}"), captured] {
+            for private in ["private-", "op://", "ct", "http://", "local:8081", "401"] {
+                // `ct` appears in ordinary words; check the token as a word.
+                let leaked = if private == "ct" {
+                    rendered
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|w| w == "ct")
+                } else {
+                    rendered.contains(private)
+                };
+                assert!(!leaked, "{private} leaked: {rendered}");
+            }
+        }
+        // The unnamed form, for single-reference callers, keeps both causes.
+        assert!(
+            error
+                .without_variable()
+                .to_string()
+                .starts_with("1Password lookup failed through the local")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_service_account_waits_for_both_endpoints() {
+        let (_dir, binary) = fake_hosts_op("exit 1", "exit 1", "printf from-sa");
+        let result = resolve_with_binary(
+            values(&[("A", "op://v/a/f")]),
+            &local_first(VIP, Some("sa")),
+            &binary,
+            &breaker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["A"], "from-sa");
+        assert_eq!(calls(&binary), ["local", "vip", "sa"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_servers_token_never_reaches_the_local_listener() {
+        let (_dir, binary) = fake_hosts_op("printf from-local", "printf from-vip", "exit 1");
+        let credentials = super::select_credentials(
+            &values(&[(CONNECT_HOST, "http://other:9999"), (CONNECT_TOKEN, "ct")]),
+            None,
+            || Ok(Some(local_vip())),
+        )
+        .unwrap();
+        // The fake answers only for known hosts; any other host exits 95.
+        assert!(
+            resolve_with_binary(
+                values(&[("A", "op://v/a/f")]),
+                &credentials,
+                &binary,
+                &breaker(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(calls(&binary), ["other:http://other:9999"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_endpoint_has_its_own_silence() {
+        let slow = || ConnectBreaker::new(Duration::from_millis(300), CONNECT_COOLDOWN);
+        // Silent local: later lookups skip it and still reach the VIP.
+        let (_dir, binary) = fake_hosts_op("exec sleep 30", "printf from-vip", "exit 1");
+        let shared = slow();
+        for _ in 0..2 {
+            let result = resolve_with_binary(
+                values(&[("A", "op://v/a/f")]),
+                &local_first(VIP, None),
+                &binary,
+                &shared,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["A"], "from-vip");
+        }
+        assert_eq!(calls(&binary), ["local", "vip", "vip"]);
+
+        // Once the cooldown passes, local is tried again.
+        let (_dir, binary) = fake_hosts_op("exec sleep 30", "printf from-vip", "exit 1");
+        let expiring = ConnectBreaker::new(Duration::from_millis(300), Duration::ZERO);
+        for _ in 0..2 {
+            resolve_with_binary(
+                values(&[("A", "op://v/a/f")]),
+                &local_first(VIP, None),
+                &binary,
+                &expiring,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(calls(&binary), ["local", "vip", "local", "vip"]);
+
+        // Silent VIP: local is still tried, then the service account answers.
+        let (_dir, binary) = fake_hosts_op("exit 1", "exec sleep 30", "printf from-sa");
+        let shared = slow();
+        for _ in 0..2 {
+            let result = resolve_with_binary(
+                values(&[("A", "op://v/a/f")]),
+                &local_first(VIP, Some("sa")),
+                &binary,
+                &shared,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["A"], "from-sa");
+        }
+        assert_eq!(calls(&binary), ["local", "vip", "sa", "local", "sa"]);
+
+        // Both endpoints silent still end in the two-endpoint error.
+        let (_dir, binary) = fake_hosts_op("exec sleep 30", "exec sleep 30", "exit 1");
+        let shared = slow();
+        let first = resolve_with_binary(
+            values(&[("A", "op://v/a/f")]),
+            &local_first(VIP, None),
+            &binary,
+            &shared,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            first,
+            EnvironmentSecretError::ConnectFailed { .. }
+        ));
+        let second = resolve_with_binary(
+            values(&[("A", "op://v/a/f")]),
+            &local_first(VIP, None),
+            &binary,
+            &shared,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            second,
+            EnvironmentSecretError::ConnectFailed { .. }
+        ));
+        assert_eq!(calls(&binary), ["local", "vip"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_a_local_address_behavior_is_unchanged() {
+        // Local equal to the VIP is no local address and no extra attempt.
+        let same = LocalConnect::from_env(env_of(&[
+            (LOCAL_CONNECT_HOST, "http://CONNECT:8080/"),
+            (CONNECT_HOST, VIP),
+        ]))
+        .unwrap();
+        assert_eq!(same, None);
+        let credentials =
+            super::select_credentials(&org_connect(VIP), None, || Ok(same.clone())).unwrap();
+        assert_eq!(
+            credentials,
+            Credentials {
+                connect: Some(vip_only(VIP, "ct")),
+                service_account: None,
+            }
+        );
+        let (_dir, binary) = fake_hosts_op(
+            "exit 1",
+            "echo '[ERROR] (401) Unauthorized' >&2; exit 1",
+            "exit 1",
+        );
+        let error = resolve_with_binary(
+            values(&[("GH_TOKEN", "op://v/a/f")]),
+            &credentials,
+            &binary,
+            &breaker(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            EnvironmentSecretError::ReadFailed {
+                variable: Some(name),
+                via: Via::Connect,
+                cause: LookupFailure::Unauthorized,
+            } if name == "GH_TOKEN"
+        ));
+        assert_eq!(calls(&binary), ["vip"]);
+    }
+
+    #[test]
+    fn the_reader_never_receives_the_local_listener_setting() {
+        for credential in [
+            Credential::ServiceAccount("sa"),
+            Credential::Connect {
+                host: LOCAL,
+                token: "ct",
+            },
+        ] {
+            let command = read_command(Path::new("op"), &credential, "op://v/i/f");
+            let env = command.as_std().get_envs().collect::<HashMap<_, _>>();
+            // Present with no value means the inherited variable is removed.
+            assert_eq!(env[std::ffi::OsStr::new(LOCAL_CONNECT_HOST)], None);
+        }
+        let command = read_command(
+            Path::new("op"),
+            &Credential::Connect {
+                host: LOCAL,
+                token: "ct",
+            },
+            "op://v/i/f",
+        );
+        let env = command.as_std().get_envs().collect::<HashMap<_, _>>();
+        assert_eq!(
+            env[std::ffi::OsStr::new(CONNECT_HOST)],
+            Some(std::ffi::OsStr::new(LOCAL))
+        );
+        assert!(
+            env.get(std::ffi::OsStr::new(TOKEN))
+                .is_none_or(Option::is_none)
         );
     }
 }

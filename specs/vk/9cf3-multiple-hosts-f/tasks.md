@@ -35,16 +35,16 @@ changes.
 
 ## Phase 1: Plan reconciliation (docs only)
 
-- [ ] T001 Replace the two-variable design with ambient-VIP binding in
+- [x] T001 Replace the two-variable design with ambient-VIP binding in
       `specs/vk/9cf3-multiple-hosts-f/plan.md` (sections A, B, C, F, G, test
       plan, Risks). Remove `VK_OP_CONNECT_LOCAL_FOR_HOST`.
-- [ ] T002 [P] Update `LocalConnect` fields and error text in
+- [x] T002 [P] Update `LocalConnect` fields and error text in
       `specs/vk/9cf3-multiple-hosts-f/data-model.md` (`for_host` becomes the
       ambient `OP_CONNECT_HOST`, read at resolve time).
-- [ ] T003 [P] Rewrite the variable table, rules and Nix table in
+- [x] T003 [P] Rewrite the variable table, rules and Nix table in
       `specs/vk/9cf3-multiple-hosts-f/contracts/host-configuration.md` for one
       variable plus the ambient VIP.
-- [ ] T004 [P] Amend decision 2 in
+- [x] T004 [P] Amend decision 2 in
       `specs/vk/9cf3-multiple-hosts-f/research.md` (binding to the ambient
       VIP; the rejected alternative is a second variable).
 
@@ -63,7 +63,7 @@ Every task in this phase edits
       { variable }`, with messages from `contracts/resolution-behavior.md`.
       Messages carry names and fixed categories only.
       File: `crates/services/src/services/environment_secrets.rs`
-- [ ] T007 [P] Map the two new variants to `ApiError::BadRequest` beside their
+- [x] T007 [P] Map the two new variants to `ApiError::BadRequest` beside their
       siblings.
       File: `crates/server/src/error.rs` (near line 198)
 - [ ] T008 Add `LocalConnect::from_env(env: impl Fn(&str) -> Option<String>)`
@@ -148,12 +148,12 @@ covers.
 
 ## Phase 5: Documentation
 
-- [ ] T022 [P] Describe the optional local listener, local-first order,
+- [x] T022 [P] Describe the optional local listener, local-first order,
       per-endpoint 10 s / 60 s suppression, the no-local-address case, the
       ambient-VIP binding rule and the two-endpoint error row.
       File: `docs/settings/organization-settings.mdx` (step 3, near lines
       160-197)
-- [ ] T023 [P] Add `VK_OP_CONNECT_LOCAL_HOST` to the server credential table as
+- [x] T023 [P] Add `VK_OP_CONNECT_LOCAL_HOST` to the server credential table as
       host configuration, not a secret, and note it applies only when
       `OP_CONNECT_HOST` is the ambient VIP.
       File: `docs/settings/projects-repositories.mdx` (near lines 221-229)
@@ -163,25 +163,25 @@ covers.
 Applies to hosts that run a Connect listener. The coordinator and any host
 without a listener stay unset. Needs a session that can read `homelab`.
 
-- [ ] T024 Locate the VK service module and the option that already sets
+- [x] T024 Locate the VK service module and the option that already sets
       `OP_CONNECT_HOST` (the VIP) and `VK_SERVER_OP_CONNECT_TOKEN_FILE`. Record
       the file and option names in
       `specs/vk/9cf3-multiple-hosts-f/research.md` ("Not verified" section).
       Confirm `http://<vip>:8081` is the deployed VIP.
       Read-only in `homelab`; writes `research.md`.
-- [ ] T025 Add a per-host option (default `null`) for the node-local listener
+- [x] T025 Add a per-host option (default `null`) for the node-local listener
       URL, derived from the host's own Connect module (listen address and
       port), not a literal.
       File: `homelab/<vk-module>.nix` (path from T024) (depends on T024)
-- [ ] T026 When the option is non-null, set `VK_OP_CONNECT_LOCAL_HOST` in the
+- [x] T026 When the option is non-null, set `VK_OP_CONNECT_LOCAL_HOST` in the
       VK service environment. Do not add a second variable: the existing
       `OP_CONNECT_HOST` is the binding. When null, set nothing. No token in the
       unit environment or the Nix store.
       File: `homelab/<vk-module>.nix` (depends on T025)
-- [ ] T027 Add a Nix `assertions` entry: local option set requires the VIP
+- [x] T027 Add a Nix `assertions` entry: local option set requires the VIP
       option set and a different value.
       File: `homelab/<vk-module>.nix` (depends on T026)
-- [ ] T028 Enable the option on each host that runs a Connect listener, pointing
+- [x] T028 Enable the option on each host that runs a Connect listener, pointing
       at that host's listener. Leave the coordinator and listener-less hosts
       untouched.
       File: `homelab/hosts/<host>/...` per listener host (paths from T024)
@@ -201,7 +201,7 @@ without a listener stay unset. Needs a session that can read `homelab`.
 - [ ] T032 Run the acceptance checklist in `spec.md` against the tests and
       tick each box.
       File: `specs/vk/9cf3-multiple-hosts-f/spec.md`
-- [ ] T033 Reconcile the constitution's transport-only fallback line with
+- [x] T033 Reconcile the constitution's transport-only fallback line with
       FR-5 via `/speckit.constitution`.
       File: `.specify/memory/constitution.md`
 

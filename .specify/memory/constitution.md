@@ -1711,10 +1711,12 @@ preserved.
 - XLV: both attempts use the same settings-owned token for the same target. An
   unreadable entry fails closed. Falling back to the VIP is an endpoint
   change, never an identity change. Tokens stay command-scoped and unlogged.
-- LV: a failure names the env var or owner and a fixed cause category. Add a
-  category for "Connect unreachable" so a dead local endpoint, a dead VIP and
-  both dead are distinguishable. Hosts may be named; references, tokens and
-  raw provider text never are.
+- LV: a failure names the env var or owner, the configuration input of each
+  endpoint attempted (`VK_OP_CONNECT_LOCAL_HOST`, `OP_CONNECT_HOST`) and a fixed
+  cause category for each, so a dead local endpoint, a dead VIP and both dead
+  are distinguishable. Addresses, references, tokens and raw provider text are
+  never named. `op read` reports several causes as one generic failure, so a
+  cause category is a best-effort label, not a routing signal.
 - XXIII: the coordinator resolves at launch and carries the result in the
   dispatch snapshot. Workers do not re-resolve with their own endpoint choice.
 - XLIII: each attempt has its own deadline (the per-host timeout breakers in
@@ -1725,5 +1727,19 @@ preserved.
   of both endpoints, and assert that no credential reaches logs or errors.
   Single-endpoint installs behave as before.
 
-Fall back only on transport failure (connect error, timeout, 5xx). A rejected
-token or a not-found item is authoritative and does not retry on the VIP.
+Bind the local endpoint to the VIP it replicates. The server process already
+carries the operator-configured VIP as ambient `OP_CONNECT_HOST`. The local
+attempt runs only when the credential's normalized host equals that ambient
+value, so an organization token issued for another Connect server is never sent
+to the operator's listener. The local address (`VK_OP_CONNECT_LOCAL_HOST`) comes
+from the process environment only, never from organization input. Setting it
+without an ambient VIP is a configuration error, not a silent fallback.
+
+Retry on the VIP after any non-terminal local failure. `op read` collapses
+connect errors, timeouts, rejected tokens and not-found items into one opaque
+failure, so its output cannot tell a dead listener from a stale replica. A
+local replica can lack an item or hold an outdated token while the VIP is
+correct, so the VIP is authoritative. Only an invalid value (too large, NUL,
+non-UTF-8) is terminal and skips the VIP and the service account. A bad token
+costs a second rejected request at the VIP; the error then names both
+endpoints. This replaces the earlier transport-only fallback rule.

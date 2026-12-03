@@ -9209,6 +9209,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.2",
  "tracing",
+ "tracing-subscriber",
  "ts-rs 11.0.1",
  "url",
  "utils",
