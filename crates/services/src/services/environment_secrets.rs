@@ -2239,21 +2239,30 @@ esac
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn exhausted_batch_never_starts_another_provider() {
-        let (_dir, binary) = fake_hosts_op("sleep 2", "printf vip", "printf sa");
+        let (_dir, binary) = fake_hosts_op("exec sleep 30", "printf vip", "printf sa");
         let breaker = ConnectBreaker::new(Duration::from_secs(3), Duration::from_secs(5));
         let mut spent = Duration::ZERO;
-        let result = read_with_credentials(
+        let credentials = local_first(VIP, Some("sa"));
+        let read = read_with_credentials(
             &binary,
-            &local_first(VIP, Some("sa")),
+            &credentials,
             "op://v/a/f",
             "A",
             &breaker,
             &mut spent,
             tokio::time::Instant::now() + Duration::from_millis(250),
-        )
-        .await;
+        );
+        tokio::pin!(read);
+        while calls(&binary).is_empty() {
+            tokio::select! {
+                result = &mut read => panic!("read ended before provider startup: {result:?}"),
+                _ = tokio::task::yield_now() => (),
+            }
+        }
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let result = read.await;
         assert!(matches!(result, Err(EnvironmentSecretError::TimedOut)));
         assert_eq!(calls(&binary), ["local"]);
     }
