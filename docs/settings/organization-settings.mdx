@@ -180,7 +180,7 @@ shown without the quotes.
    A returned field containing NUL, invalid UTF-8, or more than 64 KiB stops
    resolution immediately. The 30-second launch resolution deadline covers
    all references and attempts. Once failed local reads have consumed five seconds
-   in a batch, its remaining references go directly to the shared address. The local listener is used only for credentials whose
+   in a batch, remaining reads try the shared address first and can still recover locally. The local listener is used only for credentials whose
    `OP_CONNECT_HOST` equals the service's own `OP_CONNECT_HOST`, so a token
    issued for another Connect server is never sent to it. Each address has its
    own 10-second limit and 60-second skip. Without `VK_OP_CONNECT_LOCAL_HOST`,

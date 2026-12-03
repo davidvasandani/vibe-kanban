@@ -86,7 +86,7 @@ pub enum LookupFailure {
     Unauthorized,
     NotFound,
     CoolingDown,
-    BatchLimit,
+    TimedOut,
     Unknown,
 }
 
@@ -102,7 +102,7 @@ impl std::fmt::Display for LookupFailure {
             Self::NotFound => {
                 "the vault, item, or field in the reference was not found or is not shared with this credential"
             }
-            Self::BatchLimit => "local endpoint skipped after slow failures in this launch",
+            Self::TimedOut => "the endpoint did not answer before the attempt timeout",
             Self::CoolingDown => "endpoint skipped during cooldown after a timeout",
             Self::Unknown => "check the reference, token, vault permissions, and connectivity",
         })
@@ -645,7 +645,14 @@ async fn read_with_credentials(
     let mut failures: Vec<(EndpointKind, LookupFailure)> = Vec::new();
     let mut timed_out = false;
     if let Some(connect) = &credentials.connect {
-        for endpoint in &connect.endpoints {
+        // Preserve a full timeout for each started read. Once slow local
+        // failures have used the batch budget, the VIP goes first, and local is
+        // still retried if the VIP fails.
+        let mut order: Vec<&Endpoint> = connect.endpoints.iter().collect();
+        if *failed_local_time >= breaker.attempt_timeout / 2 {
+            order.sort_by_key(|endpoint| endpoint.kind == EndpointKind::Local);
+        }
+        for endpoint in order {
             // The cause is a best-effort label. `op read` reports connection,
             // token and not-found failures alike, so it never decides whether
             // the next endpoint is tried.
@@ -653,11 +660,7 @@ async fn read_with_credentials(
             let normalized = normalize_connect_url(&endpoint.host);
             let breaker_key = normalized.as_deref().unwrap_or(&endpoint.host);
             let local = endpoint.kind == EndpointKind::Local;
-            // Preserve a full timeout for each started read. Repeated slow
-            // local failures must leave time for VIP reads in this batch.
-            let cause = if local && *failed_local_time >= breaker.attempt_timeout / 2 {
-                LookupFailure::BatchLimit
-            } else if breaker.is_silent(breaker_key) {
+            let cause = if breaker.is_silent(breaker_key) {
                 if connect.endpoints.len() > 1 {
                     LookupFailure::CoolingDown
                 } else {
@@ -686,7 +689,11 @@ async fn read_with_credentials(
                     Err(_) => {
                         attempt_timed_out = true;
                         breaker.mark_silent(breaker_key);
-                        LookupFailure::Unknown
+                        if connect.endpoints.len() > 1 {
+                            LookupFailure::TimedOut
+                        } else {
+                            LookupFailure::Unknown
+                        }
                     }
                 };
                 if local {
@@ -707,6 +714,7 @@ async fn read_with_credentials(
             failures.push((endpoint.kind, cause));
         }
     }
+    let dual = dual_failure(&failures);
     match (&credentials.service_account, failures.as_slice()) {
         (Some(token), failures) => {
             if let Some((_, cause)) = failures.last() {
@@ -719,29 +727,48 @@ async fn read_with_credentials(
             }
             match (
                 read_reference(binary, &Credential::ServiceAccount(token), reference).await,
-                failures,
+                dual,
             ) {
-                (Err(EnvironmentSecretError::ReadFailed { cause, .. }), [(_, local), (_, vip)]) => {
+                (Err(EnvironmentSecretError::ReadFailed { cause, .. }), Some((local, vip))) => {
                     Err(EnvironmentSecretError::ConnectFailed {
                         variable: None,
-                        local: *local,
-                        vip: *vip,
+                        local,
+                        vip,
                         service_account: Some(cause),
                     })
                 }
                 (result, _) => result,
             }
         }
-        (None, [(local_kind, local), (_, vip)]) if *local_kind == EndpointKind::Local => {
+        (None, _) if dual.is_some() => {
+            let (local, vip) = dual.unwrap_or((LookupFailure::Unknown, LookupFailure::Unknown));
             Err(EnvironmentSecretError::ConnectFailed {
                 variable: None,
-                local: *local,
-                vip: *vip,
+                local,
+                vip,
                 service_account: None,
             })
         }
         (None, [.., (kind, cause)]) => Err(EnvironmentSecretError::read_failed(kind.via(), *cause)),
         (None, []) => Err(EnvironmentSecretError::MissingToken),
+    }
+}
+
+/// The local and VIP causes of a two-endpoint failure, whichever was tried
+/// first.
+fn dual_failure(
+    failures: &[(EndpointKind, LookupFailure)],
+) -> Option<(LookupFailure, LookupFailure)> {
+    let cause = |wanted| {
+        failures
+            .iter()
+            .find(|(kind, _)| *kind == wanted)
+            .map(|(_, cause)| *cause)
+    };
+    if failures.len() == 2 {
+        Some((cause(EndpointKind::Local)?, cause(EndpointKind::Vip)?))
+    } else {
+        None
     }
 }
 
@@ -2107,6 +2134,115 @@ esac
             second,
             EnvironmentSecretError::ConnectFailed { .. }
         ));
+        assert_eq!(calls(&binary), ["local", "vip"]);
+    }
+
+    /// Reads one reference with the local-failure budget already spent.
+    #[cfg(unix)]
+    async fn read_after_budget(
+        binary: &Path,
+        credentials: &Credentials,
+    ) -> Result<String, EnvironmentSecretError> {
+        let mut spent = breaker().attempt_timeout;
+        read_with_credentials(
+            binary,
+            credentials,
+            "op://v/a/f",
+            "A",
+            &breaker(),
+            &mut spent,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_the_local_budget_the_vip_goes_first() {
+        let (_dir, binary) = fake_hosts_op("printf from-local", "printf from-vip", "exit 1");
+        let value = read_after_budget(&binary, &local_first(VIP, None))
+            .await
+            .unwrap();
+        assert_eq!(value, "from-vip");
+        assert_eq!(calls(&binary), ["vip"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_the_local_budget_local_is_retried_when_the_vip_fails() {
+        let (_dir, binary) = fake_hosts_op("printf from-local", "exit 1", "exit 1");
+        let value = read_after_budget(&binary, &local_first(VIP, None))
+            .await
+            .unwrap();
+        assert_eq!(value, "from-local");
+        assert_eq!(calls(&binary), ["vip", "local"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dual_failures_keep_endpoint_identity_whatever_the_order() {
+        let local_failure = "echo '(401) Unauthorized' >&2; exit 1";
+        let vip_failure = "echo '\"x\" isn'\"'\"'t an item' >&2; exit 1";
+        let (_dir, binary) = fake_hosts_op(local_failure, vip_failure, "exit 1");
+        let error = read_after_budget(&binary, &local_first(VIP, None))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EnvironmentSecretError::ConnectFailed {
+                local: LookupFailure::Unauthorized,
+                vip: LookupFailure::NotFound,
+                service_account: None,
+                ..
+            }
+        ));
+        assert_eq!(calls(&binary), ["vip", "local"]);
+
+        let (_dir, binary) = fake_hosts_op(local_failure, vip_failure, "echo '(429)' >&2; exit 1");
+        let error = read_after_budget(&binary, &local_first(VIP, Some("sa")))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EnvironmentSecretError::ConnectFailed {
+                local: LookupFailure::Unauthorized,
+                vip: LookupFailure::NotFound,
+                service_account: Some(LookupFailure::RateLimited),
+                ..
+            }
+        ));
+        assert_eq!(calls(&binary), ["vip", "local", "sa"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dual_timeouts_record_a_distinct_sanitized_cause() {
+        let slow = ConnectBreaker::new(Duration::from_millis(200), CONNECT_COOLDOWN);
+        let (_dir, binary) = fake_hosts_op(
+            "exec sleep 30",
+            "echo '(401) Unauthorized' >&2; exit 1",
+            "exit 1",
+        );
+        let error = resolve_with_binary(
+            values(&[("A", "op://private/a/f")]),
+            &local_first(VIP, None),
+            &binary,
+            &slow,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            EnvironmentSecretError::ConnectFailed {
+                local: LookupFailure::TimedOut,
+                vip: LookupFailure::Unauthorized,
+                ..
+            }
+        ));
+        let message = error.to_string();
+        assert!(message.contains("did not answer before the attempt timeout"));
+        for private in ["op://", "private", "http://", "local:8081"] {
+            assert!(!message.contains(private), "{private} leaked: {message}");
+        }
         assert_eq!(calls(&binary), ["local", "vip"]);
     }
 
