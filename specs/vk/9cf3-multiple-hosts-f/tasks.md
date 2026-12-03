@@ -170,7 +170,7 @@ covers.
 ## Phase 7: Final verification
 
 - [x] T030 Run `pnpm run format`.
-- [ ] T031 Run `cargo test -p services environment_secrets`, then
+- [x] T031 Run `cargo test -p services environment_secrets`, then
       `pnpm run backend:check` and `pnpm run lint`. Fix findings.
       (depends on T005, T012, T021)
 - [x] T032 Run the acceptance checklist in `spec.md` against the tests and
