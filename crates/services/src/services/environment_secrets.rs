@@ -696,8 +696,9 @@ async fn read_with_credentials(
                     token: &connect.token,
                 };
                 let started = Instant::now();
-                let read = tokio::time::timeout(
-                    breaker.attempt_timeout,
+                let attempt_deadline = tokio::time::Instant::now() + breaker.attempt_timeout;
+                let read = tokio::time::timeout_at(
+                    attempt_deadline.min(deadline),
                     read_reference(binary, &attempt, reference),
                 );
                 tokio::pin!(read);
@@ -723,15 +724,15 @@ async fn read_with_credentials(
                                 result = &mut read => {
                                     if !matches!(result, Ok(Ok(_)) | Ok(Err(EnvironmentSecretError::InvalidValue))) {
                                         match fallback.await {
-                                            Err(EnvironmentSecretError::ReadFailed { cause, .. }) => account_failure = Some(cause),
+                                            Err(error) => account_failure = Some(error),
                                             other => return other,
                                         }
                                     }
                                     result
                                 },
                                 result = &mut fallback => match result {
-                                    Err(EnvironmentSecretError::ReadFailed { cause, .. }) => {
-                                        account_failure = Some(cause);
+                                    Err(error) => {
+                                        account_failure = Some(error);
                                         read.await
                                     }
                                     other => return other,
@@ -753,7 +754,9 @@ async fn read_with_credentials(
                     Ok(Err(_)) => LookupFailure::Unknown,
                     Err(_) => {
                         attempt_timed_out = true;
-                        breaker.mark_silent(breaker_key);
+                        if attempt_deadline <= deadline {
+                            breaker.mark_silent(breaker_key);
+                        }
                         if connect.endpoints.len() > 1 {
                             LookupFailure::TimedOut
                         } else {
@@ -792,10 +795,7 @@ async fn read_with_credentials(
             }
             match (
                 match account_failure {
-                    Some(cause) => Err(EnvironmentSecretError::read_failed(
-                        Via::ServiceAccount,
-                        cause,
-                    )),
+                    Some(error) => Err(error),
                     None => {
                         read_reference(binary, &Credential::ServiceAccount(token), reference).await
                     }
