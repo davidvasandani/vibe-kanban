@@ -2255,7 +2255,12 @@ esac
             tokio::time::Instant::now() + Duration::from_millis(250),
         );
         tokio::pin!(read);
+        let startup = Instant::now();
         while calls(&binary).is_empty() {
+            assert!(
+                startup.elapsed() < Duration::from_secs(10),
+                "fake provider did not start"
+            );
             tokio::select! {
                 result = &mut read => panic!("read ended before provider startup: {result:?}"),
                 _ = tokio::task::yield_now() => (),
