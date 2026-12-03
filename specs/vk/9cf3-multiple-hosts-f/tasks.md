@@ -50,7 +50,7 @@ changes.
 
 ## Phase 2: Setup
 
-- [ ] T005 Run `pnpm install --frozen-lockfile` in the worktree. No file
+- [x] T005 Run `pnpm install --frozen-lockfile` in the worktree. No file
       changes. Required before verification (repository guidelines).
 
 ## Phase 3: Core (all in `environment_secrets.rs`, so serial)
@@ -158,43 +158,18 @@ covers.
       `OP_CONNECT_HOST` is the ambient VIP.
       File: `docs/settings/projects-repositories.mdx` (near lines 221-229)
 
-## Phase 6: Homelab VK module (separate repo and PR; paths unconfirmed)
+## Phase 6. Vibe Kanban deployment
 
-Applies to hosts that run a Connect listener. The coordinator and any host
-without a listener stay unset. Needs a session that can read `homelab`.
-
-- [x] T024 Locate the VK service module and the option that already sets
-      `OP_CONNECT_HOST` (the VIP) and `VK_SERVER_OP_CONNECT_TOKEN_FILE`. Record
-      the file and option names in
-      `specs/vk/9cf3-multiple-hosts-f/research.md` ("Not verified" section).
-      Confirm `http://<vip>:8081` is the deployed VIP.
-      Read-only in `homelab`; writes `research.md`.
-- [x] T025 Add a per-host option (default `null`) for the node-local listener
-      URL, derived from the host's own Connect module (listen address and
-      port), not a literal.
-      File: `homelab/<vk-module>.nix` (path from T024) (depends on T024)
-- [x] T026 When the option is non-null, set `VK_OP_CONNECT_LOCAL_HOST` in the
-      VK service environment. Do not add a second variable: the existing
-      `OP_CONNECT_HOST` is the binding. When null, set nothing. No token in the
-      unit environment or the Nix store.
-      File: `homelab/<vk-module>.nix` (depends on T025)
-- [x] T027 Add a Nix `assertions` entry: local option set requires the VIP
-      option set and a different value.
-      File: `homelab/<vk-module>.nix` (depends on T026)
-- [x] T028 Enable the option on each host that runs a Connect listener, pointing
-      at that host's listener. Leave the coordinator and listener-less hosts
-      untouched.
-      File: `homelab/hosts/<host>/...` per listener host (paths from T024)
-      (depends on T027)
-- [ ] T029 Verify on one listener host: stop the listener and confirm launches
-      fall back to the VIP; restore it and confirm local is used. On the
-      coordinator confirm no local attempt. Record results in the wiki
-      (`implementation-plan.md` step 4). No file changes in code.
-      (depends on T028 and the VK release containing T012)
+- [x] T024 Confirm the VIP and locate the VK rebuild module in homelab.
+- [x] T025 Derive the loopback URL from the enabled Connect service's API port.
+- [x] T026 Set `VK_OP_CONNECT_LOCAL_HOST` for applicable VK units.
+- [x] T027 Only enable local routing on units with an existing Connect host. The resolver deduplicates matching endpoints.
+- [x] T028 Evaluate the actual think2 coordinator and think4 worker environments. The coordinator receives only the VIP. The worker receives the VIP and loopback on port 8081.
+- [ ] T029 Verify local success and local failure with VIP recovery using the controlled test listener.
 
 ## Phase 7: Final verification
 
-- [ ] T030 Run `pnpm run format`.
+- [x] T030 Run `pnpm run format`.
 - [ ] T031 Run `cargo test -p services environment_secrets`, then
       `pnpm run backend:check` and `pnpm run lint`. Fix findings.
       (depends on T005, T012, T021)

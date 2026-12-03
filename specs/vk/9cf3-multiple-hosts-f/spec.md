@@ -137,23 +137,10 @@ None. These were resolved from repository evidence:
 
 The exact name of the host setting is a planning detail, not a spec question.
 
-## Notes
+## Deployment scope
 
-- Output path: the command named `specs/vk/723d-don-t-run-auto-f/spec.md`. That
-  file holds a different feature's finished spec, so this spec lives next to
-  its technical spec instead.
-- Branch: stays on `vk/9cf3-multiple-hosts-f`, as requested. Nothing was
-  committed.
-- Clarification evidence: `crates/services/src/services/environment_secrets.rs`
-  (per-host `ConnectBreaker` with a 10 s attempt timeout and 60 s cooldown;
-  `op read` failures classified from stderr; `InvalidValue` returned before any
-  fallback; Connect host and token read only as an organization literal pair;
-  the server-level Connect token file) and
-  `docs/settings/organization-settings.mdx`. The `../homelab` repository was
-  not readable from this session, so the deployment facts taken from the
-  request (the existing `OP_CONNECT_HOST` VIP, an optional per-host listener)
-  are not checked against it. Confirm them there before planning.
-- Review note: this revision drops the earlier rule that not-found and
-  token-rejected answers are never retried. `op` hides the real cause, and a
-  local listener can fail for reasons the VIP does not share, so every failed
-  lookup retries once.
+The resolver uses the operator-configured listener only for a Connect credential
+whose endpoint matches the process's configured VIP. Other organizations keep
+using their selected endpoint. The VK deployment derives the loopback address
+from the Connect API port on nodes that host a listener. In this deployment,
+think2 performs launch resolution and has only the VIP. See `research.md`.
