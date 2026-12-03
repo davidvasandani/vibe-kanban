@@ -554,6 +554,8 @@ async fn resolve_with_binary(
     binary: &Path,
     breaker: &ConnectBreaker,
 ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
+    // Reserve at most one attempt timeout for unsuccessful local reads.
+    // Successful local reads are useful work and do not consume this allowance.
     let mut local_budget = breaker.attempt_timeout;
     let mut resolved = HashMap::<String, String>::new();
     for (name, value) in values.iter_mut() {
@@ -643,7 +645,7 @@ async fn read_with_credentials(
                 let outcome =
                     tokio::time::timeout(timeout, read_reference(binary, &attempt, reference))
                         .await;
-                if local {
+                if local && !matches!(outcome, Ok(Ok(_))) {
                     *local_budget = local_budget.saturating_sub(started.elapsed());
                 }
                 match outcome {
