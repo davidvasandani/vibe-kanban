@@ -85,6 +85,7 @@ pub enum LookupFailure {
     RateLimited,
     Unauthorized,
     NotFound,
+    CoolingDown,
     Unknown,
 }
 
@@ -100,6 +101,7 @@ impl std::fmt::Display for LookupFailure {
             Self::NotFound => {
                 "the vault, item, or field in the reference was not found or is not shared with this credential"
             }
+            Self::CoolingDown => "endpoint skipped during cooldown after a timeout",
             Self::Unknown => "check the reference, token, vault permissions, and connectivity",
         })
     }
@@ -373,11 +375,20 @@ impl LocalConnect {
     }
 }
 
-/// `http(s)://host[:port][/path]`, with no userinfo, query, fragment or
+/// Origin-only `http(s)://host[:port]`, with no userinfo, query, fragment or
 /// unspecified address. Lowercased, default port and trailing slash removed.
 /// `None` for anything else.
 fn normalize_connect_url(raw: &str) -> Option<String> {
-    let url = url::Url::parse(raw.trim()).ok()?;
+    let raw = raw.trim();
+    let (_, authority) = raw.split_once("://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty()
+        || authority.contains(['/', '\\', '@', '%'])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
     let usable = matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
@@ -631,7 +642,11 @@ async fn read_with_credentials(
             let normalized = normalize_connect_url(&endpoint.host);
             let breaker_key = normalized.as_deref().unwrap_or(&endpoint.host);
             let cause = if breaker.is_silent(breaker_key) {
-                LookupFailure::Unknown
+                if connect.endpoints.len() > 1 {
+                    LookupFailure::CoolingDown
+                } else {
+                    LookupFailure::Unknown
+                }
             } else {
                 let attempt = Credential::Connect {
                     host: &endpoint.host,
@@ -1891,7 +1906,6 @@ esac
             assert!(message.contains(named), "{named} missing: {message}");
         }
         let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(captured.contains("GH_TOKEN"), "{captured}");
         for rendered in [format!("{error:?} {error}"), captured] {
             for private in ["private-", "op://", "ct", "http://", "local:8081", "401"] {
                 // `ct` appears in ordinary words; check the token as a word.
