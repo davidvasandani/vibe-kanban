@@ -176,8 +176,10 @@ shown without the quotes.
    host configuration, not a secret, and organisation Env Vars cannot set it. The
    service's own `OP_CONNECT_HOST` must name the shared Connect address that
    listener replicates. Vibe Kanban then tries the local listener first and, if
-   that read fails for any reason, retries through the shared address with the
-   same token. The local listener is used only for credentials whose
+   the CLI lookup fails, retries through the shared address with the same token.
+   A returned field containing NUL, invalid UTF-8, or more than 64 KiB stops
+   resolution immediately. The 30-second launch resolution deadline covers
+   all references and attempts. The local listener is used only for credentials whose
    `OP_CONNECT_HOST` equals the service's own `OP_CONNECT_HOST`, so a token
    issued for another Connect server is never sent to it. Each address has its
    own 10-second limit and 60-second skip. Without `VK_OP_CONNECT_LOCAL_HOST`,
