@@ -346,16 +346,27 @@ impl LocalConnect {
     /// `Ok(None)` when no local listener applies. A set but unusable
     /// configuration is an error naming the variable, never a silent fallback.
     /// No value is ever echoed.
-    fn from_env(
-        env: impl Fn(&str) -> Option<String>,
+    fn from_env<T: AsRef<std::ffi::OsStr>>(
+        env: impl Fn(&str) -> Option<T>,
     ) -> Result<Option<Self>, EnvironmentSecretError> {
-        let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
-        let Some(local) = set(LOCAL_CONNECT_HOST) else {
+        let invalid = |variable| EnvironmentSecretError::LocalConnectConfig { variable };
+        let set = |name: &'static str| {
+            env(name)
+                .map(|value| {
+                    value
+                        .as_ref()
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or(invalid(name))
+                })
+                .transpose()
+                .map(|value| value.filter(|s| !s.trim().is_empty()))
+        };
+        let Some(local) = set(LOCAL_CONNECT_HOST)? else {
             return Ok(None);
         };
-        let invalid = |variable| EnvironmentSecretError::LocalConnectConfig { variable };
         let local = normalize_connect_url(&local).ok_or(invalid(LOCAL_CONNECT_HOST))?;
-        let vip = set(CONNECT_HOST)
+        let vip = set(CONNECT_HOST)?
             .and_then(|vip| normalize_connect_url(&vip))
             .ok_or(invalid(CONNECT_HOST))?;
         Ok((local != vip).then_some(Self { local, vip }))
@@ -457,7 +468,7 @@ pub async fn resolve_environment_secrets(
     resolve_with_provider(
         values,
         fallback.as_deref(),
-        || LocalConnect::from_env(|name| std::env::var(name).ok()),
+        || LocalConnect::from_env(|name| std::env::var_os(name)),
         effective_binary_for(CliToolId::Op),
     )
     .await
@@ -617,7 +628,9 @@ async fn read_with_credentials(
             // token and not-found failures alike, so it never decides whether
             // the next endpoint is tried.
             let mut attempt_timed_out = false;
-            let cause = if breaker.is_silent(&endpoint.host) {
+            let normalized = normalize_connect_url(&endpoint.host);
+            let breaker_key = normalized.as_deref().unwrap_or(&endpoint.host);
+            let cause = if breaker.is_silent(breaker_key) {
                 LookupFailure::Unknown
             } else {
                 let attempt = Credential::Connect {
@@ -640,7 +653,7 @@ async fn read_with_credentials(
                     Ok(Err(_)) => LookupFailure::Unknown,
                     Err(_) => {
                         attempt_timed_out = true;
-                        breaker.mark_silent(&endpoint.host);
+                        breaker.mark_silent(breaker_key);
                         LookupFailure::Unknown
                     }
                 }
