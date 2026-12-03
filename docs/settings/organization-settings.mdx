@@ -169,6 +169,23 @@ shown without the quotes.
    configured, `OP_SERVICE_ACCOUNT_TOKEN` is optional. Connect settings are never
    taken from the Vibe Kanban service environment, so each organisation only
    resolves references with credentials it supplied itself.
+
+   Operators can also run a Connect listener on the same machine as Vibe Kanban
+   and set `VK_OP_CONNECT_LOCAL_HOST` to its address (for example
+   `http://172.16.100.104:8081`) in the Vibe Kanban service environment. This is
+   host configuration, not a secret, and organisation Env Vars cannot set it. The
+   service's own `OP_CONNECT_HOST` must name the shared Connect address that
+   listener replicates. Vibe Kanban then tries the local listener first and, if
+   the CLI lookup fails, retries through the shared address with the same token.
+   A returned field containing NUL, invalid UTF-8, or more than 64 KiB stops
+   resolution immediately. The 30-second launch resolution deadline covers
+   all references and attempts. Once failed local reads have consumed five seconds
+   in a batch, remaining reads try the shared address first and can still recover locally. The local listener is used only for credentials whose
+   `OP_CONNECT_HOST` equals the service's own `OP_CONNECT_HOST`, so a token
+   issued for another Connect server is never sent to it. Each address has its
+   own 10-second limit and 60-second skip. Without `VK_OP_CONNECT_LOCAL_HOST`,
+   behaviour is unchanged. Setting it without a valid `OP_CONNECT_HOST` on the
+   service makes Connect lookups fail with an error that names the setting.
 4. Add your variable with the complete `op://vault/item/field` reference as its
    value. Section-qualified references are supported by the CLI as well.
 5. Start a new agent execution, script, development server, or workspace terminal.
@@ -194,6 +211,8 @@ CLI's own error output, which is never shown, logged, or stored:
 | rejected the token | Replace the token for the credential named in the message (`OP_SERVICE_ACCOUNT_TOKEN` or `OP_CONNECT_TOKEN`) with a current, unrevoked one. |
 | not found or is not shared with this credential | Fix the vault, item, or field in the reference, or grant that credential access to the vault. |
 | check the reference, token, vault permissions, and connectivity | Unrecognised failure, or Connect did not answer within 10 seconds. Check all of these, plus the CLI installation. |
+| through the local 1Password Connect listener (VK_OP_CONNECT_LOCAL_HOST) … and through 1Password Connect (OP_CONNECT_HOST) | Both addresses failed, each with its own cause from the rows above. The 1Password CLI reports several causes as one failure, so a cause is a best guess. Check the listener is running on this machine, then the shared address and the token. |
+| VK_OP_CONNECT_LOCAL_HOST is not usable | The setting is not a valid `http(s)` address, or the service has no valid `OP_CONNECT_HOST`. Fix the service environment. |
 | needs both OP_CONNECT_HOST and OP_CONNECT_TOKEN | Only one of the Connect settings is set, or one is a reference. Set both as literals, or remove both. |
 
 The lookup phase has a 30-second limit. Fields must be NUL-free UTF-8 text no

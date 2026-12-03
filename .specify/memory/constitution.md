@@ -1700,3 +1700,46 @@ isolation still applies to the push.
 Principles II, III and IV govern this fix. Verify rendered table sizing in a
 narrow pane and reuse the shared editor so both frontends benefit. The existing
 principles cover this task.
+
+## Review for vk/9cf3-multiple-hosts-f
+
+Applied `/speckit.constitution` for local-first 1Password Connect reads: try
+the Connect endpoint on the resolving host first, then the configured virtual
+IP. No principle or version change is required; every existing principle is
+preserved.
+
+- XLV: both attempts use the same settings-owned token for the same target. An
+  unreadable entry fails closed. Falling back to the VIP is an endpoint
+  change, never an identity change. Tokens stay command-scoped and unlogged.
+- LV: a failure names the env var or owner, the configuration input of each
+  endpoint attempted (`VK_OP_CONNECT_LOCAL_HOST`, `OP_CONNECT_HOST`) and a fixed
+  cause category for each, so a dead local endpoint, a dead VIP and both dead
+  are distinguishable. Addresses, references, tokens and raw provider text are
+  never named. `op read` reports several causes as one generic failure, so a
+  cause category is a best-effort label, not a routing signal.
+- XXIII: the coordinator resolves at launch and carries the result in the
+  dispatch snapshot. Workers do not re-resolve with their own endpoint choice.
+- XLIII: each attempt has its own deadline (the per-host timeout breakers in
+  the project wiki), so the pair fits inside the caller's budget.
+- XXI: GitHub owner tokens keep using the one shared resolver. Do not add a
+  second fallback rule at that call site.
+- II: tests cover local success, local failure with VIP recovery, and failure
+  of both endpoints, and assert that no credential reaches logs or errors.
+  Single-endpoint installs behave as before.
+
+Bind the local endpoint to the VIP it replicates. The server process already
+carries the operator-configured VIP as ambient `OP_CONNECT_HOST`. The local
+attempt runs only when the credential's normalized host equals that ambient
+value, so an organization token issued for another Connect server is never sent
+to the operator's listener. The local address (`VK_OP_CONNECT_LOCAL_HOST`) comes
+from the process environment only, never from organization input. Setting it
+without an ambient VIP is a configuration error, not a silent fallback.
+
+Retry on the VIP after any non-terminal local failure. `op read` collapses
+connect errors, timeouts, rejected tokens and not-found items into one opaque
+failure, so its output cannot tell a dead listener from a stale replica. A
+local replica can lack an item or hold an outdated token while the VIP is
+correct, so the VIP is authoritative. Only an invalid value (too large, NUL,
+non-UTF-8) is terminal and skips the VIP and the service account. A bad token
+costs a second rejected request at the VIP; the error then names both
+endpoints. This replaces the earlier transport-only fallback rule.

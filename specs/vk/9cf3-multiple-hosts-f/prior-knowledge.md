@@ -1,0 +1,1 @@
+The project wiki documents coordinator-side launch resolution, explicit organization opt-in, per-host timeout breakers, and service-account fallback. Keep each attempt scoped to the same authorized token. GitHub owner tokens use the shared resolver.

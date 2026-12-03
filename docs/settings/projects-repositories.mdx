@@ -220,6 +220,7 @@ never inherit a token:
 | --- | --- |
 | `VK_SERVER_OP_CONNECT_TOKEN_FILE` | A 1Password Connect token. It requires `OP_CONNECT_HOST`. Tried first. |
 | `VK_SERVER_OP_SERVICE_ACCOUNT_TOKEN_FILE` | A service-account token. Used when Connect fails. |
+| `VK_OP_CONNECT_LOCAL_HOST` | Optional address of a Connect listener on this machine. It is host configuration, not a secret. Tried before `OP_CONNECT_HOST`, and only because that is the shared address the listener replicates. |
 
 Each file holds one raw line: no `NAME=` prefix and no surrounding spaces. A
 trailing newline is fine. The service's own `OP_SERVICE_ACCOUNT_TOKEN`, if it
