@@ -665,6 +665,7 @@ async fn read_with_credentials(
     // One entry per Connect endpoint attempted, in order.
     let mut failures: Vec<(EndpointKind, LookupFailure)> = Vec::new();
     let mut timed_out = false;
+    let mut account_failure = None;
     if let Some(connect) = &credentials.connect {
         // Preserve a full timeout for each started read. Once slow local
         // failures have used the batch budget, the VIP goes first, and local is
@@ -683,14 +684,6 @@ async fn read_with_credentials(
             let local = endpoint.kind == EndpointKind::Local;
             // When VIP has already failed, keep half the remaining batch
             // deadline available for a configured service-account fallback.
-            let attempt_timeout =
-                if local && !failures.is_empty() && credentials.service_account.is_some() {
-                    breaker
-                        .attempt_timeout
-                        .min(deadline.saturating_duration_since(tokio::time::Instant::now()) / 2)
-                } else {
-                    breaker.attempt_timeout
-                };
             let cause = if breaker.is_silent(breaker_key) {
                 if connect.endpoints.len() > 1 {
                     LookupFailure::CoolingDown
@@ -703,12 +696,53 @@ async fn read_with_credentials(
                     token: &connect.token,
                 };
                 let started = Instant::now();
-                let cause = match tokio::time::timeout(
-                    attempt_timeout,
+                let read = tokio::time::timeout(
+                    breaker.attempt_timeout,
                     read_reference(binary, &attempt, reference),
-                )
-                .await
+                );
+                tokio::pin!(read);
+                // In VIP-first recovery, start the account fallback if the
+                // local retry has consumed half the remaining launch time.
+                // Keep the local read alive until its original deadline.
+                let result = if let Some(token) = credentials
+                    .service_account
+                    .as_ref()
+                    .filter(|_| local && !failures.is_empty())
                 {
+                    let reserve =
+                        deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+                    tokio::select! {
+                        biased;
+                        result = &mut read => result,
+                        _ = tokio::time::sleep(reserve) => {
+                            let account = Credential::ServiceAccount(token);
+                            let fallback = read_reference(binary, &account, reference);
+                            tokio::pin!(fallback);
+                            tokio::select! {
+                                biased;
+                                result = &mut read => {
+                                    if !matches!(result, Ok(Ok(_)) | Ok(Err(EnvironmentSecretError::InvalidValue))) {
+                                        match fallback.await {
+                                            Err(EnvironmentSecretError::ReadFailed { cause, .. }) => account_failure = Some(cause),
+                                            other => return other,
+                                        }
+                                    }
+                                    result
+                                },
+                                result = &mut fallback => match result {
+                                    Err(EnvironmentSecretError::ReadFailed { cause, .. }) => {
+                                        account_failure = Some(cause);
+                                        read.await
+                                    }
+                                    other => return other,
+                                },
+                            }
+                        },
+                    }
+                } else {
+                    read.await
+                };
+                let cause = match result {
                     Ok(Ok(value)) => return Ok(value),
                     // The field itself is unusable; no other endpoint or the
                     // service account would return different bytes.
@@ -719,9 +753,7 @@ async fn read_with_credentials(
                     Ok(Err(_)) => LookupFailure::Unknown,
                     Err(_) => {
                         attempt_timed_out = true;
-                        if attempt_timeout == breaker.attempt_timeout {
-                            breaker.mark_silent(breaker_key);
-                        }
+                        breaker.mark_silent(breaker_key);
                         if connect.endpoints.len() > 1 {
                             LookupFailure::TimedOut
                         } else {
@@ -759,7 +791,15 @@ async fn read_with_credentials(
                 );
             }
             match (
-                read_reference(binary, &Credential::ServiceAccount(token), reference).await,
+                match account_failure {
+                    Some(cause) => Err(EnvironmentSecretError::read_failed(
+                        Via::ServiceAccount,
+                        cause,
+                    )),
+                    None => {
+                        read_reference(binary, &Credential::ServiceAccount(token), reference).await
+                    }
+                },
                 dual,
             ) {
                 (Err(EnvironmentSecretError::ReadFailed { cause, .. }), Some((local, vip))) => {
@@ -2187,6 +2227,26 @@ esac
             tokio::time::Instant::now() + RESOLVE_TIMEOUT,
         )
         .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_local_recovery_survives_a_rejected_account_fallback() {
+        let (_dir, binary) = fake_hosts_op("sleep 0.3; printf local", "exit 1", "exit 1");
+        let breaker = ConnectBreaker::new(Duration::from_secs(2), Duration::from_secs(5));
+        let mut spent = breaker.attempt_timeout;
+        let result = read_with_credentials(
+            &binary,
+            &local_first(VIP, Some("sa")),
+            "op://v/a/f",
+            "A",
+            &breaker,
+            &mut spent,
+            tokio::time::Instant::now() + Duration::from_millis(450),
+        )
+        .await;
+        assert_eq!(result.unwrap(), "local");
+        assert_eq!(calls(&binary), ["vip", "local", "sa"]);
     }
 
     #[cfg(unix)]
