@@ -97,30 +97,30 @@ errors (constitution XLV, LV, XXIII).
 
 ## Acceptance Criteria
 
-- [ ] With a working local listener, a lookup succeeds and a fake VIP records
+- [x] With a working local listener, a lookup succeeds and a fake VIP records
       no request.
-- [ ] With a failing local listener and a working VIP, the lookup succeeds, and
+- [x] With a failing local listener and a working VIP, the lookup succeeds, and
       the requests arrive local first, then VIP, once each.
-- [ ] A local failure of any kind that `op` reports (including not-found and
+- [x] A local failure of any kind that `op` reports (including not-found and
       token-rejected output) is retried through the VIP once, and the VIP
       answer is returned.
-- [ ] A value that is too large, contains NUL, or is not UTF-8 from the local
+- [x] A value that is too large, contains NUL, or is not UTF-8 from the local
       listener is returned as the existing invalid-value error, with no VIP
       request and no service-account request.
-- [ ] With both endpoints failing and no service account, the lookup fails with
+- [x] With both endpoints failing and no service account, the lookup fails with
       an error naming the variable and a cause for each endpoint, and no
       captured log, error or output contains the token, the reference, the
       value, or the local address.
-- [ ] With no local address configured, there is no local attempt and no extra
+- [x] With no local address configured, there is no local attempt and no extra
       delay, and the requests, results and errors match those before the
       change.
-- [ ] A silent local listener does not stop later lookups from reaching the
+- [x] A silent local listener does not stop later lookups from reaching the
       VIP, and does not stop later lookups from retrying the local listener
       after its cooldown. A silent VIP behaves the same toward the local
       listener.
-- [ ] Service-account fallback and invalid-value cases keep their existing test
+- [x] Service-account fallback and invalid-value cases keep their existing test
       results unchanged.
-- [ ] The documentation for the Connect settings describes the optional local
+- [x] The documentation for the Connect settings describes the optional local
       address, local-first resolution, and the case with no local address.
 
 ## Open Questions

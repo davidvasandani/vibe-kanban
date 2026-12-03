@@ -58,7 +58,7 @@ changes.
 Every task in this phase edits
 `crates/services/src/services/environment_secrets.rs`, except T007.
 
-- [ ] T006 Add `Via::ConnectLocal`, `EnvironmentSecretError::ConnectFailed
+- [x] T006 Add `Via::ConnectLocal`, `EnvironmentSecretError::ConnectFailed
       { variable, local, vip }` and `EnvironmentSecretError::LocalConnectConfig
       { variable }`, with messages from `contracts/resolution-behavior.md`.
       Messages carry names and fixed categories only.
@@ -66,7 +66,7 @@ Every task in this phase edits
 - [x] T007 [P] Map the two new variants to `ApiError::BadRequest` beside their
       siblings.
       File: `crates/server/src/error.rs` (near line 198)
-- [ ] T008 Add `LocalConnect::from_env(env: impl Fn(&str) -> Option<String>)`
+- [x] T008 Add `LocalConnect::from_env(env: impl Fn(&str) -> Option<String>)`
       and a `normalize_connect_url` helper, modelled on
       `server_credentials_from`. Reads `VK_OP_CONNECT_LOCAL_HOST` and ambient
       `OP_CONNECT_HOST`. Rules: both blank gives `Ok(None)`; local set without
@@ -76,11 +76,11 @@ Every task in this phase edits
       Uses `url::Url` (already a dependency). Never echoes a value.
       File: `crates/services/src/services/environment_secrets.rs`
       (depends on T006)
-- [ ] T009 Extend the test fake (`fake_op` / `fake_routed_op`) with a per-host
+- [x] T009 Extend the test fake (`fake_op` / `fake_routed_op`) with a per-host
       branch and a call log recording each call's host, so order and counts
       are assertable. Existing tests must pass unchanged.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T010 Change `Credentials.connect` to `ConnectCredential { token,
+- [x] T010 Change `Credentials.connect` to `ConnectCredential { token,
       endpoints: Vec<Endpoint> }`, add `Endpoint { host, kind }`, and give
       `select_credentials` a `&LocalConnect` argument. Include the local
       endpoint only when configured, the normalized credential host equals the
@@ -88,7 +88,7 @@ Every task in this phase edits
       `IncompleteConnect` and `usable_literal` first and unchanged.
       File: `crates/services/src/services/environment_secrets.rs`
       (depends on T008)
-- [ ] T011 Replace the single Connect block in `read_with_credentials` with a
+- [x] T011 Replace the single Connect block in `read_with_credentials` with a
       loop over `endpoints`: skip silent hosts, `Ok` returns, `InvalidValue`
       returns, anything else is recorded (and `mark_silent` on timeout), then
       continue. Service-account step stays after the loop. Build `ConnectFailed`
@@ -97,7 +97,7 @@ Every task in this phase edits
       `kind` only.
       File: `crates/services/src/services/environment_secrets.rs`
       (depends on T006, T010)
-- [ ] T012 Thread `LocalConnect` through `resolve_with_provider` and
+- [x] T012 Thread `LocalConnect` through `resolve_with_provider` and
       `resolve_environment_secrets` (read once from the process environment),
       and update the `map_err` in `resolve_with_binary` and `without_variable`
       so the new variants get the variable name.
@@ -109,38 +109,38 @@ Every task in this phase edits
 Same file as Phase 3, so serial. Each test names the acceptance criterion it
 covers.
 
-- [ ] T013 `from_env` table: both unset, blank, only local set, ambient VIP
+- [x] T013 `from_env` table: both unset, blank, only local set, ambient VIP
       missing, userinfo, query, fragment, bad scheme, `0.0.0.0`, `::`, local
       equals VIP, case/default-port/trailing-slash normalization.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T014 Local works and VIP is not contacted; local fails and VIP works with
+- [x] T014 Local works and VIP is not contacted; local fails and VIP works with
       call log exactly `local`, `vip`; table of exit codes and stderr
       (including not-found and token-rejected) each retried once.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T015 Invalid value (too large, NUL, non-UTF-8) from local is terminal: no
+- [x] T015 Invalid value (too large, NUL, non-UTF-8) from local is terminal: no
       `vip` call, no service-account call.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T016 Both endpoints fail with no service account gives `ConnectFailed`;
+- [x] T016 Both endpoints fail with no service account gives `ConnectFailed`;
       message names the variable and both causes. Captured error, `Debug` and
       `tracing` output contain no token, reference, value or local address.
       Service account tried only after both endpoints fail.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T017 Binding: org host differs from the ambient VIP, so no `local` call
+- [x] T017 Binding: org host differs from the ambient VIP, so no `local` call
       and the token never reaches the local host; equal after normalization,
       so local is called. Operator token (`server_credentials`) uses the same
       rule against the same ambient value.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T018 Breaker with a paused clock: silent local is skipped and the VIP is
+- [x] T018 Breaker with a paused clock: silent local is skipped and the VIP is
       still reached; local is retried after 60 s; mirror case for a silent VIP.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T019 No local address: calls, results and errors equal today's. Single
+- [x] T019 No local address: calls, results and errors equal today's. Single
       endpoint keeps `ReadFailed { via: Connect }`. Local equals VIP makes no
       extra attempt.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T020 Extend `reader_does_not_put_token_in_argv...`: the local-endpoint
+- [x] T020 Extend `reader_does_not_put_token_in_argv...`: the local-endpoint
       child has no `VK_OP_CONNECT_LOCAL_HOST` and no service-account token.
       File: `crates/services/src/services/environment_secrets.rs` (tests)
-- [ ] T021 [P] Worker guard: a test scans `crates/` sources for
+- [x] T021 [P] Worker guard: a test scans `crates/` sources for
       `environment_secrets::` and fails on a caller outside the allow list
       (`local-deployment/src/container.rs`, `github_credentials.rs`,
       `github_owner_tokens.rs`). Enforces FR-15.
@@ -165,7 +165,7 @@ covers.
 - [x] T026 Set `VK_OP_CONNECT_LOCAL_HOST` for applicable VK units.
 - [x] T027 Only enable local routing on units with an existing Connect host. The resolver deduplicates matching endpoints.
 - [x] T028 Evaluate the actual think2 coordinator and think4 worker environments. The coordinator receives only the VIP. The worker receives the VIP and loopback on port 8081.
-- [ ] T029 Verify local success and local failure with VIP recovery using the controlled test listener.
+- [x] T029 Verify local success and local failure with VIP recovery using the controlled test listener.
 
 ## Phase 7: Final verification
 
@@ -173,7 +173,7 @@ covers.
 - [ ] T031 Run `cargo test -p services environment_secrets`, then
       `pnpm run backend:check` and `pnpm run lint`. Fix findings.
       (depends on T005, T012, T021)
-- [ ] T032 Run the acceptance checklist in `spec.md` against the tests and
+- [x] T032 Run the acceptance checklist in `spec.md` against the tests and
       tick each box.
       File: `specs/vk/9cf3-multiple-hosts-f/spec.md`
 - [x] T033 Reconcile the constitution's transport-only fallback line with
