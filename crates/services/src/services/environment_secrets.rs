@@ -499,9 +499,10 @@ async fn resolve_with_provider(
         return Ok(values);
     }
     let credentials = select_credentials(&values, fallback, local)?;
-    tokio::time::timeout(RESOLVE_TIMEOUT, async {
+    let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
+    tokio::time::timeout_at(deadline, async {
         let binary = binary.await.ok_or(EnvironmentSecretError::MissingCli)?;
-        resolve_with_binary(values, &credentials, &binary, &CONNECT_BREAKER).await
+        resolve_until(values, &credentials, &binary, &CONNECT_BREAKER, deadline).await
     })
     .await
     .map_err(|_| EnvironmentSecretError::TimedOut)?
@@ -572,11 +573,29 @@ fn select_credentials(
     })
 }
 
+#[cfg(test)]
 async fn resolve_with_binary(
+    values: HashMap<String, String>,
+    credentials: &Credentials,
+    binary: &Path,
+    breaker: &ConnectBreaker,
+) -> Result<HashMap<String, String>, EnvironmentSecretError> {
+    resolve_until(
+        values,
+        credentials,
+        binary,
+        breaker,
+        tokio::time::Instant::now() + RESOLVE_TIMEOUT,
+    )
+    .await
+}
+
+async fn resolve_until(
     mut values: HashMap<String, String>,
     credentials: &Credentials,
     binary: &Path,
     breaker: &ConnectBreaker,
+    deadline: tokio::time::Instant,
 ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
     let mut failed_local_time = Duration::ZERO;
     let mut resolved = HashMap::<String, String>::new();
@@ -595,6 +614,7 @@ async fn resolve_with_binary(
                 name,
                 breaker,
                 &mut failed_local_time,
+                deadline,
             )
             .await
             .map_err(|error| match error {
@@ -640,6 +660,7 @@ async fn read_with_credentials(
     name: &str,
     breaker: &ConnectBreaker,
     failed_local_time: &mut Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<String, EnvironmentSecretError> {
     // One entry per Connect endpoint attempted, in order.
     let mut failures: Vec<(EndpointKind, LookupFailure)> = Vec::new();
@@ -660,6 +681,16 @@ async fn read_with_credentials(
             let normalized = normalize_connect_url(&endpoint.host);
             let breaker_key = normalized.as_deref().unwrap_or(&endpoint.host);
             let local = endpoint.kind == EndpointKind::Local;
+            // When VIP has already failed, keep half the remaining batch
+            // deadline available for a configured service-account fallback.
+            let attempt_timeout =
+                if local && !failures.is_empty() && credentials.service_account.is_some() {
+                    breaker
+                        .attempt_timeout
+                        .min(deadline.saturating_duration_since(tokio::time::Instant::now()) / 2)
+                } else {
+                    breaker.attempt_timeout
+                };
             let cause = if breaker.is_silent(breaker_key) {
                 if connect.endpoints.len() > 1 {
                     LookupFailure::CoolingDown
@@ -673,7 +704,7 @@ async fn read_with_credentials(
                 };
                 let started = Instant::now();
                 let cause = match tokio::time::timeout(
-                    breaker.attempt_timeout,
+                    attempt_timeout,
                     read_reference(binary, &attempt, reference),
                 )
                 .await
@@ -688,7 +719,9 @@ async fn read_with_credentials(
                     Ok(Err(_)) => LookupFailure::Unknown,
                     Err(_) => {
                         attempt_timed_out = true;
-                        breaker.mark_silent(breaker_key);
+                        if attempt_timeout == breaker.attempt_timeout {
+                            breaker.mark_silent(breaker_key);
+                        }
                         if connect.endpoints.len() > 1 {
                             LookupFailure::TimedOut
                         } else {
@@ -708,7 +741,7 @@ async fn read_with_credentials(
                     ?cause,
                     timed_out = attempt_timed_out,
                     via = ?endpoint.kind.via(),
-                    "local 1Password Connect lookup failed; retrying through OP_CONNECT_HOST"
+                    "local 1Password Connect lookup failed"
                 );
             }
             failures.push((endpoint.kind, cause));
@@ -2151,6 +2184,7 @@ esac
             "A",
             &breaker(),
             &mut spent,
+            tokio::time::Instant::now() + RESOLVE_TIMEOUT,
         )
         .await
     }
