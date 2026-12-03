@@ -86,6 +86,7 @@ pub enum LookupFailure {
     Unauthorized,
     NotFound,
     CoolingDown,
+    BatchLimit,
     Unknown,
 }
 
@@ -101,6 +102,7 @@ impl std::fmt::Display for LookupFailure {
             Self::NotFound => {
                 "the vault, item, or field in the reference was not found or is not shared with this credential"
             }
+            Self::BatchLimit => "local endpoint skipped after slow failures in this launch",
             Self::CoolingDown => "endpoint skipped during cooldown after a timeout",
             Self::Unknown => "check the reference, token, vault permissions, and connectivity",
         })
@@ -576,6 +578,7 @@ async fn resolve_with_binary(
     binary: &Path,
     breaker: &ConnectBreaker,
 ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
+    let mut failed_local_time = Duration::ZERO;
     let mut resolved = HashMap::<String, String>::new();
     for (name, value) in values.iter_mut() {
         // Values saved before quote normalization may still carry the quotes
@@ -585,38 +588,45 @@ async fn resolve_with_binary(
                 value.clone_from(previous);
                 continue;
             }
-            *value = read_with_credentials(binary, credentials, &reference, name, breaker)
-                .await
-                .map_err(|error| match error {
-                    EnvironmentSecretError::ReadFailed { via, cause, .. } => {
-                        tracing::warn!(variable = %name, ?via, ?cause, "1Password lookup failed");
-                        EnvironmentSecretError::ReadFailed {
-                            variable: Some(name.clone()),
-                            via,
-                            cause,
-                        }
+            *value = read_with_credentials(
+                binary,
+                credentials,
+                &reference,
+                name,
+                breaker,
+                &mut failed_local_time,
+            )
+            .await
+            .map_err(|error| match error {
+                EnvironmentSecretError::ReadFailed { via, cause, .. } => {
+                    tracing::warn!(variable = %name, ?via, ?cause, "1Password lookup failed");
+                    EnvironmentSecretError::ReadFailed {
+                        variable: Some(name.clone()),
+                        via,
+                        cause,
                     }
+                }
+                EnvironmentSecretError::ConnectFailed {
+                    local,
+                    vip,
+                    service_account,
+                    ..
+                } => {
+                    tracing::warn!(
+                        variable = %name,
+                        ?local,
+                        ?vip,
+                        "1Password lookup failed through both Connect endpoints"
+                    );
                     EnvironmentSecretError::ConnectFailed {
+                        variable: Some(name.clone()),
                         local,
                         vip,
                         service_account,
-                        ..
-                    } => {
-                        tracing::warn!(
-                            variable = %name,
-                            ?local,
-                            ?vip,
-                            "1Password lookup failed through both Connect endpoints"
-                        );
-                        EnvironmentSecretError::ConnectFailed {
-                            variable: Some(name.clone()),
-                            local,
-                            vip,
-                            service_account,
-                        }
                     }
-                    other => other,
-                })?;
+                }
+                other => other,
+            })?;
             resolved.insert(reference, value.clone());
         }
     }
@@ -629,6 +639,7 @@ async fn read_with_credentials(
     reference: &str,
     name: &str,
     breaker: &ConnectBreaker,
+    failed_local_time: &mut Duration,
 ) -> Result<String, EnvironmentSecretError> {
     // One entry per Connect endpoint attempted, in order.
     let mut failures: Vec<(EndpointKind, LookupFailure)> = Vec::new();
@@ -641,7 +652,12 @@ async fn read_with_credentials(
             let mut attempt_timed_out = false;
             let normalized = normalize_connect_url(&endpoint.host);
             let breaker_key = normalized.as_deref().unwrap_or(&endpoint.host);
-            let cause = if breaker.is_silent(breaker_key) {
+            let local = endpoint.kind == EndpointKind::Local;
+            // Preserve a full timeout for each started read. Repeated slow
+            // local failures must leave time for VIP reads in this batch.
+            let cause = if local && *failed_local_time >= breaker.attempt_timeout / 2 {
+                LookupFailure::BatchLimit
+            } else if breaker.is_silent(breaker_key) {
                 if connect.endpoints.len() > 1 {
                     LookupFailure::CoolingDown
                 } else {
@@ -652,7 +668,8 @@ async fn read_with_credentials(
                     host: &endpoint.host,
                     token: &connect.token,
                 };
-                match tokio::time::timeout(
+                let started = Instant::now();
+                let cause = match tokio::time::timeout(
                     breaker.attempt_timeout,
                     read_reference(binary, &attempt, reference),
                 )
@@ -671,7 +688,11 @@ async fn read_with_credentials(
                         breaker.mark_silent(breaker_key);
                         LookupFailure::Unknown
                     }
+                };
+                if local {
+                    *failed_local_time += started.elapsed();
                 }
+                cause
             };
             timed_out |= attempt_timed_out;
             if endpoint.kind == EndpointKind::Local {
