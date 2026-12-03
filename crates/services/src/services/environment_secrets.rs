@@ -554,6 +554,7 @@ async fn resolve_with_binary(
     binary: &Path,
     breaker: &ConnectBreaker,
 ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
+    let mut local_budget = breaker.attempt_timeout;
     let mut resolved = HashMap::<String, String>::new();
     for (name, value) in values.iter_mut() {
         // Values saved before quote normalization may still carry the quotes
@@ -563,38 +564,45 @@ async fn resolve_with_binary(
                 value.clone_from(previous);
                 continue;
             }
-            *value = read_with_credentials(binary, credentials, &reference, name, breaker)
-                .await
-                .map_err(|error| match error {
-                    EnvironmentSecretError::ReadFailed { via, cause, .. } => {
-                        tracing::warn!(variable = %name, ?via, ?cause, "1Password lookup failed");
-                        EnvironmentSecretError::ReadFailed {
-                            variable: Some(name.clone()),
-                            via,
-                            cause,
-                        }
+            *value = read_with_credentials(
+                binary,
+                credentials,
+                &reference,
+                name,
+                breaker,
+                &mut local_budget,
+            )
+            .await
+            .map_err(|error| match error {
+                EnvironmentSecretError::ReadFailed { via, cause, .. } => {
+                    tracing::warn!(variable = %name, ?via, ?cause, "1Password lookup failed");
+                    EnvironmentSecretError::ReadFailed {
+                        variable: Some(name.clone()),
+                        via,
+                        cause,
                     }
+                }
+                EnvironmentSecretError::ConnectFailed {
+                    local,
+                    vip,
+                    service_account,
+                    ..
+                } => {
+                    tracing::warn!(
+                        variable = %name,
+                        ?local,
+                        ?vip,
+                        "1Password lookup failed through both Connect endpoints"
+                    );
                     EnvironmentSecretError::ConnectFailed {
+                        variable: Some(name.clone()),
                         local,
                         vip,
                         service_account,
-                        ..
-                    } => {
-                        tracing::warn!(
-                            variable = %name,
-                            ?local,
-                            ?vip,
-                            "1Password lookup failed through both Connect endpoints"
-                        );
-                        EnvironmentSecretError::ConnectFailed {
-                            variable: Some(name.clone()),
-                            local,
-                            vip,
-                            service_account,
-                        }
                     }
-                    other => other,
-                })?;
+                }
+                other => other,
+            })?;
             resolved.insert(reference, value.clone());
         }
     }
@@ -607,6 +615,7 @@ async fn read_with_credentials(
     reference: &str,
     name: &str,
     breaker: &ConnectBreaker,
+    local_budget: &mut Duration,
 ) -> Result<String, EnvironmentSecretError> {
     // One entry per Connect endpoint attempted, in order.
     let mut failures: Vec<(EndpointKind, LookupFailure)> = Vec::new();
@@ -617,19 +626,27 @@ async fn read_with_credentials(
             // token and not-found failures alike, so it never decides whether
             // the next endpoint is tried.
             let mut attempt_timed_out = false;
-            let cause = if breaker.is_silent(&endpoint.host) {
+            let local = endpoint.kind == EndpointKind::Local;
+            let timeout = if local {
+                *local_budget
+            } else {
+                breaker.attempt_timeout
+            };
+            let cause = if timeout.is_zero() || breaker.is_silent(&endpoint.host) {
                 LookupFailure::Unknown
             } else {
                 let attempt = Credential::Connect {
                     host: &endpoint.host,
                     token: &connect.token,
                 };
-                match tokio::time::timeout(
-                    breaker.attempt_timeout,
-                    read_reference(binary, &attempt, reference),
-                )
-                .await
-                {
+                let started = Instant::now();
+                let outcome =
+                    tokio::time::timeout(timeout, read_reference(binary, &attempt, reference))
+                        .await;
+                if local {
+                    *local_budget = local_budget.saturating_sub(started.elapsed());
+                }
+                match outcome {
                     Ok(Ok(value)) => return Ok(value),
                     // The field itself is unusable; no other endpoint or the
                     // service account would return different bytes.
@@ -640,7 +657,9 @@ async fn read_with_credentials(
                     Ok(Err(_)) => LookupFailure::Unknown,
                     Err(_) => {
                         attempt_timed_out = true;
-                        breaker.mark_silent(&endpoint.host);
+                        if timeout == breaker.attempt_timeout {
+                            breaker.mark_silent(&endpoint.host);
+                        }
                         LookupFailure::Unknown
                     }
                 }
@@ -1840,6 +1859,7 @@ esac
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
+                .without_time()
                 .with_writer(move || writer.clone())
                 .finish(),
         );
