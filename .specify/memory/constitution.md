@@ -1700,3 +1700,30 @@ isolation still applies to the push.
 Principles II, III and IV govern this fix. Verify rendered table sizing in a
 narrow pane and reuse the shared editor so both frontends benefit. The existing
 principles cover this task.
+
+## Review for vk/9cf3-multiple-hosts-f
+
+Applied `/speckit.constitution` for local-first 1Password Connect reads: try
+the Connect endpoint on the resolving host first, then the configured virtual
+IP. No principle or version change is required; every existing principle is
+preserved.
+
+- XLV: both attempts use the same settings-owned token for the same target. An
+  unreadable entry fails closed. Falling back to the VIP is an endpoint
+  change, never an identity change. Tokens stay command-scoped and unlogged.
+- LV: a failure names the env var or owner and a fixed cause category. Add a
+  category for "Connect unreachable" so a dead local endpoint, a dead VIP and
+  both dead are distinguishable. Hosts may be named; references, tokens and
+  raw provider text never are.
+- XXIII: the coordinator resolves at launch and carries the result in the
+  dispatch snapshot. Workers do not re-resolve with their own endpoint choice.
+- XLIII: each attempt has its own deadline (the per-host timeout breakers in
+  the project wiki), so the pair fits inside the caller's budget.
+- XXI: GitHub owner tokens keep using the one shared resolver. Do not add a
+  second fallback rule at that call site.
+- II: tests cover local success, local failure with VIP recovery, and failure
+  of both endpoints, and assert that no credential reaches logs or errors.
+  Single-endpoint installs behave as before.
+
+Fall back only on transport failure (connect error, timeout, 5xx). A rejected
+token or a not-found item is authoritative and does not retry on the VIP.
