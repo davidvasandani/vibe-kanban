@@ -224,15 +224,17 @@ pub enum EnvironmentSecretError {
     /// several causes as one generic failure, so each cause is a best-effort
     /// label. Holds no address, token, reference or value.
     #[error(
-        "1Password lookup{} failed through {}: {local}; and through {}: {vip}",
+        "1Password lookup{} failed through {}: {local}; and through {}: {vip}{}",
         variable.as_ref().map(|name| format!(" for {name}")).unwrap_or_default(),
         Via::ConnectLocal,
-        Via::Connect
+        Via::Connect,
+        service_account.map(|cause| format!("; and through {}: {cause}", Via::ServiceAccount)).unwrap_or_default()
     )]
     ConnectFailed {
         variable: Option<String>,
         local: LookupFailure,
         vip: LookupFailure,
+        service_account: Option<LookupFailure>,
     },
     #[error(
         "{variable} is not usable for local-first 1Password Connect reads; it needs a valid http(s) address, and the server's OP_CONNECT_HOST must name the VIP it replicates"
@@ -261,10 +263,16 @@ impl EnvironmentSecretError {
     pub fn without_variable(self) -> Self {
         match self {
             Self::ReadFailed { via, cause, .. } => Self::read_failed(via, cause),
-            Self::ConnectFailed { local, vip, .. } => Self::ConnectFailed {
+            Self::ConnectFailed {
+                local,
+                vip,
+                service_account,
+                ..
+            } => Self::ConnectFailed {
                 variable: None,
                 local,
                 vip,
+                service_account,
             },
             other => other,
         }
@@ -546,10 +554,15 @@ async fn resolve_with_binary(
     binary: &Path,
     breaker: &ConnectBreaker,
 ) -> Result<HashMap<String, String>, EnvironmentSecretError> {
+    let mut resolved = HashMap::<String, String>::new();
     for (name, value) in values.iter_mut() {
         // Values saved before quote normalization may still carry the quotes
         // 1Password adds when copying a reference; read the bare reference.
         if let Some(reference) = normalize_secret_reference(value) {
+            if let Some(previous) = resolved.get(&reference) {
+                value.clone_from(previous);
+                continue;
+            }
             *value = read_with_credentials(binary, credentials, &reference, name, breaker)
                 .await
                 .map_err(|error| match error {
@@ -561,7 +574,12 @@ async fn resolve_with_binary(
                             cause,
                         }
                     }
-                    EnvironmentSecretError::ConnectFailed { local, vip, .. } => {
+                    EnvironmentSecretError::ConnectFailed {
+                        local,
+                        vip,
+                        service_account,
+                        ..
+                    } => {
                         tracing::warn!(
                             variable = %name,
                             ?local,
@@ -572,10 +590,12 @@ async fn resolve_with_binary(
                             variable: Some(name.clone()),
                             local,
                             vip,
+                            service_account,
                         }
                     }
                     other => other,
                 })?;
+            resolved.insert(reference, value.clone());
         }
     }
     Ok(values)
@@ -648,13 +668,27 @@ async fn read_with_credentials(
                     "1Password Connect lookup failed; falling back to the service account"
                 );
             }
-            read_reference(binary, &Credential::ServiceAccount(token), reference).await
+            match (
+                read_reference(binary, &Credential::ServiceAccount(token), reference).await,
+                failures,
+            ) {
+                (Err(EnvironmentSecretError::ReadFailed { cause, .. }), [(_, local), (_, vip)]) => {
+                    Err(EnvironmentSecretError::ConnectFailed {
+                        variable: None,
+                        local: *local,
+                        vip: *vip,
+                        service_account: Some(cause),
+                    })
+                }
+                (result, _) => result,
+            }
         }
         (None, [(local_kind, local), (_, vip)]) if *local_kind == EndpointKind::Local => {
             Err(EnvironmentSecretError::ConnectFailed {
                 variable: None,
                 local: *local,
                 vip: *vip,
+                service_account: None,
             })
         }
         (None, [.., (kind, cause)]) => Err(EnvironmentSecretError::read_failed(kind.via(), *cause)),
@@ -1828,6 +1862,7 @@ esac
                 variable: Some(name),
                 local: LookupFailure::Unauthorized,
                 vip: LookupFailure::NotFound,
+                service_account: None,
             } if name == "GH_TOKEN"
         ));
         assert_eq!(calls(&binary), ["local", "vip"]);
@@ -1878,6 +1913,46 @@ esac
         .await
         .unwrap();
         assert_eq!(result["A"], "from-sa");
+        assert_eq!(calls(&binary), ["local", "vip", "sa"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn duplicate_references_share_one_local_and_vip_lookup() {
+        let (_dir, binary) = fake_hosts_op("exit 1", "printf from-vip", "exit 1");
+        let result = resolve_with_binary(
+            values(&[("A", "op://v/a/f"), ("B", "op://v/a/f")]),
+            &local_first(VIP, None),
+            &binary,
+            &breaker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["A"], "from-vip");
+        assert_eq!(result["B"], "from-vip");
+        assert_eq!(calls(&binary), ["local", "vip"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn all_three_failed_attempts_keep_their_causes() {
+        let (_dir, binary) = fake_hosts_op("exit 1", "exit 1", "exit 1");
+        let error = resolve_with_binary(
+            values(&[("A", "op://v/a/f")]),
+            &local_first(VIP, Some("sa")),
+            &binary,
+            &breaker(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            EnvironmentSecretError::ConnectFailed {
+                service_account: Some(_),
+                ..
+            }
+        ));
+        assert!(error.to_string().contains(&Via::ServiceAccount.to_string()));
         assert_eq!(calls(&binary), ["local", "vip", "sa"]);
     }
 
