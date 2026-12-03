@@ -675,6 +675,9 @@ async fn read_with_credentials(
             order.sort_by_key(|endpoint| endpoint.kind == EndpointKind::Local);
         }
         for endpoint in order {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(EnvironmentSecretError::TimedOut);
+            }
             // The cause is a best-effort label. `op read` reports connection,
             // token and not-found failures alike, so it never decides whether
             // the next endpoint is tried.
@@ -752,6 +755,9 @@ async fn read_with_credentials(
                     }
                     Ok(Err(EnvironmentSecretError::ReadFailed { cause, .. })) => cause,
                     Ok(Err(_)) => LookupFailure::Unknown,
+                    Err(_) if attempt_deadline > deadline && account_failure.is_none() => {
+                        return Err(EnvironmentSecretError::TimedOut);
+                    }
                     Err(_) => {
                         attempt_timed_out = true;
                         if attempt_deadline <= deadline {
@@ -796,6 +802,9 @@ async fn read_with_credentials(
             match (
                 match account_failure {
                     Some(error) => Err(error),
+                    None if tokio::time::Instant::now() >= deadline => {
+                        Err(EnvironmentSecretError::TimedOut)
+                    }
                     None => {
                         read_reference(binary, &Credential::ServiceAccount(token), reference).await
                     }
@@ -2227,6 +2236,26 @@ esac
             tokio::time::Instant::now() + RESOLVE_TIMEOUT,
         )
         .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exhausted_batch_never_starts_another_provider() {
+        let (_dir, binary) = fake_hosts_op("sleep 2", "printf vip", "printf sa");
+        let breaker = ConnectBreaker::new(Duration::from_secs(3), Duration::from_secs(5));
+        let mut spent = Duration::ZERO;
+        let result = read_with_credentials(
+            &binary,
+            &local_first(VIP, Some("sa")),
+            "op://v/a/f",
+            "A",
+            &breaker,
+            &mut spent,
+            tokio::time::Instant::now() + Duration::from_millis(250),
+        )
+        .await;
+        assert!(matches!(result, Err(EnvironmentSecretError::TimedOut)));
+        assert_eq!(calls(&binary), ["local"]);
     }
 
     #[cfg(unix)]
