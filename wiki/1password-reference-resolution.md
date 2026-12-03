@@ -99,10 +99,19 @@ of stderr.
    execution start. A failure that later clears with no configuration change
    most likely means this quota was used up (incident 2026-10-15, SWE-278).
    The fix is to configure the org's Connect pair. The homelab Connect server
-   is `http://172.16.100.231:8081` on think4, and its client token lives at
+   uses the VIP `http://172.16.100.231:8081` backed by think4 and think5, and its client token lives at
    `/var/lib/onepassword-connect-client/token` on think2.
+
+## Local replica selection
+
+Cluster launches resolve organization references on the coordinator before dispatch. A worker's listener can serve its bootstrap reads and its credential gateway. In the deployed topology think4 and think5 host replicas. Think2 resolves launch references and uses the VIP directly.
+
+On a replica node the VK rebuild module derives `VK_OP_CONNECT_LOCAL_HOST` from the Connect API port and checks the configured host against the local keepalived VIP. The server uses that listener only for credentials targeting the matching VIP. Local CLI failures retry the VIP with the same token. Invalid field contents terminate resolution. The per-host timeout cooldown and the 30-second batch deadline still apply. After slow local failures the same batch prefers the VIP and keeps the local replica available for recovery.
+
+The gateway reads an Access client ID and secret together. An unsuccessful pair is discarded before both fields are fetched through the next provider.
 
 ## Contributed by
 
 - vk/76ab-debug-1password
 - vk/7561-investigate-vibe
+- vk/9cf3-multiple-hosts-f
