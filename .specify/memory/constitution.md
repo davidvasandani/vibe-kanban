@@ -1743,3 +1743,9 @@ correct, so the VIP is authoritative. Only an invalid value (too large, NUL,
 non-UTF-8) is terminal and skips the VIP and the service account. A bad token
 costs a second rejected request at the VIP; the error then names both
 endpoints. This replaces the earlier transport-only fallback rule.
+
+### Application to Vibe Kanban error tracking (2aa3-error-tracking)
+
+Apply the existing credential isolation and contract testing principles to error
+delivery. Verify the destination before attaching machine credentials and test
+that an unavailable tracker cannot prevent the service from starting.
