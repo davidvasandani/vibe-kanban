@@ -1743,3 +1743,7 @@ correct, so the VIP is authoritative. Only an invalid value (too large, NUL,
 non-UTF-8) is terminal and skips the VIP and the service account. A bad token
 costs a second rejected request at the VIP; the error then names both
 endpoints. This replaces the earlier transport-only fallback rule.
+
+### Task applicability review for 65aa
+
+External PR discovery follows principles II, III, VI, XII and XLV. Test lifecycle outcomes, reuse the existing monitor, enforce unique ownership, and select credentials from the target repository.

@@ -815,9 +815,23 @@ impl Workspace {
         rule: &str,
         triggered_at: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
+        let mut conn = pool.acquire().await?;
+        Self::record_archive_intent_in(&mut conn, workspace_id, trigger_key, rule, triggered_at)
+            .await
+    }
+
+    /// Connection-generic form of [`Self::record_archive_intent`], so an
+    /// intent can commit in the same transaction as the write that caused it.
+    pub async fn record_archive_intent_in(
+        conn: &mut sqlx::SqliteConnection,
+        workspace_id: Uuid,
+        trigger_key: &str,
+        rule: &str,
+        triggered_at: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query("INSERT OR IGNORE INTO workspace_archive_intents (workspace_id, trigger_key, rule, triggered_at, acknowledged) VALUES (?, ?, ?, ?, EXISTS (SELECT 1 FROM workspace_archive_overrides WHERE workspace_id = ? AND julianday(unarchived_at) >= julianday(?)))")
             .bind(workspace_id).bind(trigger_key).bind(rule).bind(triggered_at)
-            .bind(workspace_id).bind(triggered_at).execute(pool).await?;
+            .bind(workspace_id).bind(triggered_at).execute(conn).await?;
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use super::merge::{Merge, MergeStatus, PrMerge, PullRequestInfo};
@@ -20,6 +20,32 @@ pub struct PullRequest {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub synced_at: Option<DateTime<Utc>>,
+}
+
+/// A row due for the remote, with whether the remote must record its state
+/// without re-evaluating the linked issues:
+/// * the workspace has a merge confirmed beside an unlinked open PR
+///   (`open_sibling`, terminal): every row of the workspace, except a merge
+///   decided later (merged after the held one, its own hold cleared), which
+///   found nothing open and is evaluated;
+/// * the row is a merge while one of the workspace's merges still waits on
+///   discovery (`pending`): the remote learns the true state now, and the hold
+///   clearing bumps the row version so it is sent again, evaluated.
+///
+/// A remote that predates `skip_issue_sync` ignores it and evaluates anyway
+/// (the pre-hold behaviour); there is no capability handshake to detect that.
+#[derive(Debug, Clone, FromRow)]
+pub struct PendingPr {
+    #[sqlx(flatten)]
+    pub pr: PullRequest,
+    pub skip_issue_sync: bool,
+}
+
+impl std::ops::Deref for PendingPr {
+    type Target = PullRequest;
+    fn deref(&self) -> &PullRequest {
+        &self.pr
+    }
 }
 
 impl PullRequest {
@@ -113,16 +139,67 @@ impl PullRequest {
             MergeStatus::Unknown => "unknown",
         };
         let now = Utc::now();
-        sqlx::query!(
-            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?, synced_at = NULL WHERE pr_url = ?",
-            status_str,
-            merged_at,
-            merge_commit_sha,
-            now,
-            pr_url,
+        // `synced_at` is left alone: a row is pending while `synced_at < updated_at`,
+        // and a NULL `synced_at` still means "never registered on the remote",
+        // which the sync sweep needs to pick the workspace-scoped first upsert.
+        // Dynamic SQL, so no offline query cache entry.
+        sqlx::query(
+            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ? WHERE pr_url = ?",
         )
+        .bind(status_str)
+        .bind(merged_at)
+        .bind(merge_commit_sha)
+        .bind(now)
+        .bind(pr_url)
         .execute(pool)
         .await?;
+        Ok(())
+    }
+
+    /// Record that a tracked PR merged, and its archive hold, in one statement.
+    /// With another open PR in the workspace the merge can never trigger
+    /// archival (no hold: the existing sync order covers a linked open PR).
+    /// Otherwise it is held `pending` until a complete discovery decides.
+    /// Dynamic SQL, so no offline query cache entry.
+    pub async fn record_merge(
+        pool: &SqlitePool,
+        pr_url: &str,
+        merged_at: DateTime<Utc>,
+        merge_commit_sha: Option<String>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let recorded = sqlx::query(
+            "UPDATE pull_requests
+             SET pr_status = 'merged', merged_at = ?, merge_commit_sha = ?, updated_at = ?,
+                 archive_hold = CASE
+                     WHEN workspace_id IS NULL
+                       OR EXISTS (SELECT 1 FROM pull_requests o
+                                  WHERE o.workspace_id = pull_requests.workspace_id
+                                    AND o.pr_status = 'open' AND o.id <> pull_requests.id)
+                     THEN NULL ELSE 'pending' END
+             WHERE pr_url = ? AND pr_status <> 'merged'",
+        )
+        .bind(merged_at)
+        .bind(merge_commit_sha)
+        .bind(Utc::now())
+        .bind(pr_url)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // A new pending hold makes the workspace's other merges go out
+        // unevaluated: a send of one read before it must not be acknowledged.
+        if recorded == 1 {
+            let held: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+                "SELECT workspace_id, archive_hold FROM pull_requests WHERE pr_url = ?",
+            )
+            .bind(pr_url)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((Some(workspace_id), Some(_))) = held {
+                Self::bump_version_for_workspace(&mut tx, workspace_id).await?;
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -289,27 +366,78 @@ impl PullRequest {
         .await
     }
 
-    pub async fn get_pending_sync(pool: &SqlitePool) -> Result<Vec<PullRequest>, sqlx::Error> {
-        sqlx::query_as!(
-            PullRequest,
-            r#"SELECT
-                id,
-                workspace_id AS "workspace_id: Uuid",
-                repo_id AS "repo_id: Uuid",
-                pr_url,
-                pr_number,
-                pr_status AS "pr_status: MergeStatus",
-                target_branch_name,
-                merged_at AS "merged_at: DateTime<Utc>",
-                merge_commit_sha,
-                created_at AS "created_at!: DateTime<Utc>",
-                updated_at AS "updated_at!: DateTime<Utc>",
-                synced_at AS "synced_at: DateTime<Utc>"
-            FROM pull_requests
-            WHERE synced_at IS NULL OR synced_at < updated_at"#,
+    /// Rows to send to the remote. Eligibility and `skip_issue_sync` are read
+    /// in the same statement, so a hold can never change between them (a later
+    /// change bumps `updated_at`, so the acknowledgement of this read misses).
+    /// Dynamic SQL, so no offline query cache entry.
+    pub async fn get_pending_sync(pool: &SqlitePool) -> Result<Vec<PendingPr>, sqlx::Error> {
+        sqlx::query_as::<_, PendingPr>(
+            "SELECT p.*,
+                 (EXISTS (SELECT 1 FROM pull_requests h
+                      WHERE h.workspace_id = p.workspace_id AND h.archive_hold = 'open_sibling'
+                        AND (p.pr_status <> 'merged' OR p.archive_hold IS NOT NULL
+                             OR p.merged_at IS NULL OR h.merged_at IS NULL
+                             OR p.merged_at <= h.merged_at))
+                  OR (p.pr_status = 'merged'
+                      AND EXISTS (SELECT 1 FROM pull_requests h
+                          WHERE h.workspace_id = p.workspace_id AND h.pr_status = 'merged'
+                            AND h.archive_hold = 'pending')))
+                 AS skip_issue_sync
+             FROM pull_requests p
+             WHERE p.synced_at IS NULL OR p.synced_at < p.updated_at",
         )
         .fetch_all(pool)
         .await
+    }
+
+    /// New row version for every row of a workspace, `synced_at` untouched:
+    /// whatever was read for sending earlier can no longer be acknowledged, and
+    /// a synced row becomes pending again. `updated_at` always changes (by at
+    /// least 2 ms).
+    ///
+    /// The version also clears `synced_at` by at least 2 ms: it is a
+    /// microsecond timestamp compared as text with a millisecond one, so a
+    /// bump within the millisecond of an acknowledgement would otherwise sort
+    /// before it and be lost. It is written in the `T…Z` shape chrono binds,
+    /// since `synced_at < updated_at` is a text comparison and a
+    /// space-separated stamp always sorts before a `T` one.
+    const NEXT_VERSION: &str = "strftime('%Y-%m-%dT%H:%M:%fZ',
+        max(julianday('now'), julianday(updated_at) + 0.000000023,
+            coalesce(julianday(synced_at), 0) + 0.000000023))";
+
+    /// Used when a decision changes what the remote should be told for the
+    /// workspace's rows (an archive hold changed).
+    pub async fn bump_version_for_workspace(
+        conn: &mut SqliteConnection,
+        workspace_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(&format!(
+            "UPDATE pull_requests SET updated_at = {} WHERE workspace_id = ?",
+            Self::NEXT_VERSION
+        ))
+        .bind(workspace_id)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Make every row of a workspace pending again as a first registration
+    /// (workspace-scoped PUT), e.g. after the workspace is linked to an issue.
+    /// `updated_at` always changes (by at least 2 ms), so an acknowledgement
+    /// for a send of the earlier row version can never consume the reset.
+    /// Dynamic SQL, so no offline query cache entry.
+    pub async fn reset_sync_for_workspace(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(&format!(
+            "UPDATE pull_requests SET synced_at = NULL, updated_at = {} WHERE workspace_id = ?",
+            Self::NEXT_VERSION
+        ))
+        .bind(workspace_id)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn mark_synced(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
@@ -321,6 +449,43 @@ impl PullRequest {
         )
         .execute(pool)
         .await?;
+        Ok(())
+    }
+
+    /// Acknowledge a registration made by URL. Only a row still at the
+    /// `updated_at` the sender read is marked: any newer local state (an
+    /// update, a reset or a hold change) was not part of what was sent and
+    /// stays pending. The versions are compared at full precision (a coarser
+    /// comparison would let the acknowledgement of a closed row consume a
+    /// reopen written within the same millisecond), then marked
+    /// compare-and-set on the exact stored text.
+    /// Dynamic SQL, so the offline query cache is unchanged.
+    pub async fn mark_synced_by_url(
+        pool: &SqlitePool,
+        url: &str,
+        observed_updated_at: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT CAST(updated_at AS TEXT), updated_at FROM pull_requests WHERE pr_url = ?",
+        )
+        .bind(url)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((raw, version)) = current
+            && version == observed_updated_at
+        {
+            sqlx::query(
+                "UPDATE pull_requests SET synced_at = ?
+                 WHERE pr_url = ? AND CAST(updated_at AS TEXT) = ?",
+            )
+            .bind(Utc::now())
+            .bind(url)
+            .bind(raw)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
