@@ -222,6 +222,19 @@ pub async fn held_workspaces(pool: &SqlitePool) -> Result<Vec<Uuid>, sqlx::Error
     .await
 }
 
+/// Whether any merge of the workspace carries a hold, in either state: the
+/// same condition `PullRequest::get_pending_sync` applies to keep merged rows
+/// from the remote.
+pub async fn has_merge_hold(pool: &SqlitePool, workspace_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pull_requests
+         WHERE workspace_id = ? AND pr_status = 'merged' AND archive_hold IS NOT NULL)",
+    )
+    .bind(workspace_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// URLs of the workspace's merges waiting on discovery. Read before the provider is queried:
 /// only a merge held before the lookups started may be decided by them.
 pub async fn held_urls(pool: &SqlitePool, workspace_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
@@ -918,6 +931,20 @@ mod tests {
             .unwrap();
         assert_eq!(hold_of(&pool, 30).await, None);
         assert_eq!(pending_sync_urls(&pool).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_hold_check_covers_both_states_for_the_link_route() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        assert!(!has_merge_hold(&pool, ws).await.unwrap());
+        tracked_merge(&pool, ws, repos[0], 39).await;
+        assert!(has_merge_hold(&pool, ws).await.unwrap());
+        apply(&pool, ws, &[healthy(repos[0]), open_sibling(repos[1])])
+            .await
+            .unwrap();
+        assert_eq!(hold_of(&pool, 39).await.as_deref(), Some("open_sibling"));
+        assert!(has_merge_hold(&pool, ws).await.unwrap());
     }
 
     #[tokio::test]

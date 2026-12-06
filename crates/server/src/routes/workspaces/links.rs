@@ -83,8 +83,8 @@ pub async fn link_workspace(
             };
             // A merge under an archive hold stays out: the monitor sweep sends
             // it once discovery has decided, as with every other sync path.
-            let held = match pr_discovery::held_urls(&pool, ws_id).await {
-                Ok(urls) => !urls.is_empty(),
+            let held = match pr_discovery::has_merge_hold(&pool, ws_id).await {
+                Ok(held) => held,
                 Err(e) => {
                     tracing::error!(
                         "Failed to read archive holds for workspace {}: {}",
