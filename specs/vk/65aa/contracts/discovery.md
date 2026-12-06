@@ -99,4 +99,5 @@ The sweep (`sync_pending_rows`) calls `mark_synced` for `Synced | NotApplicable`
 - A merge beside a known open PR of the same workspace gets no hold and never archives; the existing sync order covers it. When the sibling later merges, its own decision archives.
 - `open_sibling` clears (no intent) once a complete discovery finds no open sibling; the remote then applies its normal rules to the merge.
 - Restart: holds and intents are rows. Crash before the decision keeps `pending`; crash after commit keeps the intent, which the monitor loop retries.
+- The workspace link route skips merged rows while the workspace has a hold; the sweep sends them later.
 - Holds are decided only by lookups started after the hold existed (`held_urls` before provider reads).
