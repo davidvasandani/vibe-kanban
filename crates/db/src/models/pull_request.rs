@@ -336,12 +336,15 @@ impl PullRequest {
         url: &str,
         sent_at: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE pull_requests SET synced_at = ? WHERE pr_url = ? AND updated_at <= ?")
-            .bind(Utc::now())
-            .bind(url)
-            .bind(sent_at)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE pull_requests SET synced_at = ? WHERE pr_url = ?
+             AND strftime('%Y-%m-%d %H:%M:%f', updated_at) <= strftime('%Y-%m-%d %H:%M:%f', ?)",
+        )
+        .bind(Utc::now())
+        .bind(url)
+        .bind(sent_at)
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
