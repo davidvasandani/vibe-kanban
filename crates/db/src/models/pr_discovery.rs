@@ -64,6 +64,16 @@ pub struct DiscoveredPr {
     pub status: MergeStatus,
     pub merged_at: Option<DateTime<Utc>>,
     pub merge_commit_sha: Option<String>,
+    /// The branch the PR actually targets, which can differ from the
+    /// workspace's configured target branch.
+    pub base_branch: String,
+}
+
+/// True when no repo's lookup is unknown, i.e. nothing may be hiding an open PR.
+pub fn all_known(items: &[RepoDiscovery]) -> bool {
+    items
+        .iter()
+        .all(|item| !matches!(item.lookup, RepoLookup::Unknown))
 }
 
 fn status_str(status: &MergeStatus) -> &'static str {
@@ -81,7 +91,6 @@ pub async fn insert_discovered(
     conn: &mut SqliteConnection,
     workspace_id: Uuid,
     repo_id: Uuid,
-    target_branch: &str,
     pr: &DiscoveredPr,
 ) -> Result<InsertOutcome, sqlx::Error> {
     let now = Utc::now();
@@ -96,7 +105,7 @@ pub async fn insert_discovered(
     .bind(&pr.url)
     .bind(pr.number)
     .bind(status_str(&pr.status))
-    .bind(target_branch)
+    .bind(&pr.base_branch)
     .bind(pr.merged_at)
     .bind(&pr.merge_commit_sha)
     .bind(now)
@@ -138,7 +147,6 @@ pub enum RepoLookup {
 #[derive(Debug, Clone)]
 pub struct RepoDiscovery {
     pub repo_id: Uuid,
-    pub target_branch: String,
     pub lookup: RepoLookup,
 }
 
@@ -197,9 +205,7 @@ pub async fn apply_discoveries(
     workspace_id: Uuid,
     items: &[RepoDiscovery],
 ) -> Result<ApplyReport, sqlx::Error> {
-    let all_known = items
-        .iter()
-        .all(|item| !matches!(item.lookup, RepoLookup::Unknown));
+    let all_known = all_known(items);
     let mut report = ApplyReport::default();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut merged_inserted: Vec<(DiscoveredPr, DateTime<Utc>)> = Vec::new();
@@ -226,9 +232,7 @@ pub async fn apply_discoveries(
                     false
                 }
             } else {
-                let outcome =
-                    insert_discovered(&mut tx, workspace_id, item.repo_id, &item.target_branch, pr)
-                        .await?;
+                let outcome = insert_discovered(&mut tx, workspace_id, item.repo_id, pr).await?;
                 if let InsertOutcome::Inserted(_) = outcome {
                     report.inserted += 1;
                     true
@@ -322,13 +326,13 @@ mod tests {
             status,
             merged_at,
             merge_commit_sha: None,
+            base_branch: "main".into(),
         }
     }
 
     fn attach(repo: Uuid, p: DiscoveredPr) -> RepoDiscovery {
         RepoDiscovery {
             repo_id: repo,
-            target_branch: "main".into(),
             lookup: RepoLookup::Attach(p),
         }
     }
@@ -389,7 +393,6 @@ mod tests {
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
         let failed = RepoDiscovery {
             repo_id: repos[1],
-            target_branch: "main".into(),
             lookup: RepoLookup::Unknown,
         };
         let merged = attach(repos[0], pr(4, MergeStatus::Merged));
@@ -400,7 +403,6 @@ mod tests {
         assert_eq!(intents(&pool, ws).await, 0);
         let healthy = RepoDiscovery {
             repo_id: repos[1],
-            target_branch: "main".into(),
             lookup: RepoLookup::NoMatch,
         };
         let report = apply_discoveries(&pool, ws, &[merged, healthy])
@@ -457,7 +459,6 @@ mod tests {
     fn tracked(repo: Uuid, p: DiscoveredPr) -> RepoDiscovery {
         RepoDiscovery {
             repo_id: repo,
-            target_branch: "main".into(),
             lookup: RepoLookup::Tracked(p),
         }
     }
@@ -465,7 +466,6 @@ mod tests {
     fn lookup_only(repo: Uuid, lookup: RepoLookup) -> RepoDiscovery {
         RepoDiscovery {
             repo_id: repo,
-            target_branch: "main".into(),
             lookup,
         }
     }
@@ -686,5 +686,78 @@ mod tests {
         let eligible = eligible_repos(&pool).await.unwrap();
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[0].workspace_id, ws);
+    }
+
+    #[tokio::test]
+    async fn discovered_pr_keeps_its_own_base_branch() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 1).await;
+        let mut release = pr(30, MergeStatus::Open);
+        release.base_branch = "release".into();
+        apply_discoveries(&pool, ws, &[attach(repos[0], release)])
+            .await
+            .unwrap();
+        let row = PullRequest::find_by_workspace_id(&pool, ws)
+            .await
+            .unwrap()
+            .remove(0);
+        // The workspace's configured target is `main`; the PR targets `release`.
+        assert_eq!(row.target_branch_name, "release");
+    }
+
+    /// Existing rule, kept on purpose: archival is triggered by a merge, never
+    /// by a sibling PR closing without one. A merge recorded while a sibling is
+    /// open leaves no intent, and neither a later close nor later discovery
+    /// passes create one.
+    #[tokio::test]
+    async fn sibling_closing_without_merge_is_never_an_archive_trigger() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        let report = apply_discoveries(
+            &pool,
+            ws,
+            &[
+                attach(repos[0], pr(31, MergeStatus::Merged)),
+                attach(repos[1], pr(32, MergeStatus::Open)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(report.merge_intents.is_empty());
+        PullRequest::update_status(
+            &pool,
+            &pr(32, MergeStatus::Open).url,
+            &MergeStatus::Closed,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let later = apply_discoveries(
+            &pool,
+            ws,
+            &[
+                tracked(repos[0], pr(31, MergeStatus::Merged)),
+                tracked(repos[1], pr(32, MergeStatus::Closed)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(later.merge_intents.is_empty());
+        assert_eq!(intents(&pool, ws).await, 0);
+    }
+
+    #[test]
+    fn all_known_is_false_only_for_unknown_lookups() {
+        let r = Uuid::new_v4();
+        let item = |lookup| RepoDiscovery { repo_id: r, lookup };
+        assert!(all_known(&[
+            item(RepoLookup::NoMatch),
+            item(RepoLookup::Unsupported)
+        ]));
+        assert!(!all_known(&[
+            item(RepoLookup::NoMatch),
+            item(RepoLookup::Unknown)
+        ]));
     }
 }

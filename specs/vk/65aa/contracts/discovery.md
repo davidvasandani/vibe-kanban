@@ -84,3 +84,11 @@ The sweep (`sync_pending_rows`) calls `mark_synced` for `Synced | NotApplicable`
 - `Selection::Tracked(candidate)`: one match already recorded for the repo. `RepoLookup::{Unsupported, Tracked}` added; `apply_discoveries` refreshes a locally closed row to open or merged and reports `refreshed`.
 - `pr_discovery::resolve_target(git, path, target_branch, workspace_branch) -> Resolution { Target | Unsupported | Indeterminate }`.
 - `ScanBook` carries per-repo lookups across ticks under `DISCOVERY_REPO_BUDGET`.
+
+## Round 3
+- Head repository = push destination (`pushRemote` > `pushDefault` > tracking > `origin`); `pushurl` or an unusable explicit remote skips the repo. Base lookup = target branch's own remote.
+- Persisted `target_branch_name` = the PR's `baseRefName`.
+- Scan results are reused only for an identical target; scans expire on no progress for one interval.
+- A tracked merge is committed only after a fresh complete discovery of its workspace; otherwise it is retried next tick.
+- Archive stays merge-triggered only: a sibling closing without merge never archives (unchanged rule).
+

@@ -241,6 +241,20 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             return Ok(());
         }
 
+        // A merge decides archival, so first make sure no open sibling PR is
+        // still undiscovered. When that cannot be established now, leave the
+        // row open and decide again on the next tick.
+        if matches!(&status.status, MergeStatus::Merged)
+            && let Some(workspace_id) = pr.workspace_id
+            && !self.reconcile_before_merge(workspace_id).await?
+        {
+            warn!(
+                "PR #{} merged, but discovery of {} is incomplete; deferring the merge",
+                pr.pr_number, workspace_id
+            );
+            return Ok(());
+        }
+
         let merged_at = if matches!(&status.status, MergeStatus::Merged) {
             Some(status.merged_at.unwrap_or_else(Utc::now))
         } else {
@@ -379,10 +393,34 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             return Ok(());
         }
 
-        // Identities of all repos, so one shared by two workspaces or repos is
-        // never looked up. Reads git config, so it runs off the async threads.
+        let (resolved, usable) = self.resolve_all(&eligible).await;
+
+        let mut budget = DISCOVERY_REPO_BUDGET;
+        for workspace_id in due {
+            if budget == 0 {
+                break;
+            }
+            if let Err(e) = self
+                .discover_workspace(workspace_id, &eligible, &resolved, &usable, &mut budget)
+                .await
+            {
+                if e.is_environmental() {
+                    warn!(%workspace_id, "PR discovery skipped: {e}");
+                } else {
+                    error!(%workspace_id, "PR discovery failed: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remote identity of every eligible repo, plus the indices that may be
+    /// looked up: those whose branch identity no other repo shares, so one PR
+    /// can never attach to two workspaces. Reads git config, so it runs off the
+    /// async threads.
+    async fn resolve_all(&self, eligible: &[EligibleRepo]) -> (Vec<Resolution>, HashSet<usize>) {
         let git = self.container.git().clone();
-        let for_resolve = eligible.clone();
+        let for_resolve = eligible.to_vec();
         let resolved: Vec<Resolution> = tokio::task::spawn_blocking(move || {
             for_resolve
                 .iter()
@@ -417,28 +455,16 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 );
             }
         }
-
-        let mut budget = DISCOVERY_REPO_BUDGET;
-        for workspace_id in due {
-            if budget == 0 {
-                break;
-            }
-            if let Err(e) = self
-                .discover_workspace(workspace_id, &eligible, &resolved, &usable, &mut budget)
-                .await
-            {
-                if e.is_environmental() {
-                    warn!(%workspace_id, "PR discovery skipped: {e}");
-                } else {
-                    error!(%workspace_id, "PR discovery failed: {e}");
-                }
-            }
-        }
-        Ok(())
+        (resolved, usable)
     }
 
-    /// Look up as many of the workspace's repos as the budget allows. Applies
-    /// the result only when every repo has an answer from this scan cycle.
+    /// Look up as many of the workspace's repos as the budget allows and apply
+    /// the result once every repo has an answer. Returns whether the PRs were
+    /// applied with every repo known.
+    ///
+    /// An answer from an earlier tick is reused only while its repo still
+    /// resolves to the same uniquely owned target; everything else is decided
+    /// again from the current configuration.
     async fn discover_workspace(
         &self,
         workspace_id: uuid::Uuid,
@@ -446,81 +472,81 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         resolved: &[Resolution],
         usable: &HashSet<usize>,
         budget: &mut usize,
-    ) -> Result<(), PrMonitorError> {
+    ) -> Result<bool, PrMonitorError> {
         let git = self.container.git();
         let now = Instant::now();
         let mut complete = true;
+        let mut items: Vec<RepoDiscovery> = Vec::new();
         for (i, repo) in eligible.iter().enumerate() {
             if repo.workspace_id != workspace_id {
-                continue;
-            }
-            let have = self
-                .discovery_scans
-                .lock()
-                .unwrap()
-                .get(workspace_id, repo.repo_id)
-                .is_some();
-            if have {
                 continue;
             }
             let lookup = match (&resolved[i], usable.contains(&i)) {
                 (Resolution::Unsupported, _) => RepoLookup::Unsupported,
                 (Resolution::Target(target), true) => {
-                    if *budget == 0 {
+                    let cached = self
+                        .discovery_scans
+                        .lock()
+                        .unwrap()
+                        .get(workspace_id, repo.repo_id, target)
+                        .cloned();
+                    if let Some(lookup) = cached {
+                        lookup
+                    } else if *budget == 0 {
                         complete = false;
                         continue;
-                    }
-                    *budget -= 1;
-                    match self.lookup_repo(git, repo, target).await {
-                        Ok(lookup) => lookup,
-                        Err(e) => {
-                            if matches!(
-                                &e,
-                                PrMonitorError::GitHostError(GitHostError::UnsupportedProvider)
-                            ) {
-                                RepoLookup::Unsupported
-                            } else {
-                                if e.is_environmental() {
-                                    warn!(
-                                        %workspace_id, repo_id = %repo.repo_id,
-                                        "PR discovery lookup skipped: {e}"
-                                    );
+                    } else {
+                        *budget -= 1;
+                        let lookup = match self.lookup_repo(git, repo, target).await {
+                            Ok(lookup) => lookup,
+                            Err(e) => {
+                                if matches!(
+                                    &e,
+                                    PrMonitorError::GitHostError(GitHostError::UnsupportedProvider)
+                                ) {
+                                    RepoLookup::Unsupported
                                 } else {
-                                    warn!(
-                                        %workspace_id, repo_id = %repo.repo_id,
-                                        "PR discovery lookup failed: {e}"
-                                    );
+                                    if e.is_environmental() {
+                                        warn!(
+                                            %workspace_id, repo_id = %repo.repo_id,
+                                            "PR discovery lookup skipped: {e}"
+                                        );
+                                    } else {
+                                        warn!(
+                                            %workspace_id, repo_id = %repo.repo_id,
+                                            "PR discovery lookup failed: {e}"
+                                        );
+                                    }
+                                    RepoLookup::Unknown
                                 }
-                                RepoLookup::Unknown
                             }
-                        }
+                        };
+                        self.discovery_scans.lock().unwrap().record(
+                            workspace_id,
+                            repo.repo_id,
+                            target.clone(),
+                            lookup.clone(),
+                            now,
+                        );
+                        lookup
                     }
                 }
                 _ => RepoLookup::Unknown,
             };
-            self.discovery_scans
-                .lock()
-                .unwrap()
-                .record(workspace_id, repo.repo_id, lookup, now);
+            items.push(RepoDiscovery {
+                repo_id: repo.repo_id,
+                lookup,
+            });
         }
         if !complete {
-            return Ok(());
+            return Ok(false);
         }
 
-        let mut results = self.discovery_scans.lock().unwrap().finish(workspace_id);
+        self.discovery_scans.lock().unwrap().discard(workspace_id);
         self.discovery_checked
             .lock()
             .unwrap()
             .insert(workspace_id, now);
-        let items: Vec<RepoDiscovery> = eligible
-            .iter()
-            .filter(|repo| repo.workspace_id == workspace_id)
-            .map(|repo| RepoDiscovery {
-                repo_id: repo.repo_id,
-                target_branch: repo.target_branch.clone(),
-                lookup: results.remove(&repo.repo_id).unwrap_or(RepoLookup::Unknown),
-            })
-            .collect();
 
         let report = pr_discovery::apply_discoveries(&self.db.pool, workspace_id, &items).await?;
         if report.inserted > 0 {
@@ -533,7 +559,29 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             self.archive_after_merge(workspace_id, intent.pr_number)
                 .await;
         }
-        Ok(())
+        Ok(pr_discovery::all_known(&items))
+    }
+
+    /// Fresh, complete discovery for one workspace, run before a tracked merge
+    /// is committed: an open PR in a sibling repository that was never
+    /// discovered must keep the workspace active. Ignores the per-tick budget
+    /// and any partial scan. Returns true when every repo was looked up.
+    ///
+    /// A workspace discovery does not cover (archived, no worktree, not ready)
+    /// has nothing to discover and passes.
+    async fn reconcile_before_merge(
+        &self,
+        workspace_id: uuid::Uuid,
+    ) -> Result<bool, PrMonitorError> {
+        let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
+        if !eligible.iter().any(|r| r.workspace_id == workspace_id) {
+            return Ok(true);
+        }
+        let (resolved, usable) = self.resolve_all(&eligible).await;
+        self.discovery_scans.lock().unwrap().discard(workspace_id);
+        let mut budget = usize::MAX;
+        self.discover_workspace(workspace_id, &eligible, &resolved, &usable, &mut budget)
+            .await
     }
 
     async fn lookup_repo(
@@ -564,6 +612,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             status: candidate.pr.status,
             merged_at: candidate.pr.merged_at,
             merge_commit_sha: candidate.pr.merge_commit_sha,
+            base_branch: candidate.pr.base_branch,
         };
         Ok(
             match select_candidate(
