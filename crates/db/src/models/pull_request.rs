@@ -25,7 +25,9 @@ pub struct PullRequest {
 /// A row due for the remote, with whether the remote must record its state
 /// without re-evaluating the linked issues:
 /// * the workspace has a merge confirmed beside an unlinked open PR
-///   (`open_sibling`, terminal): every row of the workspace;
+///   (`open_sibling`, terminal): every row of the workspace, except a merge
+///   decided later (merged after the held one, its own hold cleared), which
+///   found nothing open and is evaluated;
 /// * the row is a merge while one of the workspace's merges still waits on
 ///   discovery (`pending`): the remote learns the true state now, and the hold
 ///   clearing bumps the row version so it is sent again, evaluated.
@@ -356,7 +358,10 @@ impl PullRequest {
         sqlx::query_as::<_, PendingPr>(
             "SELECT p.*,
                  (EXISTS (SELECT 1 FROM pull_requests h
-                      WHERE h.workspace_id = p.workspace_id AND h.archive_hold = 'open_sibling')
+                      WHERE h.workspace_id = p.workspace_id AND h.archive_hold = 'open_sibling'
+                        AND (p.pr_status <> 'merged' OR p.archive_hold IS NOT NULL
+                             OR p.merged_at IS NULL OR h.merged_at IS NULL
+                             OR p.merged_at <= h.merged_at))
                   OR (p.pr_status = 'merged'
                       AND EXISTS (SELECT 1 FROM pull_requests h
                           WHERE h.workspace_id = p.workspace_id AND h.pr_status = 'merged'
@@ -433,22 +438,38 @@ impl PullRequest {
 
     /// Acknowledge a registration made by URL. Only a row still at the
     /// `updated_at` the sender read is marked: any newer local state (an
-    /// update or a reset) was not part of what was sent and stays pending.
+    /// update, a reset or a hold change) was not part of what was sent and
+    /// stays pending. The versions are compared at full precision (a coarser
+    /// comparison would let the acknowledgement of a closed row consume a
+    /// reopen written within the same millisecond), then marked
+    /// compare-and-set on the exact stored text.
     /// Dynamic SQL, so the offline query cache is unchanged.
     pub async fn mark_synced_by_url(
         pool: &SqlitePool,
         url: &str,
         observed_updated_at: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE pull_requests SET synced_at = ? WHERE pr_url = ?
-             AND strftime('%Y-%m-%d %H:%M:%f', updated_at) = strftime('%Y-%m-%d %H:%M:%f', ?)",
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT CAST(updated_at AS TEXT), updated_at FROM pull_requests WHERE pr_url = ?",
         )
-        .bind(Utc::now())
         .bind(url)
-        .bind(observed_updated_at)
-        .execute(pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        if let Some((raw, version)) = current
+            && version == observed_updated_at
+        {
+            sqlx::query(
+                "UPDATE pull_requests SET synced_at = ?
+                 WHERE pr_url = ? AND CAST(updated_at AS TEXT) = ?",
+            )
+            .bind(Utc::now())
+            .bind(url)
+            .bind(raw)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

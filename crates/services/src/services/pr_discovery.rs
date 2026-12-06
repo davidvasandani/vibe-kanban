@@ -401,6 +401,14 @@ fn github_push_remote(
         Some(name) => Some((name, true)),
         None => tracking_or_default_remote(path, branch, remotes)?.map(|name| (name, false)),
     };
+    // The remote git pushes to, if it has push URLs of its own, decides the
+    // head repository whatever its fetch URL is (a local mirror, another
+    // host): a fallback to some other GitHub remote would name the wrong one.
+    if let Some((name, _)) = &chosen
+        && let Some(pushed) = explicit_push_repo(path, name)?
+    {
+        return Ok(Some(pushed));
+    }
     let found = match chosen {
         Some((name, explicit)) => {
             let Some(remote) = remotes.iter().find(|r| r.name == name) else {
@@ -435,9 +443,7 @@ fn github_push_remote(
     let Some((name, found)) = found else {
         return Ok(None);
     };
-    // A remote with its own push URL pushes there, so that is the head
-    // repository. The push URLs are asked of git (rewrite rules applied); the
-    // destination is known only when they all name one GitHub repository.
+    // The remote a mirror falls back to may have push URLs of its own.
     Ok(Some(match explicit_push_repo(path, &name)? {
         Some(pushed) => pushed,
         None => found,
@@ -1031,6 +1037,36 @@ mod tests {
             ],
         );
         assert_eq!(target_of(&dir).head_repo, "me/Fork");
+    }
+
+    #[test]
+    fn push_urls_of_the_pushed_remote_beat_a_github_fallback_remote() {
+        // origin is a local mirror pushing to a fork; the only GitHub fetch
+        // remote is `upstream`. Git pushes to the fork, not to upstream.
+        let dir = checkout(&[
+            ("origin", "/srv/shared/repositories/abc"),
+            ("upstream", "https://github.com/Org/Repo.git"),
+        ]);
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "git@github.com:me/Repo.git",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/upstream/main", "HEAD"],
+        );
+        let Resolution::Target(t) =
+            resolve_target(&GitService::new(), dir.path(), "upstream/main", "feat")
+        else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.head_repo, "me/Repo");
+        assert_eq!(t.identity.0, "org/repo<-me/repo");
+        assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
     }
 
     #[test]

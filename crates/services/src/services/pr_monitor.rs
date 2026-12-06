@@ -321,6 +321,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// to look up and is decided from what is recorded.
     async fn discover_external_prs(&self) -> Result<(), PrMonitorError> {
         let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
+        // Taken before the inactive workspaces are read for ownership.
+        let owners_before = pr_discovery::branch_owners(&self.db.pool).await?;
         let mut workspace_ids: Vec<uuid::Uuid> = Vec::new();
         for repo in &eligible {
             if !workspace_ids.contains(&repo.workspace_id) {
@@ -361,7 +363,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         let (resolved, usable) = self.resolve_all(&eligible).await;
         for workspace_id in due {
             if let Err(e) = self
-                .discover_workspace(workspace_id, &eligible, &resolved, &usable)
+                .discover_workspace(workspace_id, &eligible, &resolved, &usable, &owners_before)
                 .await
             {
                 if e.is_environmental() {
@@ -470,6 +472,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         eligible: &[EligibleRepo],
         resolved: &[Resolution],
         usable: &HashSet<usize>,
+        owners_before: &[(String, uuid::Uuid)],
     ) -> Result<(), PrMonitorError> {
         let git = self.container.git();
         // Taken before any provider read: only a merge held by now may be
@@ -515,10 +518,20 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             ids.dedup();
             ids
         };
+        // Inactive workspaces own PRs too: one that joined this branch and was
+        // archived while the lookups ran is not among the eligible repos.
+        let owners_now = pr_discovery::branch_owners(&self.db.pool).await?;
+        let everyone = |all: &[(String, uuid::Uuid)], branch: &str| -> Vec<uuid::Uuid> {
+            all.iter()
+                .filter(|(b, _)| b == branch)
+                .map(|(_, id)| *id)
+                .collect()
+        };
         if mine.iter().any(|&i| {
             let branch = eligible[i].workspace_branch.as_str();
             !owners(&current, branch).contains(&workspace_id)
                 || owners(&current, branch) != owners(eligible, branch)
+                || everyone(&owners_now, branch) != everyone(owners_before, branch)
         }) {
             self.discovery_checked.lock().unwrap().remove(&workspace_id);
             return Ok(());
@@ -1168,6 +1181,33 @@ mod sweep_tests {
         assert!(!again[0].skip_issue_sync);
         // A send made under the new state is acknowledged.
         PullRequest::mark_synced_by_url(&pool, &again[0].pr_url, again[0].updated_at)
+            .await
+            .unwrap();
+        assert_eq!(pending(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_cannot_consume_a_change_within_the_same_millisecond() {
+        let pool = pool().await;
+        let pr = row(&pool, Uuid::new_v4(), 22, MergeStatus::Closed).await;
+        PullRequest::mark_synced(&pool, &pr.id).await.unwrap();
+        let closed = chrono::Utc::now();
+        let reopened = closed + chrono::Duration::microseconds(100);
+        let set = |at: chrono::DateTime<chrono::Utc>, status: &'static str| {
+            sqlx::query("UPDATE pull_requests SET updated_at = ?, pr_status = ? WHERE id = ?")
+                .bind(at)
+                .bind(status)
+                .bind(pr.id.clone())
+        };
+        set(closed, "closed").execute(&pool).await.unwrap();
+        // The closed row is sent; before it is acknowledged the PR reopens,
+        // inside the same millisecond.
+        set(reopened, "open").execute(&pool).await.unwrap();
+        PullRequest::mark_synced_by_url(&pool, &pr.pr_url, closed)
+            .await
+            .unwrap();
+        assert_eq!(pending(&pool).await, 1, "the reopen is still to be sent");
+        PullRequest::mark_synced_by_url(&pool, &pr.pr_url, reopened)
             .await
             .unwrap();
         assert_eq!(pending(&pool).await, 0);

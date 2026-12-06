@@ -88,6 +88,26 @@ pub async fn historical_repos(pool: &SqlitePool) -> Result<Vec<HistoricalRepo>, 
     .await
 }
 
+/// `(branch, workspace)` for every ready workspace, active or not, on a branch
+/// an active workspace uses: everything that can own a PR on those branches.
+/// Read at the start of a pass and again before recording, so a workspace that
+/// joins a branch and goes inactive in between is noticed.
+pub async fn branch_owners(pool: &SqlitePool) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT w.branch, w.id FROM workspaces w
+           WHERE w.creation_status = 'ready'
+             AND w.branch IN (
+                 SELECT a.branch FROM workspaces a
+                 WHERE a.archived = FALSE
+                   AND a.worktree_deleted = FALSE
+                   AND a.container_ref IS NOT NULL
+                   AND a.creation_status = 'ready')
+           ORDER BY w.branch, w.id"#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// Result of recording one discovered PR.
 #[derive(Debug, Clone)]
 pub enum InsertOutcome {
@@ -870,6 +890,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_workspace_that_joins_a_branch_and_goes_inactive_changes_the_owners() {
+        let pool = pool().await;
+        let (a, _) = workspace_with_repos(&pool, 1).await;
+        let (b, _) = workspace_with_repos(&pool, 1).await;
+        sqlx::query("UPDATE workspaces SET branch = 'other' WHERE id = ?")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = branch_owners(&pool).await.unwrap();
+        assert!(!before.contains(&("feat".to_string(), b)));
+        // B moves onto A's branch and is archived while a lookup is in flight:
+        // it is no longer eligible, but it must still be seen as an owner.
+        sqlx::query("UPDATE workspaces SET branch = 'feat', archived = TRUE WHERE id = ?")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = branch_owners(&pool).await.unwrap();
+        assert_ne!(before, after);
+        assert!(after.contains(&("feat".to_string(), b)));
+        assert!(after.contains(&("feat".to_string(), a)));
+    }
+
+    #[tokio::test]
     async fn discovered_pr_keeps_its_own_base_branch() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
@@ -1074,9 +1119,11 @@ mod tests {
             sent,
             vec![pr(39, MergeStatus::Open).url, pr(40, MergeStatus::Open).url]
         );
-        // The unlinked open PR concerns the whole workspace: no row is evaluated.
+        // #39 is never evaluated (its unlinked open PR was confirmed). #40 was
+        // merged later and decided with nothing open anywhere: it is evaluated,
+        // so the issue can still close.
         assert_eq!(skip_of(&pool, 39).await, Some(true));
-        assert_eq!(skip_of(&pool, 40).await, Some(true));
+        assert_eq!(skip_of(&pool, 40).await, Some(false));
     }
 
     #[tokio::test]
