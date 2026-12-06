@@ -760,4 +760,23 @@ mod tests {
             item(RepoLookup::Unknown)
         ]));
     }
+
+    #[tokio::test]
+    async fn direct_registration_marks_the_row_synced_by_url() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 1).await;
+        apply_discoveries(&pool, ws, &[attach(repos[0], pr(9, MergeStatus::Open))])
+            .await
+            .unwrap();
+        assert_eq!(PullRequest::get_pending_sync(&pool).await.unwrap().len(), 1);
+        PullRequest::mark_synced_by_url(&pool, "https://github.com/o/r/pull/9")
+            .await
+            .unwrap();
+        assert!(
+            PullRequest::get_pending_sync(&pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

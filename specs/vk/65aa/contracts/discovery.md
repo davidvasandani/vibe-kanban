@@ -83,7 +83,7 @@ The sweep (`sync_pending_rows`) calls `mark_synced` for `Synced | NotApplicable`
 ## 7. Corrections round 2
 - `Selection::Tracked(candidate)`: one match already recorded for the repo. `RepoLookup::{Unsupported, Tracked}` added; `apply_discoveries` refreshes a locally closed row to open or merged and reports `refreshed`.
 - `pr_discovery::resolve_target(git, path, target_branch, workspace_branch) -> Resolution { Target | Unsupported | Indeterminate }`.
-- `ScanBook` carries per-repo lookups across ticks under `DISCOVERY_REPO_BUDGET`.
+- Every repo of a workspace is looked up afresh each time (bounded concurrency); nothing is cached between ticks.
 
 ## Round 3
 - Head repository = push destination (`pushRemote` > `pushDefault` > tracking > `origin`); `pushurl` or an unusable explicit remote skips the repo. Base lookup = target branch's own remote.

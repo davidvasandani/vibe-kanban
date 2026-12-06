@@ -240,9 +240,20 @@ pub async fn try_sync_pr_to_remote(
     upsert_pr_on_remote(client, request).await
 }
 
-/// Syncs PR data to the remote server, ignoring the outcome.
-pub async fn sync_pr_to_remote(client: &RemoteClient, request: UpsertPullRequestRequest) {
-    try_sync_pr_to_remote(client, request).await;
+/// Registers a PR on the remote and, once settled, records that locally, so the
+/// monitor's sweep knows the row was registered and updates it with PATCH
+/// (every linked issue) rather than registering it again.
+pub async fn sync_pr_to_remote(
+    pool: &SqlitePool,
+    client: &RemoteClient,
+    request: UpsertPullRequestRequest,
+) {
+    let url = request.url.clone();
+    if try_sync_pr_to_remote(client, request).await.is_settled()
+        && let Err(e) = db::models::pull_request::PullRequest::mark_synced_by_url(pool, &url).await
+    {
+        error!("Failed to mark PR {} as synced: {}", url, e);
+    }
 }
 
 /// Syncs all linked workspaces and their PRs to the remote server.

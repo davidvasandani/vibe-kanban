@@ -11,19 +11,17 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use db::models::pr_discovery::RepoLookup;
+use db::models::merge::MergeStatus;
 use git::GitService;
 use git_host::{PrDiscovery, PrDiscoveryCandidate};
 use utils::github_credentials::parse_github_repo;
-use uuid::Uuid;
 
 /// Minimum time between lookups for one workspace.
 pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Most workspaces started per monitor tick.
 pub const DISCOVERY_BATCH: usize = 8;
-/// Most provider calls (repositories) per monitor tick, across workspaces. A
-/// workspace with more repositories than this finishes over several ticks.
-pub const DISCOVERY_REPO_BUDGET: usize = 8;
+/// Provider lookups in flight at once for one workspace.
+pub const DISCOVERY_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum Selection {
@@ -31,18 +29,21 @@ pub enum Selection {
     Attach(PrDiscoveryCandidate),
     /// No candidate matched.
     None,
-    /// More than one matched; nothing is ranked or attached.
-    Ambiguous(usize),
+    /// More than one matched, so ownership is uncertain and nothing is ranked
+    /// or attached. `open` says whether any of them is actually open: that is a
+    /// real sibling PR, whereas all-closed/merged candidates are only history.
+    Ambiguous { count: usize, open: bool },
     /// Exactly one matched and it is already tracked: its state may need a
     /// refresh, but no row is added.
     Tracked(PrDiscoveryCandidate),
 }
 
-/// Identity of a lookup: `owner/repo` of the base repository (lowercased) and
-/// the exact head branch.
-pub fn identity(base_owner: &str, base_repo: &str, branch: &str) -> (String, String) {
+/// Identity of a lookup: the base repository `owner/repo` and the head
+/// repository `owner/name` (both lowercased) and the exact head branch. Two
+/// workspaces conflict only when one PR could belong to either.
+pub fn identity(base: &str, head_repo: &str, branch: &str) -> (String, String) {
     (
-        format!("{base_owner}/{base_repo}").to_ascii_lowercase(),
+        format!("{base}<-{head_repo}").to_ascii_lowercase(),
         branch.to_string(),
     )
 }
@@ -100,7 +101,12 @@ pub fn select_candidate(
         0 => Selection::None,
         1 if known_urls.contains(&matches[0].pr.url) => Selection::Tracked(matches[0].clone()),
         1 => Selection::Attach(matches[0].clone()),
-        n => Selection::Ambiguous(n),
+        count => Selection::Ambiguous {
+            count,
+            open: matches
+                .iter()
+                .any(|c| matches!(c.pr.status, MergeStatus::Open)),
+        },
     }
 }
 
@@ -151,7 +157,7 @@ pub struct ResolvedTarget {
     pub lookup_url: String,
     /// `owner/name` of the workspace branch's push remote.
     pub head_repo: String,
-    /// `(base owner/repo lowercased, branch)`.
+    /// See `identity`.
     pub identity: (String, String),
 }
 
@@ -212,10 +218,18 @@ fn tracking_or_default_remote(
 /// github.com remote. A shared checkout or mirror often has a local-path
 /// `origin`; then the single distinct GitHub remote among the others is used.
 fn github_remote(
+    git: &GitService,
     path: &Path,
     branch: &str,
     remotes: &[git::GitRemote],
 ) -> Result<Option<GitHubRemote>, ()> {
+    // A remote-tracking target such as `upstream/main` names its remote itself;
+    // a local branch names it through its tracking configuration.
+    if let Ok(remote) = git.get_remote_from_branch_name(path, branch)
+        && let Some(repo) = parse_github_repo(&remote.url)
+    {
+        return Ok(Some((remote.url, repo)));
+    }
     if let Some(name) = tracking_or_default_remote(path, branch, remotes)?
         && let Some(remote) = remotes.iter().find(|r| r.name == name)
         && let Some(repo) = parse_github_repo(&remote.url)
@@ -309,86 +323,23 @@ pub fn resolve_target(
     let Ok(remotes) = git.list_remotes(path) else {
         return Resolution::Indeterminate;
     };
-    let lookup = github_remote(path, target_branch, &remotes);
+    let lookup = github_remote(git, path, target_branch, &remotes);
     let push = github_push_remote(path, workspace_branch, &remotes);
     match (lookup, push) {
-        (Ok(Some((lookup_url, base))), Ok(Some((_, head)))) => Resolution::Target(ResolvedTarget {
-            identity: identity(&base.owner, &base.repo, workspace_branch),
-            head_repo: format!("{}/{}", head.owner, head.repo),
-            lookup_url,
-        }),
+        (Ok(Some((lookup_url, base))), Ok(Some((_, head)))) => {
+            let head_repo = format!("{}/{}", head.owner, head.repo);
+            Resolution::Target(ResolvedTarget {
+                identity: identity(
+                    &format!("{}/{}", base.owner, base.repo),
+                    &head_repo,
+                    workspace_branch,
+                ),
+                head_repo,
+                lookup_url,
+            })
+        }
         (Ok(None), Ok(None)) => Resolution::Unsupported,
         _ => Resolution::Indeterminate,
-    }
-}
-
-/// Lookups gathered for workspaces whose repositories are visited over several
-/// ticks.
-///
-/// A result is kept together with the exact target it was made for and is
-/// reused only while the repo still resolves to that same, uniquely owned
-/// target (`get`). A scan expires when it makes no progress for `max_age`, not
-/// when it started, so a workspace with many repositories still finishes.
-#[derive(Debug, Default)]
-pub struct ScanBook {
-    scans: HashMap<Uuid, Scan>,
-}
-
-#[derive(Debug)]
-struct Scan {
-    last_progress: Instant,
-    results: HashMap<Uuid, (ResolvedTarget, RepoLookup)>,
-}
-
-impl ScanBook {
-    /// Forget workspaces that are no longer eligible.
-    pub fn retain(&mut self, keep: &[Uuid]) {
-        self.scans.retain(|id, _| keep.contains(id));
-    }
-
-    pub fn clear(&mut self) {
-        self.scans.clear();
-    }
-
-    /// Drop one workspace's partial scan, for a fresh start.
-    pub fn discard(&mut self, workspace: Uuid) {
-        self.scans.remove(&workspace);
-    }
-
-    /// Workspaces with an unfinished scan that is still making progress,
-    /// oldest progress first.
-    pub fn in_progress(&mut self, now: Instant, max_age: Duration) -> Vec<Uuid> {
-        self.scans
-            .retain(|_, s| now.saturating_duration_since(s.last_progress) < max_age);
-        let mut open: Vec<(Instant, Uuid)> = self
-            .scans
-            .iter()
-            .map(|(id, s)| (s.last_progress, *id))
-            .collect();
-        open.sort();
-        open.into_iter().map(|(_, id)| id).collect()
-    }
-
-    /// The earlier lookup of `repo`, if it was made for exactly `target`.
-    pub fn get(&self, workspace: Uuid, repo: Uuid, target: &ResolvedTarget) -> Option<&RepoLookup> {
-        let (made_for, lookup) = self.scans.get(&workspace)?.results.get(&repo)?;
-        (made_for == target).then_some(lookup)
-    }
-
-    pub fn record(
-        &mut self,
-        workspace: Uuid,
-        repo: Uuid,
-        target: ResolvedTarget,
-        lookup: RepoLookup,
-        now: Instant,
-    ) {
-        let scan = self.scans.entry(workspace).or_insert_with(|| Scan {
-            last_progress: now,
-            results: HashMap::new(),
-        });
-        scan.last_progress = now;
-        scan.results.insert(repo, (target, lookup));
     }
 }
 
@@ -451,7 +402,7 @@ mod tests {
         for a in &states {
             for b in &states {
                 let sel = select(vec![cand(1, a.clone()), cand(2, b.clone())], &[]);
-                assert!(matches!(sel, Selection::Ambiguous(2)));
+                assert!(matches!(sel, Selection::Ambiguous { count: 2, .. }));
             }
         }
     }
@@ -523,7 +474,7 @@ mod tests {
                 vec![cand(1, MergeStatus::Open), cand(2, MergeStatus::Merged)],
                 &[tracked.as_str()]
             ),
-            Selection::Ambiguous(2)
+            Selection::Ambiguous { count: 2, .. }
         ));
         let sel = select(vec![side, cand(2, MergeStatus::Open)], &[tracked.as_str()]);
         assert!(matches!(sel, Selection::Attach(c) if c.pr.number == 2));
@@ -608,7 +559,7 @@ mod tests {
             let Resolution::Target(t) = resolve(&dir) else {
                 panic!("{url} should resolve");
             };
-            assert_eq!(t.identity, ("org/repo".into(), "feat".into()));
+            assert_eq!(t.identity, ("org/repo<-org/repo".into(), "feat".into()));
             assert_eq!(t.head_repo, "Org/Repo");
             assert_eq!(t.lookup_url, url);
         }
@@ -629,7 +580,7 @@ mod tests {
         let Resolution::Target(t) = resolve(&dir) else {
             panic!("should resolve");
         };
-        assert_eq!(t.identity.0, "org/repo");
+        assert_eq!(t.identity.0, "org/repo<-org/repo");
         assert_eq!(t.head_repo, "Org/Repo");
     }
 
@@ -642,7 +593,7 @@ mod tests {
         let Resolution::Target(t) = resolve(&dir) else {
             panic!("mirror checkout should resolve through its GitHub remote");
         };
-        assert_eq!(t.identity.0, "org/repo");
+        assert_eq!(t.identity.0, "org/repo<-org/repo");
         assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
     }
 
@@ -718,7 +669,7 @@ mod tests {
         let t = target_of(&dir);
         assert_eq!(t.head_repo, "me/Repo");
         // The base lookup still follows the target branch, not the push.
-        assert_eq!(t.identity, ("org/repo".into(), "feat".into()));
+        assert_eq!(t.identity, ("org/repo<-me/repo".into(), "feat".into()));
         assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
     }
 
@@ -745,45 +696,59 @@ mod tests {
         assert!(matches!(resolve(&dir), Resolution::Indeterminate));
     }
 
-    // ---- Scan book ----
-
-    fn target(owner: &str) -> ResolvedTarget {
-        ResolvedTarget {
-            lookup_url: format!("https://github.com/{owner}/r.git"),
-            head_repo: format!("{owner}/r"),
-            identity: (format!("{owner}/r"), "feat".into()),
-        }
+    #[test]
+    fn remote_tracking_target_resolves_against_its_named_remote() {
+        // A fork checkout: origin is the fork, the base lives on `upstream`.
+        let dir = checkout(&[
+            ("origin", "https://github.com/me/Repo.git"),
+            ("upstream", "https://github.com/Org/Repo.git"),
+        ]);
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/upstream/main", "HEAD"],
+        );
+        let Resolution::Target(t) =
+            resolve_target(&GitService::new(), dir.path(), "upstream/main", "feat")
+        else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
+        assert_eq!(t.identity.0, "org/repo<-me/repo");
+        assert_eq!(t.head_repo, "me/Repo");
     }
 
     #[test]
-    fn scan_book_reuses_a_result_only_for_the_same_target() {
-        let (ws, r1) = (Uuid::new_v4(), Uuid::new_v4());
-        let mut book = ScanBook::default();
-        book.record(ws, r1, target("a"), RepoLookup::NoMatch, Instant::now());
-        assert!(book.get(ws, r1, &target("a")).is_some());
-        // The remote changed, or the identity moved: look up again.
-        assert!(book.get(ws, r1, &target("b")).is_none());
-        book.discard(ws);
-        assert!(book.get(ws, r1, &target("a")).is_none());
+    fn same_branch_pushed_to_different_forks_is_not_a_conflict() {
+        let a = identity("org/repo", "alice/repo", "feat");
+        let b = identity("Org/Repo", "bob/repo", "feat");
+        let c = identity("org/repo", "ALICE/repo", "feat");
+        assert_eq!(unique_identities(&[a.clone(), b]), vec![0, 1]);
+        assert!(unique_identities(&[a, c]).is_empty());
     }
 
     #[test]
-    fn scan_expires_on_missing_progress_not_on_age() {
-        let (ws, r1) = (Uuid::new_v4(), Uuid::new_v4());
-        let start = Instant::now();
-        let mut book = ScanBook::default();
-        book.record(ws, r1, target("a"), RepoLookup::NoMatch, start);
-        // A scan that keeps progressing outlives the interval many times over.
-        let mut now = start;
-        for _ in 0..12 {
-            now += Duration::from_secs(60);
-            assert_eq!(book.in_progress(now, DISCOVERY_INTERVAL), vec![ws]);
-            book.record(ws, Uuid::new_v4(), target("a"), RepoLookup::NoMatch, now);
-        }
-        assert!(now.duration_since(start) > DISCOVERY_INTERVAL);
-        // One that stalls for the whole interval is dropped.
-        now += DISCOVERY_INTERVAL;
-        assert!(book.in_progress(now, DISCOVERY_INTERVAL).is_empty());
-        assert!(book.get(ws, r1, &target("a")).is_none());
+    fn ambiguity_reports_whether_any_candidate_is_open() {
+        let history = select(
+            vec![cand(1, MergeStatus::Closed), cand(2, MergeStatus::Merged)],
+            &[],
+        );
+        assert!(matches!(
+            history,
+            Selection::Ambiguous {
+                count: 2,
+                open: false
+            }
+        ));
+        let live = select(
+            vec![cand(1, MergeStatus::Closed), cand(2, MergeStatus::Open)],
+            &[],
+        );
+        assert!(matches!(
+            live,
+            Selection::Ambiguous {
+                count: 2,
+                open: true
+            }
+        ));
     }
 }

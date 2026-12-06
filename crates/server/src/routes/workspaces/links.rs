@@ -85,6 +85,7 @@ pub async fn link_workspace(
                     MergeStatus::Unknown => continue,
                 };
                 remote_sync::sync_pr_to_remote(
+                    &pool,
                     &client,
                     UpsertPullRequestRequest {
                         url: pr.pr_url,

@@ -139,8 +139,11 @@ struct GhHeadOwner {
     login: Option<String>,
 }
 
-/// Most PRs `discover_prs_for_branch` accepts; reaching it is an error.
-const DISCOVERY_LIMIT: usize = 100;
+/// Most PRs `discover_prs_for_branch` accepts; reaching it is an error. `gh pr
+/// list` pages through the API itself (100 per request) up to `--limit`, so
+/// the filters on head repository and creation time run over the full branch
+/// history rather than a first page.
+const DISCOVERY_LIMIT: usize = 1000;
 
 #[derive(Debug, Error)]
 pub enum GhCliError {

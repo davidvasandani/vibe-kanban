@@ -328,6 +328,17 @@ impl PullRequest {
         Ok(())
     }
 
+    /// Same as `mark_synced`, for callers that registered the PR by URL. Dynamic
+    /// SQL, so the offline query cache is unchanged.
+    pub async fn mark_synced_by_url(pool: &SqlitePool, url: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE pull_requests SET synced_at = ? WHERE pr_url = ?")
+            .bind(Utc::now())
+            .bind(url)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
     pub fn to_pr_merge(&self) -> PrMerge {
         PrMerge {
             id: Uuid::parse_str(&self.id).unwrap_or_else(|_| Uuid::nil()),

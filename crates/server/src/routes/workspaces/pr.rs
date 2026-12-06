@@ -461,8 +461,9 @@ pub async fn create_pr(
                     target_branch_name: base_branch.clone(),
                     local_workspace_id: workspace.id,
                 };
+                let pool = pool.clone();
                 tokio::spawn(async move {
-                    remote_sync::sync_pr_to_remote(&client, request).await;
+                    remote_sync::sync_pr_to_remote(&pool, &client, request).await;
                 });
             }
 
@@ -648,8 +649,9 @@ pub async fn attach_existing_pr(
                 target_branch_name: workspace_repo.target_branch.clone(),
                 local_workspace_id: workspace.id,
             };
+            let pool = pool.clone();
             tokio::spawn(async move {
-                remote_sync::sync_pr_to_remote(&client, request).await;
+                remote_sync::sync_pr_to_remote(&pool, &client, request).await;
             });
         }
 
