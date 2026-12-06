@@ -305,7 +305,13 @@ fn github_push_remote(
             };
             match parse_github_repo(&remote.url) {
                 Some(repo) => Some((name, (remote.url.clone(), repo))),
-                None if explicit => return Err(()),
+                // Another host's remote is a real, different destination: only
+                // an implicit local-path remote (a mirror) falls back.
+                None if explicit
+                    || (is_hosted_url(&remote.url) && single_github_remote(remotes)?.is_some()) =>
+                {
+                    return Err(());
+                }
                 None => single_github_remote(remotes)?.map(|found| {
                     let name = remotes
                         .iter()
@@ -799,5 +805,15 @@ mod tests {
             resolve_target(&GitService::new(), dir.path(), "upstream/main", "feat"),
             Resolution::Target(_)
         ));
+    }
+
+    #[test]
+    fn hosted_non_github_head_remote_is_not_replaced_by_a_github_remote() {
+        let dir = checkout(&[
+            ("origin", "https://gitlab.com/o/r.git"),
+            ("gh", "https://github.com/Org/Repo.git"),
+        ]);
+        git_in(dir.path(), &["config", "branch.main.remote", "gh"]);
+        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
     }
 }

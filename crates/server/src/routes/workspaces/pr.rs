@@ -420,6 +420,8 @@ pub async fn create_pr(
         head_repo_url: Some(push_remote.url.clone()),
     };
 
+    // Taken before the PR exists: a later local update is never acknowledged.
+    let version = chrono::Utc::now();
     match git_host
         .create_pr(&repo_path, &target_remote.url, &pr_request)
         .await
@@ -462,7 +464,6 @@ pub async fn create_pr(
                     local_workspace_id: workspace.id,
                 };
                 let pool = pool.clone();
-                let version = chrono::Utc::now();
                 tokio::spawn(async move {
                     remote_sync::sync_pr_to_remote(&pool, &client, request, version).await;
                 });
@@ -584,6 +585,8 @@ pub async fn attach_existing_pr(
 
     let provider = git_host.provider_kind();
 
+    // Taken before the provider is read: a later local update is never acknowledged.
+    let version = chrono::Utc::now();
     // List all PRs for branch (open, closed, and merged)
     let prs = match git_host
         .list_prs_for_branch(&repo.path, &remote.url, &workspace.branch)
@@ -653,7 +656,6 @@ pub async fn attach_existing_pr(
                 local_workspace_id: workspace.id,
             };
             let pool = pool.clone();
-            let version = chrono::Utc::now();
             tokio::spawn(async move {
                 remote_sync::sync_pr_to_remote(&pool, &client, request, version).await;
             });
