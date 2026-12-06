@@ -18,27 +18,27 @@ Annotations: **DONE** code landed, **UNVERIFIED** written but not yet compiled/r
 - [ ] T008 **DROPPED**: no public type changed, so no `generate-types` change. Still run `generate-types:check` in T028.
 
 ## Phase 3: Persistence (`db`)
-- [ ] T009 [P] `Workspace::record_archive_intent_in(conn, …)`; `record_archive_intent` delegates.
-- [ ] T010 [P] `InsertOutcome` and `PullRequest::insert_discovered(conn, …)` (`ON CONFLICT(pr_url) DO NOTHING`, owner check → `OwnedElsewhere`).
-- [ ] T011 Eligibility query (active workspace with worktree, repo, **no filter on existing `pull_requests` rows**) (depends on T004).
-- [ ] T012 `db` tests: fresh insert, repeat → `Existing`, `OwnedElsewhere` untouched, intent idempotence, eligibility including a repo with a tracked side PR.
-- [ ] T013 `pnpm run prepare-db`; commit `.sqlx` cache.
+- [x] T009 [P] `Workspace::record_archive_intent_in(conn, …)`; `record_archive_intent` delegates.
+- [x] T010 [P] `InsertOutcome` and `PullRequest::insert_discovered(conn, …)` (`ON CONFLICT(pr_url) DO NOTHING`, owner check → `OwnedElsewhere`).
+- [x] T011 Eligibility query (active workspace with worktree, repo, **no filter on existing `pull_requests` rows**) (depends on T004).
+- [x] T012 `db` tests: fresh insert, repeat → `Existing`, `OwnedElsewhere` untouched, intent idempotence, eligibility including a repo with a tracked side PR. **DONE, passing** (7 tests in `crates/db/src/models/pr_discovery.rs`; module `db::models::pr_discovery` holds `apply_discoveries`, `insert_discovered`, `eligible_repos`).
+- [ ] T013 `pnpm run prepare-db`; commit `.sqlx` cache. **N/A**: all new SQL is dynamic `sqlx::query`/`query_as`, so no `.sqlx` change; confirm with `prepare-db` in T028.
 
 ## Phase 4: Remote sync (`services`)
-- [ ] T014 [P] `SyncOutcome` + `try_sync_pr_to_remote` in `remote_sync.rs` (`NotApplicable` only for workspace-absent; auth and other errors → `Retry`). `sync_pr_to_remote` stays a wrapper.
-- [ ] T015 404 branch of `sync_pending_to_remote` marks synced only for `Synced | NotApplicable`; auth stops the sweep, row stays pending.
-- [ ] T015a Sweep ordering: sync pending open/closed rows before merged; a `Retry` for a workspace's non-merged row defers that workspace's merged rows this tick (depends on T015).
-- [ ] T016 Tests with the local TCP fake: PATCH 404 → PUT 500 stays pending; auth stays pending; workspace absent marks synced; ordering/deferral.
+- [x] T014 [P] `SyncOutcome` + `try_sync_pr_to_remote` in `remote_sync.rs` (`NotApplicable` only for workspace-absent; auth and other errors → `Retry`). `sync_pr_to_remote` stays a wrapper.
+- [x] T015 404 branch of `sync_pending_to_remote` marks synced only for `Synced | NotApplicable`; auth stops the sweep, row stays pending.
+- [x] T015a Sweep ordering: sync pending open/closed rows before merged; a `Retry` for a workspace's non-merged row defers that workspace's merged rows this tick (depends on T015).
+- [x] T016 Tests with the local TCP fake: PATCH 404 → PUT 500 stays pending; auth stays pending; workspace absent marks synced; ordering/deferral. **DONE, passing** (4 sweep tests in `pr_monitor.rs`; auth-stops-sweep path is not covered by a test).
 
 ## Phase 5: Discovery logic (`services`)
-- [ ] T017 `pr_discovery.rs` (new): `Selection`, pure `select_candidate` (identity rules, already-tracked URLs removed, FR-5a, dedupe, exactly one).
-- [ ] T017a [P] Pure `unique_identities` (skip identities shared by 2+ candidates) and `due_for_discovery` (interval + batch, LRU, no starvation).
-- [ ] T018 [P] Tests for T017/T017a: all mixed-state pairs ambiguous, stale/reused head, tracked side PR does not hide the workspace PR, fork/other branch/None identity, case-insensitive repo, duplicate registrations, cross-workspace duplicate, batch rotation reaches all repos.
-- [ ] T019 `apply_discoveries` (one SQLite transaction per workspace; merged deferred if any sibling lookup failed or any sibling open/closed attach is not yet recorded; intent only when merged newly inserted and `count_open == 0`).
-- [ ] T020 `apply_discoveries` tests (open, merged, closed, repeat, failed-then-found, FR-8 ordering).
-- [ ] T021 Split `try_archive_workspace` into intent + shared tail (behaviour unchanged for the tracked path).
-- [ ] T022 `discover_external_prs` in `pr_monitor.rs`: eligible → identities → unique → due batch → `resolve_for_repo` + `discover_prs_for_branch` → select → apply → shared tail. Log failures without token material.
-- [ ] T023 Wire into `start()` on the interval tick only, before `check_all_open_prs`.
+- [x] T017 `pr_discovery.rs` (new): `Selection`, pure `select_candidate` (identity rules, already-tracked URLs removed, FR-5a, dedupe, exactly one).
+- [x] T017a [P] Pure `unique_identities` (skip identities shared by 2+ candidates) and `due_for_discovery` (interval + batch, LRU, no starvation). **Keyed per workspace** (not per repo) so all repos of a workspace are looked up together, which FR-8 needs for merged deferral.
+- [x] T018 [P] Tests for T017/T017a: all mixed-state pairs ambiguous, stale/reused head, tracked side PR does not hide the workspace PR, fork/other branch/None identity, case-insensitive repo, duplicate registrations, cross-workspace duplicate, batch rotation reaches all repos. **DONE, passing** (9 tests in `pr_discovery.rs`).
+- [x] T019 `apply_discoveries` (one SQLite transaction per workspace; merged deferred if any sibling lookup failed or any sibling open/closed attach is not yet recorded; intent only when merged newly inserted and `count_open == 0`). **Landed in `db::models::pr_discovery`** (not services), so it is tested against a migrated in-memory SQLite.
+- [x] T020 `apply_discoveries` tests (open, merged, closed, repeat, failed-then-found, FR-8 ordering).
+- [x] T021 Split `try_archive_workspace` into intent + shared tail (behaviour unchanged for the tracked path).
+- [x] T022 `discover_external_prs` in `pr_monitor.rs`: eligible → identities → unique → due batch → `resolve_for_repo` + `discover_prs_for_branch` → select → apply → shared tail. Log failures without token material. **UNVERIFIED end to end**: compiles and its parts are tested, but no test drives the monitor with a real `gh`/git.
+- [x] T023 Wire into `start()` on the interval tick only, before `check_all_open_prs`.
 
 ## Phase 6: Validation
 - [ ] T024 Credential-routing assertion (lookup uses `(repo_path, target remote URL)` and `resolve_for_repo`).

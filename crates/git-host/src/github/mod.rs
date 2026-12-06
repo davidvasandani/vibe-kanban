@@ -15,9 +15,8 @@ use utils::github_credentials::GitHubCredentials;
 use crate::{
     GitHostProvider,
     types::{
-        CreatePrRequest, GitHostError, MergeMethod, MergeOutcome, PrChecks, PrComment,
-        PrDiscovery, PrReviewComment, PrState, ProviderKind, PullRequestDetail, SourceRead,
-        UnifiedPrComment,
+        CreatePrRequest, GitHostError, MergeMethod, MergeOutcome, PrChecks, PrComment, PrDiscovery,
+        PrReviewComment, PrState, ProviderKind, PullRequestDetail, SourceRead, UnifiedPrComment,
         UpdatePrFields, aggregate_checks,
     },
 };

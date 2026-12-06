@@ -178,7 +178,10 @@ impl SyncOutcome {
     }
 }
 
-async fn upsert_pr_on_remote(client: &RemoteClient, request: UpsertPullRequestRequest) -> SyncOutcome {
+async fn upsert_pr_on_remote(
+    client: &RemoteClient,
+    request: UpsertPullRequestRequest,
+) -> SyncOutcome {
     let number = request.number;
     let workspace_id = request.local_workspace_id;
 

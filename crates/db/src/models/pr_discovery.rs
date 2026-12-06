@@ -233,11 +233,13 @@ mod tests {
 
     async fn workspace_with_repos(pool: &SqlitePool, n: usize) -> (Uuid, Vec<Uuid>) {
         let ws = Uuid::new_v4();
-        sqlx::query("INSERT INTO workspaces (id, branch, container_ref) VALUES (?, 'feat', '/tmp/wt')")
-            .bind(ws)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces (id, branch, container_ref) VALUES (?, 'feat', '/tmp/wt')",
+        )
+        .bind(ws)
+        .execute(pool)
+        .await
+        .unwrap();
         let mut repos = Vec::new();
         for i in 0..n {
             let repo = Uuid::new_v4();
@@ -348,7 +350,9 @@ mod tests {
             target_branch: "main".into(),
             lookup: RepoLookup::NoMatch,
         };
-        let report = apply_discoveries(&pool, ws, &[merged, healthy]).await.unwrap();
+        let report = apply_discoveries(&pool, ws, &[merged, healthy])
+            .await
+            .unwrap();
         assert_eq!(report.inserted, 1);
         assert_eq!(report.merge_intents.len(), 1);
     }
@@ -380,9 +384,13 @@ mod tests {
         apply_discoveries(&pool, ws_a, &[attach(repos_a[0], pr(7, MergeStatus::Open))])
             .await
             .unwrap();
-        let report = apply_discoveries(&pool, ws_b, &[attach(repos_b[0], pr(7, MergeStatus::Merged))])
-            .await
-            .unwrap();
+        let report = apply_discoveries(
+            &pool,
+            ws_b,
+            &[attach(repos_b[0], pr(7, MergeStatus::Merged))],
+        )
+        .await
+        .unwrap();
         assert_eq!(report.inserted, 0);
         assert!(report.merge_intents.is_empty());
         let row = PullRequest::find_by_url(&pool, &pr(7, MergeStatus::Open).url)
@@ -397,9 +405,16 @@ mod tests {
     async fn eligibility_includes_repo_with_tracked_pr_and_skips_archived() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        PullRequest::create_for_workspace(&pool, ws, repos[0], "main", 9, "https://github.com/o/r/pull/9")
-            .await
-            .unwrap();
+        PullRequest::create_for_workspace(
+            &pool,
+            ws,
+            repos[0],
+            "main",
+            9,
+            "https://github.com/o/r/pull/9",
+        )
+        .await
+        .unwrap();
         let (archived, _) = workspace_with_repos(&pool, 1).await;
         sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
             .bind(archived)

@@ -1,7 +1,7 @@
 # Implementation Plan: Discover externally opened pull requests
 
 **Spec**: `./spec.md`
-**Status**: Draft (plan only; no code written)
+**Status**: Implemented through Phase 5 (stage 10). Phase 1 checks, T024/T025 credential/parity assertions and the T028 full regression are still open.
 
 ## Technical Context
 - Rust workspace. Touched crates: `git-host` (provider lookup), `db` (SQLite models, `sqlx` macros, migrations), `services` (`pr_monitor.rs`, `remote_sync.rs`), `server` (generated TS types only).

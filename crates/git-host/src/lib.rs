@@ -11,10 +11,10 @@ use detection::detect_provider_from_url;
 use enum_dispatch::enum_dispatch;
 pub use types::{
     CheckSource, ChecksOverall, CreatePrRequest, GitHostError, MergeGate, MergeMethod,
-    MergeOutcome, MergeRefusal, PrCheck, PrChecks, PrComment, PrCommentAuthor, PrReference,
-    PrDiscovery, PrDiscoveryCandidate, PrReviewComment, PrState, ProviderKind, PullRequestDetail, ReviewCommentUser, SourceCoverage,
-    SourceRead, SourceState, UnifiedPrComment, UpdatePrFields, aggregate_checks, merge_gate,
-    parse_pr_reference, same_repo,
+    MergeOutcome, MergeRefusal, PrCheck, PrChecks, PrComment, PrCommentAuthor, PrDiscovery,
+    PrDiscoveryCandidate, PrReference, PrReviewComment, PrState, ProviderKind, PullRequestDetail,
+    ReviewCommentUser, SourceCoverage, SourceRead, SourceState, UnifiedPrComment, UpdatePrFields,
+    aggregate_checks, merge_gate, parse_pr_reference, same_repo,
 };
 pub use utils::github_credentials::GitHubCredentials;
 
