@@ -48,4 +48,12 @@ Annotations: **DONE** code landed, **UNVERIFIED** written but not yet compiled/r
 - [ ] T028 Regression: `pnpm install --frozen-lockfile`, `generate-types:check`, `prepare-db` no diff, `cargo test --workspace`, `pnpm run check`, `pnpm run lint`, `pnpm run format`.
 - [ ] T029 **DEFERRED by instruction**: no review, wiki or PR in this pass.
 
-Staging: stage only the Phase-10 files when done; no commit/PR.
+## Phase 7: Corrections round 2 (Codex review 1)
+- [x] T030 First sync via workspace-scoped PUT; later updates PATCH; `update_status` keeps `synced_at`. Tests: `first_sync_registers_with_the_workspace_scoped_put`, `first_sync_failure_stays_first_sync_until_put_succeeds`, `later_update_uses_patch_to_keep_manual_links`, `later_update_falls_back_to_put_when_remote_lost_the_row`, db `status_update_keeps_registration_marker_but_stays_pending`.
+- [x] T031 Reopen and close-then-merge: `Selection::Tracked`, `RepoLookup::Tracked`, `refresh_closed`. Tests in `db::models::pr_discovery`.
+- [x] T032 `Unsupported` vs `Unknown`. Test `unsupported_sibling_does_not_block_merged_but_unknown_does`; resolver tests with real `git init` checkouts (GitHub origin in three URL forms, `pushDefault`, shared checkout with local-path origin, local-only, other provider, ambiguous, unreadable).
+- [x] T033 Repo budget and `ScanBook`; resolution in `spawn_blocking`. `scan_book_carries_results_and_expires_old_scans`. The tick orchestration itself (`discover_workspace`) is not driven end to end by a test (needs `gh`).
+- [x] T034 Duplicate archive tail removed (621287f4).
+- Still open: T001-T003 (confirm `gh` fields and WorkMerged archive behaviour), T024-T029; external issues, PR and wiki are deferred by instruction.
+
+Staging: commit only to the task branch; no PR.

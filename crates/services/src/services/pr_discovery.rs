@@ -6,17 +6,24 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
+    path::Path,
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
+use db::models::pr_discovery::RepoLookup;
+use git::GitService;
 use git_host::{PrDiscovery, PrDiscoveryCandidate};
 use utils::github_credentials::parse_github_repo;
+use uuid::Uuid;
 
 /// Minimum time between lookups for one workspace.
 pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// Most workspaces looked up per monitor tick.
+/// Most workspaces started per monitor tick.
 pub const DISCOVERY_BATCH: usize = 8;
+/// Most provider calls (repositories) per monitor tick, across workspaces. A
+/// workspace with more repositories than this finishes over several ticks.
+pub const DISCOVERY_REPO_BUDGET: usize = 8;
 
 #[derive(Debug, Clone)]
 pub enum Selection {
@@ -26,6 +33,9 @@ pub enum Selection {
     None,
     /// More than one matched; nothing is ranked or attached.
     Ambiguous(usize),
+    /// Exactly one matched and it is already tracked: its state may need a
+    /// refresh, but no row is added.
+    Tracked(PrDiscoveryCandidate),
 }
 
 /// Identity of a lookup: `owner/repo` of the base repository (lowercased) and
@@ -45,7 +55,8 @@ pub fn identity(base_owner: &str, base_repo: &str, branch: &str) -> (String, Str
 /// * the head branch equals `branch` exactly,
 /// * the PR was created at or after the workspace (stale or reused branches),
 /// * URLs in `known_urls` (already tracked for this workspace and repo) are
-///   skipped only after resolving ambiguity across all matching PRs.
+///   reported as `Tracked` only after resolving ambiguity across all matching
+///   PRs, so a tracked side PR never hides the workspace PR.
 ///
 /// Missing identity (no head repo, no creation time) is never guessed.
 pub fn select_candidate(
@@ -87,7 +98,7 @@ pub fn select_candidate(
     }
     match matches.len() {
         0 => Selection::None,
-        1 if known_urls.contains(&matches[0].pr.url) => Selection::None,
+        1 if known_urls.contains(&matches[0].pr.url) => Selection::Tracked(matches[0].clone()),
         1 => Selection::Attach(matches[0].clone()),
         n => Selection::Ambiguous(n),
     }
@@ -131,6 +142,144 @@ pub fn due_for_discovery<K: Hash + Eq + Clone>(
         .take(batch)
         .map(|(_, k)| k.clone())
         .collect()
+}
+
+/// Remote identity of one workspace repo: where to look, and which head
+/// repository a matching PR must come from.
+#[derive(Debug, Clone)]
+pub struct ResolvedTarget {
+    pub lookup_url: String,
+    /// `owner/name` of the workspace branch's push remote.
+    pub head_repo: String,
+    /// `(base owner/repo lowercased, branch)`.
+    pub identity: (String, String),
+}
+
+/// What the repository's git configuration says about discovery.
+#[derive(Debug, Clone)]
+pub enum Resolution {
+    Target(ResolvedTarget),
+    /// No GitHub remote exists (other provider, or a local-only checkout), so
+    /// the repo can never hold a discoverable PR.
+    Unsupported,
+    /// Git could not be read, or the configuration is ambiguous.
+    Indeterminate,
+}
+
+/// The remote of `branch`, accepted only if it is a github.com remote. A
+/// shared checkout or mirror often has a local-path `origin`; then the single
+/// distinct GitHub remote among the others is used. Two or more distinct
+/// GitHub remotes are never guessed between.
+fn github_remote(
+    git: &GitService,
+    path: &Path,
+    branch: &str,
+    remotes: &[git::GitRemote],
+) -> Result<Option<(String, utils::github_credentials::GitHubRepoRef)>, ()> {
+    if let Ok(remote) = git.resolve_remote_for_branch(path, branch)
+        && let Some(repo) = parse_github_repo(&remote.url)
+    {
+        return Ok(Some((remote.url, repo)));
+    }
+    let mut found: Vec<(String, utils::github_credentials::GitHubRepoRef)> = Vec::new();
+    for remote in remotes {
+        if let Some(repo) = parse_github_repo(&remote.url) {
+            let same = |other: &(String, utils::github_credentials::GitHubRepoRef)| {
+                other.1.owner.eq_ignore_ascii_case(&repo.owner)
+                    && other.1.repo.eq_ignore_ascii_case(&repo.repo)
+            };
+            if !found.iter().any(same) {
+                found.push((remote.url.clone(), repo));
+            }
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(()),
+    }
+}
+
+/// Resolve where to look for `workspace_branch`'s PR from the real git
+/// configuration of the checkout at `path`.
+pub fn resolve_target(
+    git: &GitService,
+    path: &Path,
+    target_branch: &str,
+    workspace_branch: &str,
+) -> Resolution {
+    let Ok(remotes) = git.list_remotes(path) else {
+        return Resolution::Indeterminate;
+    };
+    let lookup = github_remote(git, path, target_branch, &remotes);
+    let push = github_remote(git, path, workspace_branch, &remotes);
+    match (lookup, push) {
+        (Ok(Some((lookup_url, base))), Ok(Some((_, head)))) => Resolution::Target(ResolvedTarget {
+            identity: identity(&base.owner, &base.repo, workspace_branch),
+            head_repo: format!("{}/{}", head.owner, head.repo),
+            lookup_url,
+        }),
+        (Ok(None), Ok(None)) => Resolution::Unsupported,
+        _ => Resolution::Indeterminate,
+    }
+}
+
+/// Lookups gathered for workspaces whose repositories are visited over several
+/// ticks. Results older than `max_age` are dropped, so a decision never mixes
+/// observations from different scan cycles.
+#[derive(Debug, Default)]
+pub struct ScanBook {
+    scans: HashMap<Uuid, Scan>,
+}
+
+#[derive(Debug)]
+struct Scan {
+    started: Instant,
+    results: HashMap<Uuid, RepoLookup>,
+}
+
+impl ScanBook {
+    /// Forget workspaces that are no longer eligible.
+    pub fn retain(&mut self, keep: &[Uuid]) {
+        self.scans.retain(|id, _| keep.contains(id));
+    }
+
+    pub fn clear(&mut self) {
+        self.scans.clear();
+    }
+
+    /// Workspaces with an unfinished scan that is still fresh, oldest first.
+    pub fn in_progress(&mut self, now: Instant, max_age: Duration) -> Vec<Uuid> {
+        self.scans
+            .retain(|_, s| now.saturating_duration_since(s.started) < max_age);
+        let mut open: Vec<(Instant, Uuid)> =
+            self.scans.iter().map(|(id, s)| (s.started, *id)).collect();
+        open.sort();
+        open.into_iter().map(|(_, id)| id).collect()
+    }
+
+    pub fn get(&self, workspace: Uuid, repo: Uuid) -> Option<&RepoLookup> {
+        self.scans.get(&workspace)?.results.get(&repo)
+    }
+
+    pub fn record(&mut self, workspace: Uuid, repo: Uuid, lookup: RepoLookup, now: Instant) {
+        self.scans
+            .entry(workspace)
+            .or_insert_with(|| Scan {
+                started: now,
+                results: HashMap::new(),
+            })
+            .results
+            .insert(repo, lookup);
+    }
+
+    /// Take a finished scan's results.
+    pub fn finish(&mut self, workspace: Uuid) -> HashMap<Uuid, RepoLookup> {
+        self.scans
+            .remove(&workspace)
+            .map(|s| s.results)
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -268,10 +417,10 @@ mod tests {
         ));
         let sel = select(vec![side, cand(2, MergeStatus::Open)], &[tracked.as_str()]);
         assert!(matches!(sel, Selection::Attach(c) if c.pr.number == 2));
-        // Only the tracked one exists: nothing new.
+        // Only the tracked one exists: nothing new to attach, state may refresh.
         assert!(matches!(
             select(vec![cand(1, MergeStatus::Open)], &[tracked.as_str()]),
-            Selection::None
+            Selection::Tracked(c) if c.pr.number == 1
         ));
     }
 
@@ -304,5 +453,153 @@ mod tests {
         now += DISCOVERY_INTERVAL;
         let due = due_for_discovery(&keys, &last, now, DISCOVERY_INTERVAL, DISCOVERY_BATCH);
         assert_eq!(due, (0..8).collect::<Vec<u32>>());
+    }
+
+    // ---- Remote resolution from real git configuration ----
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A checkout with `main` and `feat` branches and the given `(name, url)` remotes.
+    fn checkout(remotes: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"]);
+        git_in(p, &["config", "user.email", "t@example.com"]);
+        git_in(p, &["config", "user.name", "t"]);
+        git_in(p, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git_in(p, &["branch", "feat"]);
+        for (name, url) in remotes {
+            git_in(p, &["remote", "add", name, url]);
+        }
+        dir
+    }
+
+    fn resolve(dir: &tempfile::TempDir) -> Resolution {
+        resolve_target(&GitService::new(), dir.path(), "main", "feat")
+    }
+
+    #[test]
+    fn github_origin_resolves_to_a_target() {
+        for url in [
+            "https://github.com/Org/Repo.git",
+            "git@github.com:Org/Repo.git",
+            "ssh://git@github.com/Org/Repo",
+        ] {
+            let dir = checkout(&[("origin", url)]);
+            let Resolution::Target(t) = resolve(&dir) else {
+                panic!("{url} should resolve");
+            };
+            assert_eq!(t.identity, ("org/repo".into(), "feat".into()));
+            assert_eq!(t.head_repo, "Org/Repo");
+            assert_eq!(t.lookup_url, url);
+        }
+    }
+
+    #[test]
+    fn push_default_picks_the_remote_like_pr_creation_does() {
+        // Remotes list alphabetically, so `fork` would win without pushDefault.
+        let dir = checkout(&[
+            ("upstream", "https://github.com/Org/Repo.git"),
+            ("fork", "https://github.com/me/Repo.git"),
+        ]);
+        let Resolution::Target(t) = resolve(&dir) else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.identity.0, "me/repo");
+        git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+        let Resolution::Target(t) = resolve(&dir) else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.identity.0, "org/repo");
+        assert_eq!(t.head_repo, "Org/Repo");
+    }
+
+    #[test]
+    fn shared_checkout_with_local_origin_uses_the_single_github_remote() {
+        let dir = checkout(&[
+            ("origin", "/srv/shared/repositories/abc"),
+            ("github", "https://github.com/Org/Repo.git"),
+        ]);
+        let Resolution::Target(t) = resolve(&dir) else {
+            panic!("mirror checkout should resolve through its GitHub remote");
+        };
+        assert_eq!(t.identity.0, "org/repo");
+        assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
+    }
+
+    #[test]
+    fn local_only_or_other_provider_is_unsupported_not_indeterminate() {
+        for remotes in [
+            vec![],
+            vec![("origin", "/srv/src/homelab")],
+            vec![("origin", "https://gitlab.com/o/r.git")],
+            vec![("origin", "https://ghe.example.com/o/r.git")],
+        ] {
+            let dir = checkout(&remotes);
+            assert!(
+                matches!(resolve(&dir), Resolution::Unsupported),
+                "{remotes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_or_ambiguous_configuration_is_indeterminate() {
+        let missing = std::path::Path::new("/nonexistent/vk-65aa");
+        assert!(matches!(
+            resolve_target(&GitService::new(), missing, "main", "feat"),
+            Resolution::Indeterminate
+        ));
+        let dir = checkout(&[
+            ("a-local", "/srv/src/homelab"),
+            ("b", "https://github.com/Org/A.git"),
+            ("c", "https://github.com/Org/B.git"),
+        ]);
+        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+    }
+
+    #[test]
+    fn two_checkouts_of_one_branch_share_an_identity() {
+        let a = checkout(&[("origin", "https://github.com/Org/Repo.git")]);
+        let b = checkout(&[("origin", "git@github.com:org/repo.git")]);
+        let keys: Vec<_> = [&a, &b]
+            .iter()
+            .map(|d| match resolve(d) {
+                Resolution::Target(t) => t.identity,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(unique_identities(&keys).is_empty());
+    }
+
+    // ---- Scan book ----
+
+    #[test]
+    fn scan_book_carries_results_and_expires_old_scans() {
+        let (ws, r1, r2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let start = Instant::now();
+        let mut book = ScanBook::default();
+        book.record(ws, r1, RepoLookup::NoMatch, start);
+        let soon = start + Duration::from_secs(60);
+        assert_eq!(book.in_progress(soon, DISCOVERY_INTERVAL), vec![ws]);
+        assert!(book.get(ws, r1).is_some() && book.get(ws, r2).is_none());
+        book.record(ws, r2, RepoLookup::Unsupported, soon);
+        let done = book.finish(ws);
+        assert_eq!(done.len(), 2);
+        assert!(book.in_progress(soon, DISCOVERY_INTERVAL).is_empty());
+        // A scan that outlives the interval is discarded, not completed.
+        book.record(ws, r1, RepoLookup::NoMatch, start);
+        let late = start + DISCOVERY_INTERVAL;
+        assert!(book.in_progress(late, DISCOVERY_INTERVAL).is_empty());
+        assert!(book.get(ws, r1).is_none());
     }
 }

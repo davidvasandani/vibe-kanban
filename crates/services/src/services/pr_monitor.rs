@@ -27,8 +27,9 @@ use crate::services::{
     container::ContainerService,
     github_credentials,
     pr_discovery::{
-        DISCOVERY_BATCH, DISCOVERY_INTERVAL, Selection, due_for_discovery, identity,
-        select_candidate, unique_identities,
+        DISCOVERY_BATCH, DISCOVERY_INTERVAL, DISCOVERY_REPO_BUDGET, Resolution, ResolvedTarget,
+        ScanBook, Selection, due_for_discovery, resolve_target, select_candidate,
+        unique_identities,
     },
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
@@ -63,8 +64,10 @@ pub struct PrMonitorService<C: ContainerService> {
     container: C,
     remote_client: Option<RemoteClient>,
     sync_notify: Arc<Notify>,
-    /// Last discovery lookup per workspace (memory only; rebuilt after restart).
+    /// Last completed discovery per workspace (memory only; rebuilt after restart).
     discovery_checked: Mutex<HashMap<uuid::Uuid, Instant>>,
+    /// Lookups of workspaces whose repos span several ticks.
+    discovery_scans: Mutex<ScanBook>,
 }
 
 impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
@@ -83,6 +86,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             remote_client,
             sync_notify,
             discovery_checked: Mutex::new(HashMap::new()),
+            discovery_scans: Mutex::new(ScanBook::default()),
         };
         tokio::spawn(async move {
             service.start().await;
@@ -331,31 +335,80 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     }
 
     /// Find PRs opened outside the app for active workspaces and track them.
+    ///
+    /// At most `DISCOVERY_REPO_BUDGET` provider calls run per tick. A workspace
+    /// with more repositories keeps its results in `discovery_scans` and is
+    /// decided once every repo has been looked up in the same scan cycle.
     async fn discover_external_prs(&self) -> Result<(), PrMonitorError> {
         let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
         if eligible.is_empty() {
             self.discovery_checked.lock().unwrap().clear();
+            self.discovery_scans.lock().unwrap().clear();
             return Ok(());
         }
-        let git = self.container.git();
 
-        // Resolve every repo's identity first so shared identities are never
-        // looked up. A repo whose identity cannot be resolved stays `Unknown`.
-        let resolved: Vec<Option<ResolvedTarget>> = eligible
-            .iter()
-            .map(|repo| resolve_target(git, repo))
-            .collect();
+        let mut workspace_ids: Vec<uuid::Uuid> = Vec::new();
+        for repo in &eligible {
+            if !workspace_ids.contains(&repo.workspace_id) {
+                workspace_ids.push(repo.workspace_id);
+            }
+        }
+        // Continue unfinished scans first, then workspaces due for a new one.
+        let due: Vec<uuid::Uuid> = {
+            let mut checked = self.discovery_checked.lock().unwrap();
+            let mut scans = self.discovery_scans.lock().unwrap();
+            checked.retain(|id, _| workspace_ids.contains(id));
+            scans.retain(&workspace_ids);
+            let now = Instant::now();
+            let mut due = scans.in_progress(now, DISCOVERY_INTERVAL);
+            let fresh: Vec<uuid::Uuid> = workspace_ids
+                .iter()
+                .filter(|id| !due.contains(id))
+                .copied()
+                .collect();
+            due.extend(due_for_discovery(
+                &fresh,
+                &checked,
+                now,
+                DISCOVERY_INTERVAL,
+                DISCOVERY_BATCH,
+            ));
+            due
+        };
+        if due.is_empty() {
+            return Ok(());
+        }
+
+        // Identities of all repos, so one shared by two workspaces or repos is
+        // never looked up. Reads git config, so it runs off the async threads.
+        let git = self.container.git().clone();
+        let for_resolve = eligible.clone();
+        let resolved: Vec<Resolution> = tokio::task::spawn_blocking(move || {
+            for_resolve
+                .iter()
+                .map(|repo| {
+                    resolve_target(
+                        &git,
+                        std::path::Path::new(&repo.repo_path),
+                        &repo.target_branch,
+                        &repo.workspace_branch,
+                    )
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|_| vec![Resolution::Indeterminate; eligible.len()]);
         let keys: Vec<(String, String)> = resolved
             .iter()
-            .map(|t| match t {
-                Some(t) => t.identity.clone(),
-                None => (String::new(), String::new()),
+            .map(|r| match r {
+                Resolution::Target(t) => t.identity.clone(),
+                _ => (String::new(), String::new()),
             })
             .collect();
         let mut usable: HashSet<usize> = unique_identities(&keys).into_iter().collect();
-        usable.retain(|i| resolved[*i].is_some());
+        usable.retain(|i| matches!(resolved[*i], Resolution::Target(_)));
         for (i, repo) in eligible.iter().enumerate() {
-            if resolved[i].is_some() && !usable.contains(&i) {
+            if matches!(resolved[i], Resolution::Target(_)) && !usable.contains(&i) {
                 warn!(
                     workspace_id = %repo.workspace_id,
                     repo_id = %repo.repo_id,
@@ -365,33 +418,13 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             }
         }
 
-        // Due workspaces, least recently checked first, bounded per tick.
-        let mut workspace_ids: Vec<uuid::Uuid> = Vec::new();
-        for repo in &eligible {
-            if !workspace_ids.contains(&repo.workspace_id) {
-                workspace_ids.push(repo.workspace_id);
-            }
-        }
-        let due: Vec<uuid::Uuid> = {
-            let mut checked = self.discovery_checked.lock().unwrap();
-            checked.retain(|id, _| workspace_ids.contains(id));
-            let now = Instant::now();
-            let due = due_for_discovery(
-                &workspace_ids,
-                &checked,
-                now,
-                DISCOVERY_INTERVAL,
-                DISCOVERY_BATCH,
-            );
-            for id in &due {
-                checked.insert(*id, now);
-            }
-            due
-        };
-
+        let mut budget = DISCOVERY_REPO_BUDGET;
         for workspace_id in due {
+            if budget == 0 {
+                break;
+            }
             if let Err(e) = self
-                .discover_workspace(workspace_id, &eligible, &resolved, &usable)
+                .discover_workspace(workspace_id, &eligible, &resolved, &usable, &mut budget)
                 .await
             {
                 if e.is_environmental() {
@@ -404,43 +437,97 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         Ok(())
     }
 
+    /// Look up as many of the workspace's repos as the budget allows. Applies
+    /// the result only when every repo has an answer from this scan cycle.
     async fn discover_workspace(
         &self,
         workspace_id: uuid::Uuid,
         eligible: &[EligibleRepo],
-        resolved: &[Option<ResolvedTarget>],
+        resolved: &[Resolution],
         usable: &HashSet<usize>,
+        budget: &mut usize,
     ) -> Result<(), PrMonitorError> {
         let git = self.container.git();
-        let mut items = Vec::new();
+        let now = Instant::now();
+        let mut complete = true;
         for (i, repo) in eligible.iter().enumerate() {
             if repo.workspace_id != workspace_id {
                 continue;
             }
-            let mut item = RepoDiscovery {
+            let have = self
+                .discovery_scans
+                .lock()
+                .unwrap()
+                .get(workspace_id, repo.repo_id)
+                .is_some();
+            if have {
+                continue;
+            }
+            let lookup = match (&resolved[i], usable.contains(&i)) {
+                (Resolution::Unsupported, _) => RepoLookup::Unsupported,
+                (Resolution::Target(target), true) => {
+                    if *budget == 0 {
+                        complete = false;
+                        continue;
+                    }
+                    *budget -= 1;
+                    match self.lookup_repo(git, repo, target).await {
+                        Ok(lookup) => lookup,
+                        Err(e) => {
+                            if matches!(
+                                &e,
+                                PrMonitorError::GitHostError(GitHostError::UnsupportedProvider)
+                            ) {
+                                RepoLookup::Unsupported
+                            } else {
+                                if e.is_environmental() {
+                                    warn!(
+                                        %workspace_id, repo_id = %repo.repo_id,
+                                        "PR discovery lookup skipped: {e}"
+                                    );
+                                } else {
+                                    warn!(
+                                        %workspace_id, repo_id = %repo.repo_id,
+                                        "PR discovery lookup failed: {e}"
+                                    );
+                                }
+                                RepoLookup::Unknown
+                            }
+                        }
+                    }
+                }
+                _ => RepoLookup::Unknown,
+            };
+            self.discovery_scans
+                .lock()
+                .unwrap()
+                .record(workspace_id, repo.repo_id, lookup, now);
+        }
+        if !complete {
+            return Ok(());
+        }
+
+        let mut results = self.discovery_scans.lock().unwrap().finish(workspace_id);
+        self.discovery_checked
+            .lock()
+            .unwrap()
+            .insert(workspace_id, now);
+        let items: Vec<RepoDiscovery> = eligible
+            .iter()
+            .filter(|repo| repo.workspace_id == workspace_id)
+            .map(|repo| RepoDiscovery {
                 repo_id: repo.repo_id,
                 target_branch: repo.target_branch.clone(),
-                lookup: RepoLookup::Unknown,
-            };
-            if let (true, Some(target)) = (usable.contains(&i), &resolved[i]) {
-                match self.lookup_repo(git, repo, target).await {
-                    Ok(lookup) => item.lookup = lookup,
-                    Err(e) if e.is_environmental() => warn!(
-                        %workspace_id, repo_id = %repo.repo_id,
-                        "PR discovery lookup skipped: {e}"
-                    ),
-                    Err(e) => warn!(
-                        %workspace_id, repo_id = %repo.repo_id,
-                        "PR discovery lookup failed: {e}"
-                    ),
-                }
-            }
-            items.push(item);
-        }
+                lookup: results.remove(&repo.repo_id).unwrap_or(RepoLookup::Unknown),
+            })
+            .collect();
 
         let report = pr_discovery::apply_discoveries(&self.db.pool, workspace_id, &items).await?;
         if report.inserted > 0 {
             info!(%workspace_id, count = report.inserted, "Tracked externally opened PRs");
+        }
+        if report.refreshed > 0 {
+            info!(%workspace_id, count = report.refreshed, "Refreshed reopened or merged tracked PRs");
         }
         if let Some(intent) = report.merge_intents.first() {
             self.archive_after_merge(workspace_id, intent.pr_number)
@@ -471,6 +558,13 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         .into_iter()
         .map(|pr| pr.pr_url)
         .collect();
+        let discovered = |candidate: git_host::PrDiscoveryCandidate| DiscoveredPr {
+            number: candidate.pr.number,
+            url: candidate.pr.url,
+            status: candidate.pr.status,
+            merged_at: candidate.pr.merged_at,
+            merge_commit_sha: candidate.pr.merge_commit_sha,
+        };
         Ok(
             match select_candidate(
                 &discovery,
@@ -479,13 +573,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 repo.workspace_created_at,
                 &known,
             ) {
-                Selection::Attach(candidate) => RepoLookup::Attach(DiscoveredPr {
-                    number: candidate.pr.number,
-                    url: candidate.pr.url,
-                    status: candidate.pr.status,
-                    merged_at: candidate.pr.merged_at,
-                    merge_commit_sha: candidate.pr.merge_commit_sha,
-                }),
+                Selection::Attach(candidate) => RepoLookup::Attach(discovered(candidate)),
+                Selection::Tracked(candidate) => RepoLookup::Tracked(discovered(candidate)),
                 Selection::None => RepoLookup::NoMatch,
                 Selection::Ambiguous(n) => {
                     warn!(
@@ -556,48 +645,67 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             merge_commit_sha: pr.merge_commit_sha.clone().map(Some),
         };
 
+        let upsert = |pr: &PullRequest, workspace_id: uuid::Uuid| UpsertPullRequestRequest {
+            url: pr.pr_url.clone(),
+            number: pr.pr_number as i32,
+            status: pr_api_status,
+            merged_at: pr.merged_at,
+            merge_commit_sha: pr.merge_commit_sha.clone(),
+            target_branch_name: pr.target_branch_name.clone(),
+            local_workspace_id: workspace_id,
+        };
+
         let mut settled = false;
-        match client.update_pull_request(request).await {
-            Ok(_) => settled = true,
-            Err(RemoteClientError::Http { status: 404, .. }) => {
-                if let Some(workspace_id) = pr.workspace_id {
-                    let request = UpsertPullRequestRequest {
-                        url: pr.pr_url.clone(),
-                        number: pr.pr_number as i32,
-                        status: pr_api_status,
-                        merged_at: pr.merged_at,
-                        merge_commit_sha: pr.merge_commit_sha.clone(),
-                        target_branch_name: pr.target_branch_name.clone(),
-                        local_workspace_id: workspace_id,
-                    };
-                    match remote_sync::try_sync_pr_to_remote(client, request).await {
-                        outcome if outcome.is_settled() => settled = true,
-                        remote_sync::SyncOutcome::AuthRequired => {
-                            debug!("PR sync sweep stopped: not authenticated");
-                            return;
-                        }
-                        _ => {}
-                    }
-                } else {
-                    warn!(
-                        "PR #{} not found on remote and has no workspace, removing local record",
-                        pr.pr_number
-                    );
-                    if let Err(e) = PullRequest::delete(pool, &pr.id).await {
-                        error!("Failed to delete orphaned local PR: {}", e);
-                    }
-                    continue;
+        // A row never sent before registers through the workspace-scoped PUT,
+        // which links it to this workspace's issue even when the same URL
+        // already exists on the remote under another issue. Later updates use
+        // PATCH, which keeps manual links and updates every linked issue.
+        let first_sync = pr.synced_at.is_none();
+        if let (true, Some(workspace_id)) = (first_sync, pr.workspace_id) {
+            match remote_sync::try_sync_pr_to_remote(client, upsert(pr, workspace_id)).await {
+                outcome if outcome.is_settled() => settled = true,
+                remote_sync::SyncOutcome::AuthRequired => {
+                    debug!("PR sync sweep stopped: not authenticated");
+                    return;
                 }
+                _ => {}
             }
-            Err(RemoteClientError::Auth) => {
-                debug!("PR sync sweep stopped: not authenticated");
-                return;
-            }
-            Err(e) => {
-                error!(
-                    "Failed to sync PR #{} status to remote: {}",
-                    pr.pr_number, e
-                );
+        } else {
+            match client.update_pull_request(request).await {
+                Ok(_) => settled = true,
+                Err(RemoteClientError::Http { status: 404, .. }) => {
+                    if let Some(workspace_id) = pr.workspace_id {
+                        match remote_sync::try_sync_pr_to_remote(client, upsert(pr, workspace_id))
+                            .await
+                        {
+                            outcome if outcome.is_settled() => settled = true,
+                            remote_sync::SyncOutcome::AuthRequired => {
+                                debug!("PR sync sweep stopped: not authenticated");
+                                return;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        warn!(
+                            "PR #{} not found on remote and has no workspace, removing local record",
+                            pr.pr_number
+                        );
+                        if let Err(e) = PullRequest::delete(pool, &pr.id).await {
+                            error!("Failed to delete orphaned local PR: {}", e);
+                        }
+                        continue;
+                    }
+                }
+                Err(RemoteClientError::Auth) => {
+                    debug!("PR sync sweep stopped: not authenticated");
+                    return;
+                }
+                Err(e) => {
+                    error!(
+                        "Failed to sync PR #{} status to remote: {}",
+                        pr.pr_number, e
+                    );
+                }
             }
         }
 
@@ -609,33 +717,6 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             deferred_workspaces.insert(id);
         }
     }
-}
-
-/// Remote identity of one workspace repo: where to look, and which head
-/// repository a matching PR must come from.
-struct ResolvedTarget {
-    lookup_url: String,
-    /// `owner/name` of the workspace branch's push remote.
-    head_repo: String,
-    /// `(base owner/repo lowercased, branch)`.
-    identity: (String, String),
-}
-
-fn resolve_target(git: &git::GitService, repo: &EligibleRepo) -> Option<ResolvedTarget> {
-    let path = std::path::Path::new(&repo.repo_path);
-    let lookup = git
-        .resolve_remote_for_branch(path, &repo.target_branch)
-        .ok()?;
-    let push = git
-        .resolve_remote_for_branch(path, &repo.workspace_branch)
-        .ok()?;
-    let base = utils::github_credentials::parse_github_repo(&lookup.url)?;
-    let head = utils::github_credentials::parse_github_repo(&push.url)?;
-    Some(ResolvedTarget {
-        identity: identity(&base.owner, &base.repo, &repo.workspace_branch),
-        head_repo: format!("{}/{}", head.owner, head.repo),
-        lookup_url: lookup.url,
-    })
 }
 
 fn is_remote_archive_rule(rule: &str) -> bool {
@@ -724,8 +805,15 @@ mod sweep_tests {
                 let body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
                 seen.lock().unwrap().push(format!("{method} {path} {body}"));
                 let status = respond(&method, &path);
+                // A 200 PATCH must carry the mutation the client decodes.
+                let payload = if status == 200 && method == "PATCH" {
+                    r#"{"data":{"id":"00000000-0000-0000-0000-000000000001","url":"u","number":1,"status":"open","merged_at":null,"merge_commit_sha":null,"target_branch_name":"main","project_id":"00000000-0000-0000-0000-000000000002","issue_id":"00000000-0000-0000-0000-000000000003","workspace_id":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"txid":1}"#
+                } else {
+                    ""
+                };
                 let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
                 );
                 let _ = stream.write_all(reply.as_bytes()).await;
             }
@@ -759,6 +847,22 @@ mod sweep_tests {
             .await
             .unwrap();
         PullRequest::update_status(pool, &url, &status, None, None)
+            .await
+            .unwrap();
+        pr
+    }
+
+    /// A row the remote already knows (registered once), then changed again.
+    async fn registered_row(
+        pool: &SqlitePool,
+        ws: Uuid,
+        n: i64,
+        status: MergeStatus,
+    ) -> PullRequest {
+        let pr = row(pool, ws, n, MergeStatus::Open).await;
+        PullRequest::mark_synced(pool, &pr.id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        PullRequest::update_status(pool, &pr.pr_url, &status, None, None)
             .await
             .unwrap();
         pr
@@ -810,8 +914,8 @@ mod sweep_tests {
     async fn merged_row_waits_for_failed_sibling() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
-        row(&pool, ws, 3, MergeStatus::Merged).await;
-        row(&pool, ws, 4, MergeStatus::Open).await;
+        registered_row(&pool, ws, 3, MergeStatus::Merged).await;
+        registered_row(&pool, ws, 4, MergeStatus::Open).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 500 } else { 200 }).await;
         let (client, _dir) = client(&url);
         sync_pending_rows(&pool, &client).await;
@@ -828,8 +932,8 @@ mod sweep_tests {
     async fn open_rows_are_sent_before_merged_rows() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
-        row(&pool, ws, 5, MergeStatus::Merged).await;
-        row(&pool, ws, 6, MergeStatus::Open).await;
+        registered_row(&pool, ws, 5, MergeStatus::Merged).await;
+        registered_row(&pool, ws, 6, MergeStatus::Open).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 404 } else { 200 }).await;
         let (client, _dir) = client(&url);
         sync_pending_rows(&pool, &client).await;
@@ -838,5 +942,65 @@ mod sweep_tests {
         let open = log.iter().position(|l| l.contains("pull/6")).unwrap();
         let merged = log.iter().position(|l| l.contains("pull/5")).unwrap();
         assert!(open < merged, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn first_sync_registers_with_the_workspace_scoped_put() {
+        let pool = pool().await;
+        row(&pool, Uuid::new_v4(), 7, MergeStatus::Open).await;
+        // PATCH would succeed (the URL exists under another issue), which is
+        // exactly why it must not be the first call.
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 0);
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l.starts_with("PUT ")), "{log:?}");
+        assert!(log.iter().all(|l| !l.starts_with("PATCH ")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn first_sync_failure_stays_first_sync_until_put_succeeds() {
+        let pool = pool().await;
+        row(&pool, Uuid::new_v4(), 8, MergeStatus::Open).await;
+        let put_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = put_ok.clone();
+        let (url, log) = fake_remote(move |method, _| match method {
+            "PUT" if !ok.load(std::sync::atomic::Ordering::SeqCst) => 503,
+            _ => 200,
+        })
+        .await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 1);
+        put_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 0);
+        assert!(log.lock().unwrap().iter().all(|l| !l.starts_with("PATCH ")));
+    }
+
+    #[tokio::test]
+    async fn later_update_uses_patch_to_keep_manual_links() {
+        let pool = pool().await;
+        registered_row(&pool, Uuid::new_v4(), 9, MergeStatus::Merged).await;
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 0);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("PATCH "), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn later_update_falls_back_to_put_when_remote_lost_the_row() {
+        let pool = pool().await;
+        registered_row(&pool, Uuid::new_v4(), 10, MergeStatus::Closed).await;
+        let (url, log) = fake_remote(|method, _| if method == "PATCH" { 404 } else { 200 }).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 0);
+        assert!(log.lock().unwrap().iter().any(|l| l.starts_with("PUT ")));
     }
 }

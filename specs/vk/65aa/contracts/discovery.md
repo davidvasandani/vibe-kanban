@@ -64,7 +64,7 @@ Guarantees:
 ## 5. Remote sync (`crates/services/src/services/remote_sync.rs`)
 
 ```rust
-pub enum SyncOutcome { Synced, NotApplicable, Retry }
+pub enum SyncOutcome { Synced, NotApplicable, Retry, AuthRequired }
 pub async fn try_sync_pr_to_remote(client: &RemoteClient, request: UpsertPullRequestRequest) -> SyncOutcome;
 pub async fn sync_pr_to_remote(client: &RemoteClient, request: UpsertPullRequestRequest); // wrapper, unchanged signature
 ```
@@ -72,10 +72,15 @@ pub async fn sync_pr_to_remote(client: &RemoteClient, request: UpsertPullRequest
 |---|---|
 | upsert 2xx | `Synced` |
 | workspace not on remote (HEAD 404, or upsert 404) | `NotApplicable` |
-| not authenticated | `NotApplicable`; the sweep also stops, as today |
+| not authenticated | `AuthRequired`; not settled, the sweep stops, the row stays pending |
 | workspace-exists check fails, upsert non-404 error, network error | `Retry` |
 
-The sweep (`sync_pending_to_remote`, 404 branch) calls `mark_synced` for `Synced | NotApplicable` only.
+The sweep (`sync_pending_rows`) calls `mark_synced` for `Synced | NotApplicable` only. A row with `synced_at IS NULL` is sent with `try_sync_pr_to_remote` (PUT) first; a row with `synced_at` set is sent with PATCH and falls back to `try_sync_pr_to_remote` on 404. `PullRequest::update_status` leaves `synced_at` untouched.
 
 ## 6. Credentials
 `github_credentials::resolve_for_repo(pool, git, repo_path)`, resolved per repo per pass. Not changed. Errors name the repo and owner and never include token material (wiki `github-owner-token-routing.md`).
+
+## 7. Corrections round 2
+- `Selection::Tracked(candidate)`: one match already recorded for the repo. `RepoLookup::{Unsupported, Tracked}` added; `apply_discoveries` refreshes a locally closed row to open or merged and reports `refreshed`.
+- `pr_discovery::resolve_target(git, path, target_branch, workspace_branch) -> Resolution { Target | Unsupported | Indeterminate }`.
+- `ScanBook` carries per-repo lookups across ticks under `DISCOVERY_REPO_BUDGET`.

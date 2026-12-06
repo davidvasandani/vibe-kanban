@@ -113,14 +113,18 @@ impl PullRequest {
             MergeStatus::Unknown => "unknown",
         };
         let now = Utc::now();
-        sqlx::query!(
-            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?, synced_at = NULL WHERE pr_url = ?",
-            status_str,
-            merged_at,
-            merge_commit_sha,
-            now,
-            pr_url,
+        // `synced_at` is left alone: a row is pending while `synced_at < updated_at`,
+        // and a NULL `synced_at` still means "never registered on the remote",
+        // which the sync sweep needs to pick the workspace-scoped first upsert.
+        // Dynamic SQL, so no offline query cache entry.
+        sqlx::query(
+            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ? WHERE pr_url = ?",
         )
+        .bind(status_str)
+        .bind(merged_at)
+        .bind(merge_commit_sha)
+        .bind(now)
+        .bind(pr_url)
         .execute(pool)
         .await?;
         Ok(())
