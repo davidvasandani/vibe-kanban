@@ -71,6 +71,19 @@ describe('conversation timestamps', () => {
     ).toBeNull();
   });
 
+  it('gives an assistant message with no timestamp no anchor', () => {
+    expect(
+      getDisplayEntryTimestamp(
+        normalizedEntry(
+          null,
+          'assistant_message',
+          'process:0',
+          '2026-09-16T09:30:00Z'
+        )
+      )
+    ).toBeNull();
+  });
+
   it('omits malformed event time even when process time is available', () => {
     expect(
       getDisplayEntryTimestamp(

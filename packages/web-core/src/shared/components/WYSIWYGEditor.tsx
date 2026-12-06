@@ -139,6 +139,8 @@ type WysiwygProps = {
   staticToolbarActions?: ReactNode;
   /** Called when a toolbar button is clicked in preview mode to request edit */
   onRequestEdit?: () => void;
+  /** Read-only only: show "<Month> <day> at HH:mm UTC" in the reader's timezone */
+  utcDates?: { anchorTimestamp: string | null };
 };
 
 /** Ref interface for WYSIWYGEditor, exposing imperative methods */
@@ -277,6 +279,7 @@ const WYSIWYGEditor = forwardRef<WYSIWYGEditorRef, WysiwygProps>(
       saveStatus,
       staticToolbarActions,
       onRequestEdit,
+      utcDates,
     }: WysiwygProps,
     ref: React.ForwardedRef<WYSIWYGEditorRef>
   ) {
@@ -525,6 +528,9 @@ const WYSIWYGEditor = forwardRef<WYSIWYGEditorRef, WysiwygProps>(
                   onChange={onChange}
                   onEditorStateChange={onEditorStateChange}
                   editable={!disabled}
+                  utcDateAnchor={
+                    disabled ? utcDates?.anchorTimestamp : undefined
+                  }
                   transformers={allTransformers}
                 />
                 {!disabled && !showStaticToolbar && <ToolbarPlugin />}

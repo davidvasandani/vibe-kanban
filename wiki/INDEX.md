@@ -17,6 +17,7 @@ contributed to it.
   Plain code structure belongs in `CLAUDE.md`/`AGENTS.md`, not here.
 
 ## Pages
+- [Assistant date localization](assistant-date-localization.md) covers timestamp provenance and read-only Markdown conversion (`vk/d1ed-convert-utc-to-b`).
 
 - [mcp-gateway-reauth.md](mcp-gateway-reauth.md) — Stable agent capabilities, upstream OAuth renewal, bounded auth probes, proactive expiry handling, browser callback lifetime and scoped refusals (`vk/9784-auto-auth-renew`).
 
