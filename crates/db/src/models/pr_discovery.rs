@@ -368,6 +368,9 @@ pub async fn apply_discoveries(
         };
         if changed && matches!(pr.status, MergeStatus::Merged) {
             decidable.push(&pr.url);
+            // Recorded held: the workspace's other merges now go out
+            // unevaluated, so a send of one read before this is stale.
+            PullRequest::bump_version_for_workspace(&mut tx, workspace_id).await?;
         }
     }
 

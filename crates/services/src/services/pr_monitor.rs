@@ -670,7 +670,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
 /// Registers pending rows on the remote. Open and closed rows go before merged
 /// rows, and a workspace whose open/closed row could not be synced keeps its
-/// merged rows pending, so the remote never sees a merge without its siblings.
+/// merged rows pending, so the remote never sees an evaluated merge without its
+/// siblings (a merge sent without evaluation does not wait).
 async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
     let mut pending = match PullRequest::get_pending_sync(pool).await {
         Ok(prs) => prs,
@@ -692,7 +693,11 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
 
     for pr in &pending {
         let is_merged = matches!(pr.pr_status, MergeStatus::Merged);
+        // A merge sent unevaluated changes no issue, so its siblings' state
+        // is irrelevant to it; waiting would hold it back behind a persistent
+        // failure of a sibling's write.
         if is_merged
+            && !pr.skip_issue_sync
             && pr
                 .workspace_id
                 .is_some_and(|id| deferred_workspaces.contains(&id))
@@ -1211,6 +1216,44 @@ mod sweep_tests {
             .await
             .unwrap();
         assert_eq!(pending(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_pending_hold_makes_an_earlier_read_of_a_sibling_merge_stale() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let first = registered_row(&pool, ws, 30, MergeStatus::Merged).await;
+        let second = registered_row(&pool, ws, 31, MergeStatus::Open).await;
+        // The sweep reads merge #30 (nothing pending, evaluated).
+        let read = PullRequest::get_pending_sync(&pool).await.unwrap();
+        let read_first = read.iter().find(|r| r.pr_url == first.pr_url).unwrap();
+        assert!(!read_first.skip_issue_sync);
+        // Meanwhile #31 merges and is recorded held, so #30 must now go out
+        // unevaluated.
+        PullRequest::record_merge(&pool, &second.pr_url, chrono::Utc::now(), None)
+            .await
+            .unwrap();
+        PullRequest::mark_synced_by_url(&pool, &read_first.pr_url, read_first.updated_at)
+            .await
+            .unwrap();
+        let after = PullRequest::get_pending_sync(&pool).await.unwrap();
+        let again = after.iter().find(|r| r.pr_url == first.pr_url).unwrap();
+        assert!(again.skip_issue_sync, "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn merge_sent_without_evaluation_does_not_wait_for_a_failing_sibling() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let merged = registered_row(&pool, ws, 32, MergeStatus::Merged).await;
+        registered_row(&pool, ws, 33, MergeStatus::Closed).await;
+        set_hold(&pool, &merged, Some("pending")).await;
+        let (url, log) = fake_remote(|method, _| if method == "PATCH" { 500 } else { 200 }).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l.contains("pull/33")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("pull/32")), "{log:?}");
     }
 
     #[tokio::test]

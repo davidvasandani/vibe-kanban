@@ -167,7 +167,8 @@ impl PullRequest {
         merged_at: DateTime<Utc>,
         merge_commit_sha: Option<String>,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let recorded = sqlx::query(
             "UPDATE pull_requests
              SET pr_status = 'merged', merged_at = ?, merge_commit_sha = ?, updated_at = ?,
                  archive_hold = CASE
@@ -182,8 +183,23 @@ impl PullRequest {
         .bind(merge_commit_sha)
         .bind(Utc::now())
         .bind(pr_url)
-        .execute(pool)
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // A new pending hold makes the workspace's other merges go out
+        // unevaluated: a send of one read before it must not be acknowledged.
+        if recorded == 1 {
+            let held: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+                "SELECT workspace_id, archive_hold FROM pull_requests WHERE pr_url = ?",
+            )
+            .bind(pr_url)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((Some(workspace_id), Some(_))) = held {
+                Self::bump_version_for_workspace(&mut tx, workspace_id).await?;
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
