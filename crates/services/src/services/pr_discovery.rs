@@ -381,6 +381,21 @@ fn git_config(path: &Path, key: &str) -> Result<Option<String>, ()> {
     }
 }
 
+/// How many values `key` has in git configuration.
+fn config_values(path: &Path, key: &str) -> Result<usize, ()> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["config", "--get-all", key])
+        .output()
+        .map_err(|_| ())?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).lines().count()),
+        Some(1) => Ok(0),
+        _ => Err(()),
+    }
+}
+
 /// The repository `branch` is pushed to, resolved the way `git push` does:
 /// `branch.<b>.pushRemote`, then `remote.pushDefault`, then the tracking
 /// remote `branch.<b>.remote`, then `origin` (or the only remote).
@@ -417,7 +432,7 @@ fn github_push_remote(
                 return Err(()); // names a URL or a missing remote
             };
             match parse_github_repo(&remote.url) {
-                Some(repo) => Some((name, (remote.url.clone(), repo))),
+                Some(repo) => Some(((remote.url.clone(), repo), false)),
                 // Another host's remote is a real, different destination: only
                 // an implicit local-path remote (a mirror) falls back.
                 None if explicit
@@ -425,26 +440,17 @@ fn github_push_remote(
                 {
                     return Err(());
                 }
-                None => single_github_remote(remotes)?.map(|found| {
-                    let name = remotes
-                        .iter()
-                        .find(|r| r.url == found.0)
-                        .map_or(name, |r| r.name.clone());
-                    (name, found)
-                }),
+                None => single_github_remote(remotes)?.map(|found| (found, true)),
             }
         }
-        None => single_github_remote(remotes)?.map(|found| {
-            let name = remotes
-                .iter()
-                .find(|r| r.url == found.0)
-                .map_or_else(String::new, |r| r.name.clone());
-            (name, found)
-        }),
+        None => single_github_remote(remotes)?.map(|found| (found, true)),
     };
-    let Some((_, found)) = found else {
+    let Some((found, fallback)) = found else {
         return Ok(None);
     };
+    if !fallback {
+        return Ok(Some(found));
+    }
     // The fallback stands for every remote that fetches from this repository,
     // and any of them may be the one pushed to, each perhaps with push URLs of
     // its own: the head repository is known only when they all agree.
@@ -473,7 +479,10 @@ fn github_push_remote(
 /// `Ok(None)` when the remote has no push URL, `Err` when they differ or any
 /// is not a GitHub URL (the destination is then ambiguous).
 fn explicit_push_repo(path: &Path, name: &str) -> Result<Option<GitHubRemote>, ()> {
-    if git_config(path, &format!("remote.{name}.pushurl"))?.is_none() {
+    // Several fetch URLs are pushed to all of them, like push URLs.
+    let own_urls = git_config(path, &format!("remote.{name}.pushurl"))?.is_some()
+        || config_values(path, &format!("remote.{name}.url"))? > 1;
+    if !own_urls {
         return Ok(None);
     }
     let out = std::process::Command::new("git")
@@ -1138,6 +1147,39 @@ mod tests {
             ],
         );
         assert_eq!(target_of(&dir).head_repo, "alice/Repo");
+    }
+
+    #[test]
+    fn several_fetch_urls_are_several_push_destinations() {
+        let dir = checkout(&[("origin", "https://github.com/Org/Repo.git")]);
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.url",
+                "https://github.com/me/Repo.git",
+            ],
+        );
+        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+    }
+
+    #[test]
+    fn an_unused_remote_does_not_make_an_explicit_push_remote_ambiguous() {
+        let dir = checkout(&[
+            ("origin", "https://github.com/Org/Repo.git"),
+            ("upstream", "https://github.com/Org/Repo.git"),
+        ]);
+        git_in(dir.path(), &["config", "branch.feat.pushRemote", "origin"]);
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.upstream.pushurl",
+                "git@github.com:me/Repo.git",
+            ],
+        );
+        assert_eq!(target_of(&dir).head_repo, "Org/Repo");
     }
 
     #[test]

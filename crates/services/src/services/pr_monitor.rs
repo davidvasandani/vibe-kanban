@@ -671,7 +671,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 /// Registers pending rows on the remote. Open and closed rows go before merged
 /// rows, and a workspace whose open/closed row could not be synced keeps its
 /// merged rows pending, so the remote never sees an evaluated merge without its
-/// siblings (a merge sent without evaluation does not wait).
+/// siblings. A merge sent without evaluation waits for open and closed rows no
+/// longer, but an evaluated merge also waits for it.
 async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
     let mut pending = match PullRequest::get_pending_sync(pool).await {
         Ok(prs) => prs,
@@ -688,7 +689,15 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
     debug!("Syncing {} pending PRs to remote", pending.len());
 
     // Stable sort: merged rows last.
-    pending.sort_by_key(|pr| matches!(pr.pr_status, MergeStatus::Merged));
+    // Open and closed rows first, then merges sent unevaluated, then merges
+    // the remote evaluates: an evaluated merge must find every earlier state
+    // of its workspace already recorded.
+    pending.sort_by_key(|pr| {
+        (
+            matches!(pr.pr_status, MergeStatus::Merged),
+            matches!(pr.pr_status, MergeStatus::Merged) && !pr.skip_issue_sync,
+        )
+    });
     let mut deferred_workspaces: HashSet<uuid::Uuid> = HashSet::new();
 
     for pr in &pending {
@@ -793,7 +802,9 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             if let Err(e) = PullRequest::mark_synced_by_url(pool, &pr.pr_url, pr.updated_at).await {
                 error!("Failed to mark PR #{} as synced: {}", pr.pr_number, e);
             }
-        } else if !is_merged && let Some(id) = pr.workspace_id {
+        } else if (!is_merged || pr.skip_issue_sync)
+            && let Some(id) = pr.workspace_id
+        {
             deferred_workspaces.insert(id);
         }
     }
@@ -1239,6 +1250,49 @@ mod sweep_tests {
         let after = PullRequest::get_pending_sync(&pool).await.unwrap();
         let again = after.iter().find(|r| r.pr_url == first.pr_url).unwrap();
         assert!(again.skip_issue_sync, "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn an_evaluated_merge_waits_for_an_unevaluated_one_that_failed() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let held = registered_row(&pool, ws, 34, MergeStatus::Merged).await;
+        registered_row(&pool, ws, 35, MergeStatus::Merged).await;
+        set_hold(&pool, &held, Some("open_sibling")).await;
+        // Merge #35 is sent evaluated only if #34 reached the remote first.
+        // (The flag makes every row of the workspace skip while the hold
+        // stands, so give #35 a later merge time to be evaluated.)
+        sqlx::query("UPDATE pull_requests SET merged_at = ? WHERE pr_url LIKE '%/34'")
+            .bind(chrono::Utc::now() - chrono::Duration::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pull_requests SET merged_at = ? WHERE pr_url LIKE '%/35'")
+            .bind(chrono::Utc::now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = fail.clone();
+        let (url, log) = fake_remote(move |method, path| {
+            let _ = path;
+            if method == "PATCH" && failing.load(std::sync::atomic::Ordering::SeqCst) {
+                500
+            } else {
+                200
+            }
+        })
+        .await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        {
+            let log = log.lock().unwrap();
+            assert!(log.iter().any(|l| l.contains("pull/34")), "{log:?}");
+            assert!(log.iter().all(|l| !l.contains("pull/35")), "{log:?}");
+        }
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(unsynced(&pool).await, 0);
     }
 
     #[tokio::test]
