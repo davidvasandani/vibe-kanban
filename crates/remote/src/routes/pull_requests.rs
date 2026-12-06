@@ -48,6 +48,8 @@ struct UpdatePullRequestRequest {
     pub status: Option<PullRequestStatus>,
     pub merged_at: Option<Option<DateTime<Utc>>>,
     pub merge_commit_sha: Option<Option<String>>,
+    #[serde(default)]
+    pub skip_issue_sync: bool,
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -226,7 +228,7 @@ async fn update_pull_request(
         )
     })?;
 
-    for pull_request in &pull_requests {
+    for pull_request in pull_requests.iter().filter(|_| !payload.skip_issue_sync) {
         let issue_ids = PullRequestIssueRepository::issue_ids_for_pr(&mut *tx, pull_request.id)
             .await
             .map_err(|error| {
@@ -348,12 +350,14 @@ async fn upsert_pull_request(
             ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         })?;
 
-    IssueRepository::sync_status_from_pull_request(&mut tx, issue_id, pr.status)
-        .await
-        .map_err(|error| {
-            tracing::error!(?error, %issue_id, "failed to sync issue status after PR upsert");
-            ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-        })?;
+    if !payload.skip_issue_sync {
+        IssueRepository::sync_status_from_pull_request(&mut tx, issue_id, pr.status)
+            .await
+            .map_err(|error| {
+                tracing::error!(?error, %issue_id, "failed to sync issue status after PR upsert");
+                ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
+    }
 
     let txid = get_txid(&mut *tx).await.map_err(|error| {
         tracing::error!(?error, "failed to get txid");

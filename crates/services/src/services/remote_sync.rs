@@ -208,8 +208,9 @@ async fn upsert_pr_on_remote(
     }
 }
 
-/// Syncs PR data to the remote server and reports whether the caller may
-/// treat the row as done. Only "workspace not on the remote" is
+/// Syncs PR data to the remote server (called only from the monitor's sweep,
+/// the single outbound PR writer) and reports whether the caller may treat the
+/// row as done. Only "workspace not on the remote" is
 /// `NotApplicable`; every failure is retryable.
 pub async fn try_sync_pr_to_remote(
     client: &RemoteClient,
@@ -246,6 +247,7 @@ pub async fn try_sync_pr_to_remote(
             status: Some(request.status),
             merged_at: request.merged_at.map(Some),
             merge_commit_sha: request.merge_commit_sha.clone().map(Some),
+            skip_issue_sync: request.skip_issue_sync,
         }
     });
     let outcome = upsert_pr_on_remote(client, request).await;
@@ -262,28 +264,6 @@ pub async fn try_sync_pr_to_remote(
             }
         },
         (outcome, _) => outcome,
-    }
-}
-
-/// Registers a PR on the remote and, once settled, records that locally, so the
-/// monitor's sweep knows the row was registered and updates it with PATCH
-/// (every linked issue) rather than registering it again.
-///
-/// `version` is taken by the caller before it reads the PR state it sends; only
-/// a row unchanged since then is acknowledged.
-pub async fn sync_pr_to_remote(
-    pool: &SqlitePool,
-    client: &RemoteClient,
-    request: UpsertPullRequestRequest,
-    version: chrono::DateTime<chrono::Utc>,
-) {
-    let url = request.url.clone();
-    let sent_at = version;
-    if try_sync_pr_to_remote(client, request).await.is_settled()
-        && let Err(e) =
-            db::models::pull_request::PullRequest::mark_synced_by_url(pool, &url, sent_at).await
-    {
-        error!("Failed to mark PR {} as synced: {}", url, e);
     }
 }
 

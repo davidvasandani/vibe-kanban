@@ -1,4 +1,4 @@
-use api_types::{CreateWorkspaceRequest, PullRequestStatus, UpsertPullRequestRequest};
+use api_types::CreateWorkspaceRequest;
 use axum::{
     Extension, Json, Router,
     extract::{Path as AxumPath, State},
@@ -6,10 +6,10 @@ use axum::{
     response::Json as ResponseJson,
     routing::{delete, post},
 };
-use db::models::{merge::MergeStatus, pull_request::PullRequest, workspace::Workspace};
+use db::models::workspace::Workspace;
 use deployment::Deployment;
 use serde::Deserialize;
-use services::services::{diff_stream, remote_client::RemoteClientError, remote_sync};
+use services::services::{diff_stream, remote_client::RemoteClientError};
 use utils::response::ApiResponse;
 use uuid::Uuid;
 
@@ -61,65 +61,9 @@ pub async fn link_workspace(
         );
     }
 
-    {
-        let pool = deployment.db().pool.clone();
-        let ws_id = workspace.id;
-        let client = client.clone();
-        tokio::spawn(async move {
-            // Rows are acknowledged only if unchanged since this read.
-            let version = chrono::Utc::now();
-            let pull_requests = match PullRequest::find_by_workspace_id(&pool, ws_id).await {
-                Ok(prs) => prs,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to fetch PRs for workspace {} during link: {}",
-                        ws_id,
-                        e
-                    );
-                    return;
-                }
-            };
-            // A merge under an archive hold stays out: the monitor sweep sends
-            // it once discovery has decided, as with every other sync path.
-            let held = match PullRequest::held_merge_urls(&pool, ws_id).await {
-                Ok(urls) => urls,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to read archive holds for workspace {}: {}",
-                        ws_id,
-                        e
-                    );
-                    return;
-                }
-            };
-            for pr in pull_requests {
-                if held.contains(&pr.pr_url) {
-                    continue;
-                }
-                let pr_status = match pr.pr_status {
-                    MergeStatus::Open => PullRequestStatus::Open,
-                    MergeStatus::Merged => PullRequestStatus::Merged,
-                    MergeStatus::Closed => PullRequestStatus::Closed,
-                    MergeStatus::Unknown => continue,
-                };
-                remote_sync::sync_pr_to_remote(
-                    &pool,
-                    &client,
-                    UpsertPullRequestRequest {
-                        url: pr.pr_url,
-                        number: pr.pr_number as i32,
-                        status: pr_status,
-                        merged_at: pr.merged_at,
-                        merge_commit_sha: pr.merge_commit_sha,
-                        target_branch_name: pr.target_branch_name,
-                        local_workspace_id: ws_id,
-                    },
-                    version,
-                )
-                .await;
-            }
-        });
-    }
+    // Linking (or relinking) re-registers every PR row on the new issue, even
+    // rows already synced. The monitor does the sending.
+    super::pr::register_with_monitor(&deployment, workspace.id).await;
 
     Ok(ResponseJson(ApiResponse::success(())))
 }

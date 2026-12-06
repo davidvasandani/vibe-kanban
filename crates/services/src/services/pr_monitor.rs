@@ -373,8 +373,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         Ok(())
     }
 
-    /// Remote identity of every eligible repo, plus the indices that may be
-    /// looked up: those whose branch identity no other repo shares, so one PR
+    /// Remote identity of every eligible repo, plus the indices that may
+    /// attach a PR: those whose branch identity no other repo shares, so one PR
     /// can never attach to two workspaces. Reads git config, so it runs off the
     /// async threads.
     async fn resolve_all(&self, eligible: &[EligibleRepo]) -> (Vec<Resolution>, HashSet<usize>) {
@@ -410,7 +410,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     workspace_id = %repo.workspace_id,
                     repo_id = %repo.repo_id,
                     branch = %repo.workspace_branch,
-                    "Skipping PR discovery: branch identity is shared by several workspace repos"
+                    "Branch identity is shared by several workspace repos: looking up read-only, never attaching"
                 );
             }
         }
@@ -427,10 +427,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         usable: &HashSet<usize>,
     ) -> Result<(), PrMonitorError> {
         let git = self.container.git();
-        self.discovery_checked
-            .lock()
-            .unwrap()
-            .insert(workspace_id, Instant::now());
         // Taken before any provider read: only a merge held by now may be
         // decided by these lookups.
         let held = pr_discovery::held_urls(&self.db.pool, workspace_id).await?;
@@ -441,12 +437,16 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         let mut items: Vec<RepoDiscovery> = Vec::with_capacity(mine.len());
         for chunk in mine.chunks(DISCOVERY_CONCURRENCY) {
             let lookups = chunk.iter().map(|&i| async move {
-                match (&resolved[i], usable.contains(&i)) {
-                    (Resolution::Unsupported, _) => RepoLookup::Unsupported,
-                    (Resolution::Target(target), true) => {
-                        self.lookup_or_unknown(git, &eligible[i], target).await
+                match &resolved[i] {
+                    Resolution::Unsupported => RepoLookup::Unsupported,
+                    // A shared branch identity never attaches (several
+                    // workspaces could own the PR) but is still looked up, so
+                    // the lookup can answer the open-sibling question.
+                    Resolution::Target(target) => {
+                        self.lookup_or_unknown(git, &eligible[i], target, usable.contains(&i))
+                            .await
                     }
-                    _ => RepoLookup::Unknown,
+                    Resolution::Indeterminate => RepoLookup::Unknown,
                 }
             });
             for (&i, lookup) in chunk.iter().zip(future::join_all(lookups).await) {
@@ -456,6 +456,22 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 });
             }
         }
+        // A workspace with an incomplete lookup is due again on the next tick,
+        // but queues behind the workspaces already waiting, so a persistent
+        // failure cannot crowd the batch.
+        let complete = items
+            .iter()
+            .all(|item| !matches!(item.lookup, RepoLookup::Unknown));
+        let now = Instant::now();
+        let checked_at = if complete {
+            now
+        } else {
+            now.checked_sub(DISCOVERY_INTERVAL).unwrap_or(now)
+        };
+        self.discovery_checked
+            .lock()
+            .unwrap()
+            .insert(workspace_id, checked_at);
         self.apply_and_archive(workspace_id, &items, &held).await
     }
 
@@ -496,8 +512,9 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         git: &git::GitService,
         repo: &EligibleRepo,
         target: &ResolvedTarget,
+        may_attach: bool,
     ) -> RepoLookup {
-        match self.lookup_repo(git, repo, target).await {
+        match self.lookup_repo(git, repo, target, may_attach).await {
             Ok(lookup) => lookup,
             Err(PrMonitorError::GitHostError(GitHostError::UnsupportedProvider)) => {
                 RepoLookup::Unsupported
@@ -518,6 +535,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         git: &git::GitService,
         repo: &EligibleRepo,
         target: &ResolvedTarget,
+        may_attach: bool,
     ) -> Result<RepoLookup, PrMonitorError> {
         let repo_path = std::path::Path::new(&repo.repo_path);
         // Credentials follow the repository's owners, resolved per request.
@@ -551,7 +569,18 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 repo.workspace_created_at,
                 &known,
             ) {
-                Selection::Attach(candidate) => RepoLookup::Attach(discovered(candidate)),
+                Selection::Attach(candidate) if may_attach => {
+                    RepoLookup::Attach(discovered(candidate))
+                }
+                // Read-only: ownership is shared, so an open PR is only a
+                // sibling and anything else is history.
+                Selection::Attach(candidate) => {
+                    if matches!(candidate.pr.status, MergeStatus::Open) {
+                        RepoLookup::OpenSibling
+                    } else {
+                        RepoLookup::NoMatch
+                    }
+                }
                 Selection::Tracked(candidate) => RepoLookup::Tracked(discovered(candidate)),
                 Selection::None => RepoLookup::NoMatch,
                 // Ownership is uncertain, so nothing attaches. Only an open
@@ -603,6 +632,13 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
 
     // Stable sort: merged rows last.
     pending.sort_by_key(|pr| matches!(pr.pr_status, MergeStatus::Merged));
+    // A merge confirmed beside an unlinked open PR is recorded on the remote
+    // without re-evaluating its issue, which that open PR keeps unfinished.
+    let open_sibling: HashSet<String> = PullRequest::open_sibling_urls(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut deferred_workspaces: HashSet<uuid::Uuid> = HashSet::new();
 
     for pr in &pending {
@@ -630,6 +666,7 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             status: Some(pr_api_status),
             merged_at: pr.merged_at.map(Some),
             merge_commit_sha: pr.merge_commit_sha.clone().map(Some),
+            skip_issue_sync: open_sibling.contains(&pr.pr_url),
         };
 
         let upsert = |pr: &PullRequest, workspace_id: uuid::Uuid| UpsertPullRequestRequest {
@@ -640,6 +677,7 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             merge_commit_sha: pr.merge_commit_sha.clone(),
             target_branch_name: pr.target_branch_name.clone(),
             local_workspace_id: workspace_id,
+            skip_issue_sync: open_sibling.contains(&pr.pr_url),
         };
 
         let mut settled = false;
@@ -836,6 +874,8 @@ mod sweep_tests {
         PullRequest::update_status(pool, &url, &status, None, None)
             .await
             .unwrap();
+        // Acknowledgements need the row strictly older than the read.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         pr
     }
 
@@ -852,6 +892,7 @@ mod sweep_tests {
         PullRequest::update_status(pool, &pr.pr_url, &status, None, None)
             .await
             .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         pr
     }
 
@@ -1027,7 +1068,7 @@ mod sweep_tests {
     }
 
     #[tokio::test]
-    async fn open_sibling_hold_never_sends_its_merge_but_not_a_later_one() {
+    async fn open_sibling_merge_is_sent_without_reevaluating_its_issue() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
         let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
@@ -1035,13 +1076,56 @@ mod sweep_tests {
         set_hold(&pool, &merged, Some("open_sibling")).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        for _ in 0..2 {
-            sync_pending_rows(&pool, &client).await;
-            assert_eq!(unsynced(&pool).await, 1);
-        }
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(unsynced(&pool).await, 0);
         let log = log.lock().unwrap();
-        assert!(log.iter().all(|l| !l.contains("pull/11")), "{log:?}");
-        assert!(log.iter().any(|l| l.contains("pull/13")), "{log:?}");
+        let skips = |needle: &str| {
+            log.iter()
+                .filter(|l| l.contains(needle) && !l.contains("/exists"))
+                .map(|l| l.contains("\"skip_issue_sync\":true"))
+                .collect::<Vec<_>>()
+        };
+        let held = skips("pull/11");
+        assert!(!held.is_empty() && held.iter().all(|s| *s), "{log:?}");
+        let other = skips("pull/13");
+        assert!(!other.is_empty() && other.iter().all(|s| !*s), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn link_reset_registers_a_synced_row_again_with_the_put() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        registered_row(&pool, ws, 20, MergeStatus::Open).await;
+        sync_pending_rows(&pool, &client("http://127.0.0.1:9").0).await;
+        PullRequest::reset_sync_for_workspace(&pool, ws)
+            .await
+            .unwrap();
+        assert_eq!(pending(&pool).await, 1);
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 0);
+        assert!(log.lock().unwrap().iter().any(|l| l.starts_with("PUT ")));
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_that_started_before_a_reset_cannot_consume_it() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let pr = row(&pool, ws, 21, MergeStatus::Open).await;
+        let read_at = chrono::Utc::now();
+        PullRequest::reset_sync_for_workspace(&pool, ws)
+            .await
+            .unwrap();
+        PullRequest::mark_synced_by_url(&pool, &pr.pr_url, read_at)
+            .await
+            .unwrap();
+        assert_eq!(pending(&pool).await, 1);
+        let row = PullRequest::find_by_url(&pool, &pr.pr_url)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.synced_at.is_none(), "still a first registration");
     }
 
     #[tokio::test]

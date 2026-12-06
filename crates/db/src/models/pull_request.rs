@@ -325,14 +325,13 @@ impl PullRequest {
     }
 
     /// Merged rows the remote must not see yet, as a SQL predicate on alias
-    /// `p`. A row with its own hold is excluded, and while any merge of its
-    /// workspace is `pending` every merged row is: the remote would archive on
-    /// them. A terminal `open_sibling` hold excludes only its own merge, so a
-    /// later merge that passed its own decision still reaches the remote.
-    const MERGE_HELD: &str = "(p.pr_status = 'merged' AND (p.archive_hold IS NOT NULL
-        OR (p.workspace_id IS NOT NULL AND EXISTS (SELECT 1 FROM pull_requests h
+    /// `p`: while any merge of a workspace is `pending`, the remote would
+    /// archive on every merged row of it. An `open_sibling` merge is sent (the
+    /// sweep asks the remote not to re-evaluate the issue), never held.
+    const MERGE_HELD: &str = "(p.pr_status = 'merged' AND p.workspace_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM pull_requests h
             WHERE h.workspace_id = p.workspace_id AND h.pr_status = 'merged'
-              AND h.archive_hold = 'pending'))))";
+              AND h.archive_hold = 'pending'))";
 
     /// Rows to send to the remote. Eligibility is decided in the same statement
     /// that reads the rows, so a hold can never change between the two.
@@ -348,8 +347,33 @@ impl PullRequest {
         .await
     }
 
-    /// URLs of a workspace's merged rows that `get_pending_sync` would hold
-    /// back, for paths that send a workspace's rows directly.
+    /// Merged rows whose merge was confirmed alongside an unlinked open PR.
+    /// Dynamic SQL, so no offline query cache entry.
+    pub async fn open_sibling_urls(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT pr_url FROM pull_requests WHERE archive_hold = 'open_sibling'")
+            .fetch_all(pool)
+            .await
+    }
+
+    /// Make every row of a workspace pending again as a first registration
+    /// (workspace-scoped PUT), e.g. after the workspace is linked to an issue.
+    /// `updated_at` moves forward too, so an acknowledgement for a send that
+    /// started earlier can never consume the reset.
+    /// Dynamic SQL, so no offline query cache entry.
+    pub async fn reset_sync_for_workspace(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE pull_requests SET synced_at = NULL, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(Utc::now())
+        .bind(workspace_id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn held_merge_urls(
         pool: &SqlitePool,
         workspace_id: Uuid,
@@ -375,8 +399,8 @@ impl PullRequest {
         Ok(())
     }
 
-    /// Acknowledge a registration made by URL. Only a row not updated since
-    /// `sent_at` is marked: a newer local state was not part of what was sent
+    /// Acknowledge a registration made by URL. Only a row last updated strictly
+    /// before `sent_at` is marked: a newer local state was not part of what was sent
     /// and stays pending. Dynamic SQL, so the offline query cache is unchanged.
     pub async fn mark_synced_by_url(
         pool: &SqlitePool,
@@ -385,7 +409,7 @@ impl PullRequest {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE pull_requests SET synced_at = ? WHERE pr_url = ?
-             AND strftime('%Y-%m-%d %H:%M:%f', updated_at) <= strftime('%Y-%m-%d %H:%M:%f', ?)",
+             AND strftime('%Y-%m-%d %H:%M:%f', updated_at) < strftime('%Y-%m-%d %H:%M:%f', ?)",
         )
         .bind(Utc::now())
         .bind(url)

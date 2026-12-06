@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use api_types::{PullRequestStatus, UpsertPullRequestRequest};
 use axum::{
     Extension, Json, Router,
     extract::{Query, State},
@@ -31,7 +30,7 @@ use git_host::{
 use serde::{Deserialize, Serialize};
 use services::services::{
     admin_merge::AdminMergePolicy, config::DEFAULT_PR_DESCRIPTION_PROMPT,
-    container::ContainerService, github_credentials, remote_sync,
+    container::ContainerService, github_credentials,
 };
 use ts_rs::TS;
 use utils::response::ApiResponse;
@@ -420,8 +419,6 @@ pub async fn create_pr(
         head_repo_url: Some(push_remote.url.clone()),
     };
 
-    // Taken before the PR exists: a later local update is never acknowledged.
-    let version = chrono::Utc::now();
     match git_host
         .create_pr(&repo_path, &target_remote.url, &pr_request)
         .await
@@ -453,21 +450,8 @@ pub async fn create_pr(
                 tracing::error!("Failed to create local PR record: {}", e);
             }
 
-            if let Ok(client) = deployment.remote_client() {
-                let request = UpsertPullRequestRequest {
-                    url: pr_info.url.clone(),
-                    number: pr_info.number as i32,
-                    status: PullRequestStatus::Open,
-                    merged_at: None,
-                    merge_commit_sha: None,
-                    target_branch_name: base_branch.clone(),
-                    local_workspace_id: workspace.id,
-                };
-                let pool = pool.clone();
-                tokio::spawn(async move {
-                    remote_sync::sync_pr_to_remote(&pool, &client, request, version).await;
-                });
-            }
+            // The monitor registers the row on the remote.
+            register_with_monitor(&deployment, workspace.id).await;
 
             // Auto-open PR in browser
             if let Err(e) = utils::browser::open_browser(&pr_info.url).await {
@@ -585,8 +569,6 @@ pub async fn attach_existing_pr(
 
     let provider = git_host.provider_kind();
 
-    // Taken before the provider is read: a later local update is never acknowledged.
-    let version = chrono::Utc::now();
     // List all PRs for branch (open, closed, and merged)
     let prs = match git_host
         .list_prs_for_branch(&repo.path, &remote.url, &workspace.branch)
@@ -637,29 +619,8 @@ pub async fn attach_existing_pr(
             .await?;
         }
 
-        if let Ok(client) = deployment.remote_client() {
-            let pr_status = match pr_info.status {
-                MergeStatus::Open => PullRequestStatus::Open,
-                MergeStatus::Merged => PullRequestStatus::Merged,
-                MergeStatus::Closed => PullRequestStatus::Closed,
-                MergeStatus::Unknown => PullRequestStatus::Open,
-            };
-            let request = UpsertPullRequestRequest {
-                url: pr_info.url.clone(),
-                number: pr_info.number as i32,
-                status: pr_status,
-                merged_at: matches!(pr_info.status, MergeStatus::Merged)
-                    .then_some(pr_info.merged_at)
-                    .flatten(),
-                merge_commit_sha: pr_info.merge_commit_sha.clone(),
-                target_branch_name: workspace_repo.target_branch.clone(),
-                local_workspace_id: workspace.id,
-            };
-            let pool = pool.clone();
-            tokio::spawn(async move {
-                remote_sync::sync_pr_to_remote(&pool, &client, request, version).await;
-            });
-        }
+        // The monitor registers the row on the remote.
+        register_with_monitor(&deployment, workspace.id).await;
 
         // If PR is merged, archive workspace
         if matches!(pr_info.status, MergeStatus::Merged) {
@@ -1520,6 +1481,16 @@ pub fn router() -> Router<DeploymentImpl> {
         .route("/checks", get(get_pr_checks))
         .route("/merge", post(merge_pr))
         .route("/update", post(update_pr))
+}
+
+/// Make the workspace's PR rows pending as first registrations and wake the
+/// monitor, which owns every outbound PR write.
+pub(super) async fn register_with_monitor(deployment: &DeploymentImpl, workspace_id: Uuid) {
+    if let Err(e) = PullRequest::reset_sync_for_workspace(&deployment.db().pool, workspace_id).await
+    {
+        tracing::error!("Failed to queue PR sync for workspace {workspace_id}: {e}");
+    }
+    deployment.trigger_pr_sync();
 }
 
 #[cfg(test)]

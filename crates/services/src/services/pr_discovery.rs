@@ -786,7 +786,11 @@ mod tests {
             ("fork", "https://github.com/me/Repo.git"),
         ]);
         git_in(dir.path(), &["config", "branch.feat.pushRemote", "fork"]);
-        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+        // Never a target, and settled: the base can never hold a discoverable
+        // PR, so it must not hold a merge in another repo indefinitely.
+        assert!(matches!(resolve(&dir), Resolution::Unsupported));
+        git_in(dir.path(), &["config", "remote.pushDefault", "fork"]);
+        assert!(matches!(resolve(&dir), Resolution::Unsupported));
         assert!(is_hosted_url("git@gitlab.com:o/r.git"));
         assert!(is_hosted_url("gitlab.com:o/r.git"));
         assert!(!is_hosted_url("/srv/shared/repositories/abc"));

@@ -925,22 +925,24 @@ mod tests {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
         tracked_merge(&pool, ws, repos[0], 39).await;
-        let held = |pool: SqlitePool| async move {
-            PullRequest::held_merge_urls(&pool, ws).await.unwrap()
-        };
         // Pending holds every merged row of the workspace.
-        assert_eq!(held(pool.clone()).await.len(), 1);
+        assert!(pending_sync_urls(&pool).await.is_empty());
         apply(&pool, ws, &[healthy(repos[0]), open_sibling(repos[1])])
             .await
             .unwrap();
         assert_eq!(hold_of(&pool, 39).await.as_deref(), Some("open_sibling"));
+        // Decided: it is sent (the sweep asks the remote not to re-evaluate
+        // the issue) and never archives.
         assert_eq!(
-            held(pool.clone()).await,
+            pending_sync_urls(&pool).await,
             vec![pr(39, MergeStatus::Open).url]
         );
         // The sibling shows up merged; a later merge decides on its own.
         tracked_merge(&pool, ws, repos[1], 40).await;
-        assert_eq!(held(pool.clone()).await.len(), 2, "pending #40 holds both");
+        assert!(
+            pending_sync_urls(&pool).await.is_empty(),
+            "pending #40 holds both"
+        );
         let report = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
             .await
             .unwrap();
@@ -949,13 +951,11 @@ mod tests {
             report.merge_intents[0].pr_url,
             pr(40, MergeStatus::Open).url
         );
+        let mut sent = pending_sync_urls(&pool).await;
+        sent.sort();
         assert_eq!(
-            held(pool.clone()).await,
-            vec![pr(39, MergeStatus::Open).url]
-        );
-        assert_eq!(
-            pending_sync_urls(&pool).await,
-            vec![pr(40, MergeStatus::Open).url]
+            sent,
+            vec![pr(39, MergeStatus::Open).url, pr(40, MergeStatus::Open).url]
         );
     }
 
@@ -1029,15 +1029,15 @@ mod tests {
             .unwrap();
         assert!(report.merge_intents.is_empty());
         assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
-        assert!(pending_sync_urls(&pool).await.is_empty());
+        assert_eq!(pending_sync_urls(&pool).await.len(), 1, "sent, flagged");
         // A failed lookup does not downgrade it back to retryable.
         apply(&pool, ws, &[healthy(repos[0]), unknown(repos[1])])
             .await
             .unwrap();
         assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
         // The candidate closes unmerged: nothing matches any more. The merge
-        // neither archives locally nor reaches the remote (which would mark the
-        // issue Done and archive on it), now or on any later pass.
+        // never archives locally; the remote records it without marking the issue
+        // Done (and so without archiving on it), now or on any later pass.
         for _ in 0..2 {
             let after = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
                 .await
@@ -1045,7 +1045,7 @@ mod tests {
             assert!(after.merge_intents.is_empty());
             assert_eq!(intents(&pool, ws).await, 0);
             assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
-            assert!(pending_sync_urls(&pool).await.is_empty());
+            assert_eq!(pending_sync_urls(&pool).await.len(), 1);
         }
         assert!(
             held_workspaces(&pool).await.unwrap().is_empty(),
@@ -1070,7 +1070,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_found_beside_open_pr_owned_elsewhere_is_held_from_sync() {
+    async fn merge_found_beside_open_pr_owned_elsewhere_never_archives() {
         let pool = pool().await;
         let (other, other_repos) = workspace_with_repos(&pool, 1).await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(intents(&pool, ws).await, 0);
         assert_eq!(hold_of(&pool, 21).await.as_deref(), Some("open_sibling"));
         assert!(
-            !pending_sync_urls(&pool)
+            pending_sync_urls(&pool)
                 .await
                 .contains(&pr(21, MergeStatus::Open).url)
         );
