@@ -10,7 +10,7 @@ use db::{
     DBService,
     models::{
         merge::MergeStatus,
-        pr_discovery::{self, DiscoveredPr, EligibleRepo, RepoDiscovery, RepoLookup},
+        pr_discovery::{self, EligibleRepo, RepoDiscovery, RepoLookup},
         pull_request::PullRequest,
         workspace::{Workspace, WorkspaceError},
     },
@@ -29,8 +29,8 @@ use crate::services::{
     github_credentials,
     pr_discovery::{
         DISCOVERY_BATCH, DISCOVERY_CONCURRENCY, DISCOVERY_INTERVAL, DISCOVERY_LOOKUP_TIMEOUT,
-        Resolution, ResolvedTarget, Selection, attachable, due_for_discovery, resolve_target,
-        select_candidate,
+        Historical, Resolution, ResolvedTarget, Selection, attachable, due_for_discovery,
+        lookup_from_selection, resolve_target, select_candidate,
     },
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
@@ -396,11 +396,25 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         })
         .await
         .unwrap_or_else(|_| vec![Resolution::Indeterminate; eligible.len()]);
+        // Inactive workspaces on the same branch names still count for
+        // ownership (see `attachable`); a failed read is not a reason to
+        // attach, so it leaves nothing usable.
+        let history = match self.historical().await {
+            Ok(history) => history,
+            Err(e) => {
+                error!("Reading historical workspaces failed, not attaching: {e}");
+                return (resolved, HashSet::new());
+            }
+        };
         let branches: Vec<&str> = eligible
             .iter()
             .map(|repo| repo.workspace_branch.as_str())
             .collect();
-        let usable = attachable(&branches, &resolved);
+        let created_at: Vec<_> = eligible
+            .iter()
+            .map(|repo| repo.workspace_created_at)
+            .collect();
+        let usable = attachable(&branches, &created_at, &resolved, &history);
         for (i, repo) in eligible.iter().enumerate() {
             if matches!(resolved[i], Resolution::Target(_)) && !usable.contains(&i) {
                 warn!(
@@ -412,6 +426,40 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             }
         }
         (resolved, usable)
+    }
+
+    /// Inactive workspaces that share a branch name with an active one, with
+    /// their remote identity.
+    async fn historical(&self) -> Result<Vec<Historical>, SqlxError> {
+        let repos = pr_discovery::historical_repos(&self.db.pool).await?;
+        let git = self.container.git().clone();
+        let resolutions: Vec<Resolution> = {
+            let for_resolve = repos.clone();
+            tokio::task::spawn_blocking(move || {
+                for_resolve
+                    .iter()
+                    .map(|h| {
+                        resolve_target(
+                            &git,
+                            std::path::Path::new(&h.repo.repo_path),
+                            &h.repo.target_branch,
+                            &h.repo.workspace_branch,
+                        )
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_else(|_| vec![Resolution::Indeterminate; repos.len()])
+        };
+        Ok(repos
+            .into_iter()
+            .zip(resolutions)
+            .map(|(h, resolution)| Historical {
+                branch: h.repo.workspace_branch,
+                resolution,
+                ended_at: h.ended_at,
+            })
+            .collect())
     }
 
     /// Look up every repo of the workspace (a few at a time) and apply the
@@ -582,62 +630,21 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         .into_iter()
         .map(|pr| pr.pr_url)
         .collect();
-        let discovered = |candidate: git_host::PrDiscoveryCandidate| DiscoveredPr {
-            number: candidate.pr.number,
-            url: candidate.pr.url,
-            status: candidate.pr.status,
-            merged_at: candidate.pr.merged_at,
-            merge_commit_sha: candidate.pr.merge_commit_sha,
-            base_branch: candidate.pr.base_branch,
-        };
-        Ok(
-            match select_candidate(
-                &discovery,
-                &target.head_repo,
-                &repo.workspace_branch,
-                repo.workspace_created_at,
-                &known,
-            ) {
-                Selection::Attach(candidate) if may_attach => {
-                    RepoLookup::Attach(discovered(candidate))
-                }
-                // Read-only: ownership is shared, so an open PR is only a
-                // sibling and anything else is history.
-                Selection::Attach(candidate) => {
-                    if matches!(candidate.pr.status, MergeStatus::Open) {
-                        RepoLookup::OpenSibling
-                    } else {
-                        RepoLookup::NoMatch
-                    }
-                }
-                // A locally closed PR can reopen between polls. Its known URL
-                // still identifies an open sibling when attachment is ambiguous.
-                Selection::Tracked(candidate) if !may_attach => {
-                    if matches!(candidate.pr.status, MergeStatus::Open) {
-                        RepoLookup::OpenSibling
-                    } else {
-                        RepoLookup::NoMatch
-                    }
-                }
-                Selection::Tracked(candidate) => RepoLookup::Tracked(discovered(candidate)),
-                Selection::None => RepoLookup::NoMatch,
-                // Ownership is uncertain, so nothing attaches. Only an open
-                // candidate is a real sibling PR, confirmed, so it is not a
-                // failed lookup; closed or merged ones are history.
-                Selection::Ambiguous { count, open } => {
-                    warn!(
-                        workspace_id = %repo.workspace_id, repo_id = %repo.repo_id,
-                        matches = count, open,
-                        "Several PRs match this workspace branch; not attaching any"
-                    );
-                    if open {
-                        RepoLookup::OpenSibling
-                    } else {
-                        RepoLookup::NoMatch
-                    }
-                }
-            },
-        )
+        let selection = select_candidate(
+            &discovery,
+            &target.head_repo,
+            &repo.workspace_branch,
+            repo.workspace_created_at,
+            &known,
+        );
+        if let Selection::Ambiguous { count, open } = &selection {
+            warn!(
+                workspace_id = %repo.workspace_id, repo_id = %repo.repo_id,
+                matches = count, open,
+                "Several PRs match this workspace branch; not attaching any"
+            );
+        }
+        Ok(lookup_from_selection(selection, may_attach))
     }
 
     /// Sync pending PR status changes to remote server.
@@ -690,7 +697,7 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             MergeStatus::Unknown => continue,
         };
 
-        let skip = pr.open_sibling;
+        let skip = pr.skip_issue_sync;
         let request = UpdatePullRequestApiRequest {
             url: pr.pr_url.clone(),
             status: Some(pr_api_status),
@@ -1068,6 +1075,13 @@ mod sweep_tests {
             .unwrap()
     }
 
+    async fn held_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(1) FROM pull_requests WHERE archive_hold = 'pending'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn set_hold(pool: &SqlitePool, pr: &PullRequest, hold: Option<&str>) {
         sqlx::query("UPDATE pull_requests SET archive_hold = ? WHERE id = ?")
             .bind(hold)
@@ -1077,22 +1091,133 @@ mod sweep_tests {
             .unwrap();
     }
 
+    /// The `skip_issue_sync` flag of every request that mentions `needle`.
+    fn skip_flags(log: &[String], needle: &str) -> Vec<bool> {
+        log.iter()
+            .filter(|l| l.contains(needle) && !l.contains("/exists"))
+            .map(|l| l.contains("\"skip_issue_sync\":true"))
+            .collect()
+    }
+
+    /// Decide the workspace's held merges as a discovery pass with nothing to
+    /// look up would (no open PR anywhere, nothing unknown).
+    async fn release_holds(pool: &SqlitePool, ws: Uuid, held: &[&PullRequest]) {
+        let urls: Vec<String> = held.iter().map(|p| p.pr_url.clone()).collect();
+        db::models::pr_discovery::apply_discoveries(pool, ws, &[], &urls)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn pending_hold_blocks_the_workspace_merges_until_released() {
+    async fn pending_hold_sends_merges_without_evaluating_then_again_evaluated_on_release() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
         let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
-        // A merged sibling without its own hold is held back by a pending one.
+        // A merged sibling without its own hold follows the pending one.
         registered_row(&pool, ws, 13, MergeStatus::Merged).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
         set_hold(&pool, &merged, Some("pending")).await;
         sync_pending_rows(&pool, &client).await;
+        // The remote learns the true state now, with no issue side effects.
+        assert_eq!(unsynced(&pool).await, 0);
+        {
+            let log = log.lock().unwrap();
+            for n in ["pull/11", "pull/13"] {
+                let flags = skip_flags(&log, n);
+                assert!(
+                    !flags.is_empty() && flags.iter().all(|f| *f),
+                    "{n}: {log:?}"
+                );
+            }
+        }
+        // Clearing the hold (with its archive intent) makes the rows pending
+        // again, to be sent evaluated.
+        release_holds(&pool, ws, &[&merged]).await;
         assert_eq!(unsynced(&pool).await, 2);
-        assert!(log.lock().unwrap().is_empty());
-        set_hold(&pool, &merged, None).await;
+        log.lock().unwrap().clear();
         sync_pending_rows(&pool, &client).await;
         assert_eq!(unsynced(&pool).await, 0);
+        let log = log.lock().unwrap();
+        for n in ["pull/11", "pull/13"] {
+            let flags = skip_flags(&log, n);
+            assert!(
+                !flags.is_empty() && flags.iter().all(|f| !*f),
+                "{n}: {log:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_for_a_send_read_under_a_hold_cannot_consume_the_release() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
+        set_hold(&pool, &merged, Some("pending")).await;
+        // The sweep reads the row (skip) and starts sending...
+        let read = PullRequest::get_pending_sync(&pool).await.unwrap();
+        assert!(read[0].skip_issue_sync);
+        // ...the hold clears meanwhile...
+        release_holds(&pool, ws, &[&merged]).await;
+        // ...so the late acknowledgement must not mark the row done.
+        PullRequest::mark_synced_by_url(&pool, &read[0].pr_url, read[0].updated_at)
+            .await
+            .unwrap();
+        let again = PullRequest::get_pending_sync(&pool).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(!again[0].skip_issue_sync);
+        // A send made under the new state is acknowledged.
+        PullRequest::mark_synced_by_url(&pool, &again[0].pr_url, again[0].updated_at)
+            .await
+            .unwrap();
+        assert_eq!(pending(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_hold_becoming_open_sibling_stays_skipped_for_every_row() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
+        // (A linked open PR would release the hold; a closed one does not.)
+        let open = registered_row(&pool, ws, 12, MergeStatus::Closed).await;
+        set_hold(&pool, &merged, Some("pending")).await;
+        let before = PullRequest::get_pending_sync(&pool).await.unwrap();
+        let flag = |rows: &[db::models::pull_request::PendingPr], url: &str| {
+            rows.iter()
+                .find(|r| r.pr_url == url)
+                .unwrap()
+                .skip_issue_sync
+        };
+        // Only the merge is sent unevaluated while pending; the other row is not.
+        assert!(flag(&before, &merged.pr_url));
+        assert!(!flag(&before, &open.pr_url));
+        // An unlinked open PR is confirmed: the hold is terminal and covers all.
+        db::models::pr_discovery::apply_discoveries(
+            &pool,
+            ws,
+            &[db::models::pr_discovery::RepoDiscovery {
+                repo_id: Uuid::new_v4(),
+                lookup: db::models::pr_discovery::RepoLookup::OpenSibling,
+            }],
+            std::slice::from_ref(&merged.pr_url),
+        )
+        .await
+        .unwrap();
+        let after = PullRequest::get_pending_sync(&pool).await.unwrap();
+        assert!(flag(&after, &merged.pr_url) && flag(&after, &open.pr_url));
+        // The open row's flag changed under it, so its earlier read is stale.
+        PullRequest::mark_synced_by_url(
+            &pool,
+            &open.pr_url,
+            before
+                .iter()
+                .find(|r| r.pr_url == open.pr_url)
+                .unwrap()
+                .updated_at,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending(&pool).await, 2);
     }
 
     #[tokio::test]
@@ -1163,7 +1288,7 @@ mod sweep_tests {
     }
 
     #[tokio::test]
-    async fn hold_in_another_workspace_does_not_stop_the_sweep() {
+    async fn hold_in_another_workspace_does_not_change_what_is_sent() {
         let pool = pool().await;
         let held = registered_row(&pool, Uuid::new_v4(), 14, MergeStatus::Merged).await;
         set_hold(&pool, &held, Some("pending")).await;
@@ -1171,14 +1296,15 @@ mod sweep_tests {
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
         sync_pending_rows(&pool, &client).await;
-        assert_eq!(unsynced(&pool).await, 1);
+        assert_eq!(unsynced(&pool).await, 0);
         let log = log.lock().unwrap();
-        assert!(log.iter().all(|l| !l.contains("pull/14")), "{log:?}");
-        assert!(log.iter().any(|l| l.contains("pull/15")), "{log:?}");
+        assert!(skip_flags(&log, "pull/14").iter().all(|f| *f), "{log:?}");
+        let other = skip_flags(&log, "pull/15");
+        assert!(!other.is_empty() && other.iter().all(|f| !*f), "{log:?}");
     }
 
     #[tokio::test]
-    async fn record_merge_hold_survives_a_new_pool_and_blocks_the_sweep() {
+    async fn record_merge_hold_survives_a_new_pool_and_is_sent_unevaluated() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("db.sqlite");
         let open = |file: &std::path::Path| {
@@ -1199,14 +1325,18 @@ mod sweep_tests {
             pool.close().await;
             pr.pr_url
         };
-        // "Restart": a new pool over the same file sees the hold and must not
-        // send the merge.
+        // "Restart": a new pool over the same file sees the hold: the merge is
+        // sent, but never evaluated, and stays held for its decision.
         let pool = open(&file).await.unwrap();
         let (remote, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&remote);
         sync_pending_rows(&pool, &client).await;
-        assert!(log.lock().unwrap().is_empty());
-        assert_eq!(unsynced(&pool).await, 1);
+        {
+            let log = log.lock().unwrap();
+            let flags = skip_flags(&log, "pull/16");
+            assert!(!flags.is_empty() && flags.iter().all(|f| *f), "{log:?}");
+        }
+        assert_eq!(held_count(&pool).await, 1);
         let row = PullRequest::find_by_url(&pool, &url)
             .await
             .unwrap()

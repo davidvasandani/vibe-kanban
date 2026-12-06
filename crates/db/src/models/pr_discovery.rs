@@ -45,6 +45,49 @@ pub async fn eligible_repos(pool: &SqlitePool) -> Result<Vec<EligibleRepo>, sqlx
     .await
 }
 
+/// A repo of a workspace discovery no longer looks up (archived, worktree
+/// removed), with the last moment it could have opened a PR.
+#[derive(Debug, Clone, FromRow)]
+pub struct HistoricalRepo {
+    #[sqlx(flatten)]
+    pub repo: EligibleRepo,
+    pub ended_at: DateTime<Utc>,
+}
+
+/// Repos of inactive workspaces that share a branch name with an active one:
+/// the only ones that can matter for ownership. They are never looked up or
+/// attached to; they only tell whether a PR on a branch could be theirs.
+/// `updated_at` is when the workspace was archived or its worktree removed (or
+/// any later change), which only widens the window and so errs toward "shared".
+/// Workspaces that never became ready never had a branch to push.
+pub async fn historical_repos(pool: &SqlitePool) -> Result<Vec<HistoricalRepo>, sqlx::Error> {
+    sqlx::query_as::<_, HistoricalRepo>(
+        r#"SELECT w.id AS workspace_id,
+                  w.branch AS workspace_branch,
+                  w.created_at AS workspace_created_at,
+                  wr.repo_id AS repo_id,
+                  r.path AS repo_path,
+                  wr.target_branch AS target_branch,
+                  w.updated_at AS ended_at
+           FROM workspaces w
+           JOIN workspace_repos wr ON wr.workspace_id = w.id
+           JOIN repos r ON r.id = wr.repo_id
+           WHERE w.creation_status = 'ready'
+             AND NOT (w.archived = FALSE
+                      AND w.worktree_deleted = FALSE
+                      AND w.container_ref IS NOT NULL)
+             AND w.branch IN (
+                 SELECT a.branch FROM workspaces a
+                 WHERE a.archived = FALSE
+                   AND a.worktree_deleted = FALSE
+                   AND a.container_ref IS NOT NULL
+                   AND a.creation_status = 'ready')
+           ORDER BY w.created_at, wr.repo_id"#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// Result of recording one discovered PR.
 #[derive(Debug, Clone)]
 pub enum InsertOutcome {
@@ -90,12 +133,15 @@ fn initial_hold(status: &MergeStatus) -> Option<&'static str> {
     matches!(status, MergeStatus::Merged).then_some(HOLD_PENDING)
 }
 
-/// Waiting for a complete discovery; may still trigger archival.
+/// Waiting for a complete discovery; may still trigger archival. The remote is
+/// told the merge meanwhile, without evaluating its issue; clearing the hold
+/// sends it again, evaluated.
 const HOLD_PENDING: &str = "pending";
 /// An open PR for the branch is not linked here. Terminal: this merge never
-/// triggers archival and never reaches the remote (the remote would mark the
-/// issue Done and archive on it), even after that PR closes. Only a linked open
-/// PR in the workspace releases it.
+/// triggers archival and is never sent for the remote to evaluate (it would
+/// mark the issue Done and archive on it), even after that PR closes: the
+/// remote only records its state. Only a linked open PR in the workspace
+/// releases it.
 const HOLD_OPEN_SIBLING: &str = "open_sibling";
 
 /// Insert a discovered PR with its real status in one statement. An existing
@@ -241,13 +287,17 @@ pub async fn held_urls(pool: &SqlitePool, workspace_id: Uuid) -> Result<Vec<Stri
 /// recorded by this call) is decided from this call's lookups:
 /// * another PR of the workspace is open: released, never archives;
 /// * an open PR is confirmed but not linked: `open_sibling`, never archives,
-///   held from the remote for good;
+///   never evaluated by the remote;
 /// * a lookup is unknown: stays held, retried by the next call;
 /// * `open_sibling` stays held, whatever later lookups say; only a linked open
 ///   PR in the workspace releases it (no intent);
 /// * otherwise: released and, for a `pending` merge, its archive intent is
 ///   written in this transaction (so a crash leaves either the hold or the
 ///   intent, never neither).
+///
+/// Any hold that changes also gives the workspace's rows a new version in the
+/// same transaction, so the remote is told again under the new state and an
+/// acknowledgement of a send made under the old one cannot consume it.
 ///
 /// A tracked row that is closed locally follows its PR when the provider
 /// reports it open or merged.
@@ -336,14 +386,24 @@ pub async fn apply_discoveries(
         } else {
             (None, !archived)
         };
-        sqlx::query(
+        let moved = sqlx::query(
             "UPDATE pull_requests SET archive_hold = ? WHERE pr_url = ? AND archive_hold = ?",
         )
         .bind(next)
         .bind(&url)
         .bind(&hold)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
+        // What the remote is told depends on the hold (a pending merge is sent
+        // without evaluating its issue). Moving it gives the workspace's rows a
+        // new version, in this transaction: a send read earlier cannot be
+        // acknowledged, and every row is sent again under the new state. The
+        // archive intent below is in the same transaction.
+        if moved && next != Some(hold.as_str()) {
+            PullRequest::bump_version_for_workspace(&mut tx, workspace_id).await?;
+        }
         if archive {
             Workspace::record_archive_intent_in(
                 &mut tx,
@@ -765,6 +825,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn historical_repos_are_inactive_ready_workspaces_on_an_active_branch() {
+        let pool = pool().await;
+        let (live, _) = workspace_with_repos(&pool, 1).await;
+        let (archived, _) = workspace_with_repos(&pool, 1).await;
+        let (deleted, _) = workspace_with_repos(&pool, 1).await;
+        let (other_branch, _) = workspace_with_repos(&pool, 1).await;
+        let (failed, _) = workspace_with_repos(&pool, 1).await;
+        for (id, sql) in [
+            (
+                archived,
+                "UPDATE workspaces SET archived = TRUE WHERE id = ?",
+            ),
+            (
+                deleted,
+                "UPDATE workspaces SET worktree_deleted = TRUE WHERE id = ?",
+            ),
+            (
+                other_branch,
+                "UPDATE workspaces SET archived = TRUE, branch = 'unrelated' WHERE id = ?",
+            ),
+            (
+                failed,
+                "UPDATE workspaces SET archived = TRUE, creation_status = 'failed' WHERE id = ?",
+            ),
+        ] {
+            sqlx::query(sql).bind(id).execute(&pool).await.unwrap();
+        }
+        // `deleted` is not eligible either, so with `live` the only active
+        // workspace, history is every other ready workspace on its branch.
+        let mut ids: Vec<Uuid> = historical_repos(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.repo.workspace_id)
+            .collect();
+        ids.sort();
+        let mut expected = vec![archived, deleted];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert!(!ids.contains(&live));
+        // The archived one stays out of the lookup set.
+        assert_eq!(eligible_repos(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn discovered_pr_keeps_its_own_base_branch() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
@@ -880,6 +985,18 @@ mod tests {
             .collect()
     }
 
+    /// Whether the sweep would send PR `n` without evaluating its issue;
+    /// `None` when it would not send it at all.
+    async fn skip_of(pool: &SqlitePool, n: i64) -> Option<bool> {
+        let url = pr(n, MergeStatus::Open).url;
+        PullRequest::get_pending_sync(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.pr.pr_url == url)
+            .map(|p| p.skip_issue_sync)
+    }
+
     fn unknown(repo: Uuid) -> RepoDiscovery {
         lookup_only(repo, RepoLookup::Unknown)
     }
@@ -909,7 +1026,8 @@ mod tests {
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
         tracked_merge(&pool, ws, repos[0], 30).await;
         assert_eq!(hold_of(&pool, 30).await.as_deref(), Some("pending"));
-        assert!(pending_sync_urls(&pool).await.is_empty());
+        // The remote learns the merge now, but must not evaluate its issue.
+        assert_eq!(skip_of(&pool, 30).await, Some(true));
         // Recording the same merge again never resets or re-opens a decision.
         let report = apply(&pool, ws, &[healthy(repos[0])]).await.unwrap();
         assert_eq!(report.merge_intents.len(), 1);
@@ -917,7 +1035,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hold_of(&pool, 30).await, None);
-        assert_eq!(pending_sync_urls(&pool).await.len(), 1);
+        // Cleared with its intent: sent evaluated.
+        assert_eq!(skip_of(&pool, 30).await, Some(false));
     }
 
     #[tokio::test]
@@ -925,8 +1044,8 @@ mod tests {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
         tracked_merge(&pool, ws, repos[0], 39).await;
-        // Pending holds every merged row of the workspace.
-        assert!(pending_sync_urls(&pool).await.is_empty());
+        // Pending: sent, but without evaluating the issue.
+        assert_eq!(skip_of(&pool, 39).await, Some(true));
         apply(&pool, ws, &[healthy(repos[0]), open_sibling(repos[1])])
             .await
             .unwrap();
@@ -939,10 +1058,8 @@ mod tests {
         );
         // The sibling shows up merged; a later merge decides on its own.
         tracked_merge(&pool, ws, repos[1], 40).await;
-        assert!(
-            pending_sync_urls(&pool).await.is_empty(),
-            "pending #40 holds both"
-        );
+        assert_eq!(skip_of(&pool, 39).await, Some(true));
+        assert_eq!(skip_of(&pool, 40).await, Some(true), "pending #40");
         let report = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
             .await
             .unwrap();
@@ -957,6 +1074,9 @@ mod tests {
             sent,
             vec![pr(39, MergeStatus::Open).url, pr(40, MergeStatus::Open).url]
         );
+        // The unlinked open PR concerns the whole workspace: no row is evaluated.
+        assert_eq!(skip_of(&pool, 39).await, Some(true));
+        assert_eq!(skip_of(&pool, 40).await, Some(true));
     }
 
     #[tokio::test]
@@ -1003,7 +1123,7 @@ mod tests {
                 .unwrap();
             assert!(report.merge_intents.is_empty());
             assert_eq!(hold_of(&pool, 33).await.as_deref(), Some("pending"));
-            assert!(pending_sync_urls(&pool).await.is_empty());
+            assert_eq!(skip_of(&pool, 33).await, Some(true));
         }
         let done = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
             .await
@@ -1015,7 +1135,7 @@ mod tests {
             .unwrap();
         assert!(again.merge_intents.is_empty());
         assert_eq!(intents(&pool, ws).await, 1);
-        assert_eq!(pending_sync_urls(&pool).await.len(), 1);
+        assert_eq!(skip_of(&pool, 33).await, Some(false));
     }
 
     #[tokio::test]
@@ -1155,10 +1275,10 @@ mod tests {
         tracked_merge(&pool, ws, repos[0], 37).await;
         pool.close().await;
 
-        // Process 2: hold is still there, so the merge is neither sent nor
-        // archived; a failed lookup keeps it that way.
+        // Process 2: hold is still there, so the merge is sent unevaluated and
+        // not archived; a failed lookup keeps it that way.
         let pool = connect(file.clone()).await;
-        assert!(pending_sync_urls(&pool).await.is_empty());
+        assert_eq!(skip_of(&pool, 37).await, Some(true));
         assert_eq!(held_workspaces(&pool).await.unwrap(), vec![ws]);
         apply(&pool, ws, &[healthy(repos[0]), unknown(repos[1])])
             .await
@@ -1180,6 +1300,7 @@ mod tests {
             vec![ws]
         );
         assert!(held_workspaces(&pool).await.unwrap().is_empty());
+        assert_eq!(skip_of(&pool, 37).await, Some(false));
         pool.close().await;
         let _ = std::fs::remove_file(&file_for_cleanup);
     }

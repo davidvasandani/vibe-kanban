@@ -11,7 +11,10 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use db::models::merge::MergeStatus;
+use db::models::{
+    merge::MergeStatus,
+    pr_discovery::{DiscoveredPr, RepoLookup},
+};
 use git::GitService;
 use git_host::{PrDiscovery, PrDiscoveryCandidate};
 use utils::github_credentials::parse_github_repo;
@@ -127,10 +130,34 @@ pub fn unique_identities<K: Hash + Eq>(keys: &[K]) -> Vec<usize> {
         .collect()
 }
 
+/// A repo of a workspace that is no longer active (archived, worktree
+/// removed), kept only to answer "could this PR have been its?".
+#[derive(Debug, Clone)]
+pub struct Historical {
+    pub branch: String,
+    pub resolution: Resolution,
+    /// Last moment the workspace could have opened a PR (its last update).
+    pub ended_at: DateTime<Utc>,
+}
+
 /// Indices of repos that may attach a PR: a resolved target whose identity no
 /// other repo shares, and whose branch name no unreadable repo might share.
-/// `branches[i]` is repo `i`'s workspace branch.
-pub fn attachable(branches: &[&str], resolved: &[Resolution]) -> HashSet<usize> {
+/// `branches[i]` and `created_at[i]` are repo `i`'s workspace branch and
+/// creation time.
+///
+/// Ownership is wider than archive eligibility: an archived workspace on the
+/// same identity (or an unreadable repo on the same branch) still counts when
+/// its lifetime overlaps the repo's workspace, i.e. it ended at or after the
+/// workspace was created. A PR opened then passes the creation-time filter of
+/// both, and archiving one must not hand the PR to the other. One that ended
+/// before the workspace existed cannot have opened a PR the workspace would
+/// match, so a reused branch name does not block for good.
+pub fn attachable(
+    branches: &[&str],
+    created_at: &[DateTime<Utc>],
+    resolved: &[Resolution],
+    history: &[Historical],
+) -> HashSet<usize> {
     let keys: Vec<(String, String)> = resolved
         .iter()
         .map(|r| match r {
@@ -144,11 +171,59 @@ pub fn attachable(branches: &[&str], resolved: &[Resolution]) -> HashSet<usize> 
         .filter(|(_, r)| matches!(r, Resolution::Indeterminate))
         .map(|(branch, _)| *branch)
         .collect();
+    let shared_with_history = |i: usize| {
+        history.iter().any(|h| {
+            h.branch == branches[i]
+                && h.ended_at >= created_at[i]
+                && match (&h.resolution, &resolved[i]) {
+                    (Resolution::Indeterminate, _) => true,
+                    (Resolution::Target(t), Resolution::Target(mine)) => {
+                        t.identity == mine.identity
+                    }
+                    _ => false,
+                }
+        })
+    };
     unique_identities(&keys)
         .into_iter()
         .filter(|i| matches!(resolved[*i], Resolution::Target(_)))
         .filter(|i| !unreadable.contains(branches[*i]))
+        .filter(|i| !shared_with_history(*i))
         .collect()
+}
+
+/// What a provider lookup means for one repo, given whether it may attach.
+///
+/// Where ownership is shared (`may_attach == false`) nothing is attached, but
+/// an open PR is still a live sibling and anything else is history. That holds
+/// for a tracked PR too: a locally closed one can reopen between polls.
+pub fn lookup_from_selection(selection: Selection, may_attach: bool) -> RepoLookup {
+    let sibling = |open: bool| {
+        if open {
+            RepoLookup::OpenSibling
+        } else {
+            RepoLookup::NoMatch
+        }
+    };
+    let discovered = |candidate: PrDiscoveryCandidate| DiscoveredPr {
+        number: candidate.pr.number,
+        url: candidate.pr.url,
+        status: candidate.pr.status,
+        merged_at: candidate.pr.merged_at,
+        merge_commit_sha: candidate.pr.merge_commit_sha,
+        base_branch: candidate.pr.base_branch,
+    };
+    match selection {
+        Selection::None => RepoLookup::NoMatch,
+        Selection::Attach(candidate) if may_attach => RepoLookup::Attach(discovered(candidate)),
+        Selection::Tracked(candidate) if may_attach => RepoLookup::Tracked(discovered(candidate)),
+        Selection::Attach(candidate) | Selection::Tracked(candidate) => {
+            sibling(matches!(candidate.pr.status, MergeStatus::Open))
+        }
+        // Ownership is uncertain, so nothing attaches. Only an open candidate
+        // is a real sibling PR; closed or merged ones are history.
+        Selection::Ambiguous { open, .. } => sibling(open),
+    }
 }
 
 /// Keys due for a lookup: never checked, or last checked at least `interval`
@@ -308,8 +383,9 @@ fn git_config(path: &Path, key: &str) -> Result<Option<String>, ()> {
 /// `branch.<b>.pushRemote`, then `remote.pushDefault`, then the tracking
 /// remote `branch.<b>.remote`, then `origin` (or the only remote).
 ///
-/// A remote with its own `pushurl` may push anywhere, so it is ambiguous. An
-/// explicit choice (pushRemote / pushDefault) that is not a GitHub remote is
+/// A remote with its own `pushurl` pushes to those URLs (as git reports them,
+/// rewrite rules applied): the head repository when they name one GitHub
+/// repository, ambiguous otherwise. An explicit choice (pushRemote / pushDefault) that is not a GitHub remote is
 /// ambiguous too; only an implicit one falls back to the single GitHub remote
 /// of a mirror checkout. Ambiguity is `Err`: the repo is skipped, not guessed.
 fn github_push_remote(
@@ -359,10 +435,48 @@ fn github_push_remote(
     let Some((name, found)) = found else {
         return Ok(None);
     };
-    if git_config(path, &format!("remote.{name}.pushurl"))?.is_some() {
+    // A remote with its own push URL pushes there, so that is the head
+    // repository. The push URLs are asked of git (rewrite rules applied); the
+    // destination is known only when they all name one GitHub repository.
+    Ok(Some(match explicit_push_repo(path, &name)? {
+        Some(pushed) => pushed,
+        None => found,
+    }))
+}
+
+/// The single GitHub repository that `remote.<name>.pushurl` URLs name:
+/// `Ok(None)` when the remote has no push URL, `Err` when they differ or any
+/// is not a GitHub URL (the destination is then ambiguous).
+fn explicit_push_repo(path: &Path, name: &str) -> Result<Option<GitHubRemote>, ()> {
+    if git_config(path, &format!("remote.{name}.pushurl"))?.is_none() {
+        return Ok(None);
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["remote", "get-url", "--push", "--all", name])
+        .output()
+        .map_err(|_| ())?;
+    if !out.status.success() {
         return Err(());
     }
-    Ok(Some(found))
+    let urls: Vec<git::GitRemote> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| git::GitRemote {
+            name: name.to_string(),
+            url: url.to_string(),
+        })
+        .collect();
+    let unparsed = urls
+        .iter()
+        .filter(|remote| parse_github_repo(&remote.url).is_none())
+        .count();
+    if urls.is_empty() || unparsed > 0 {
+        return Err(());
+    }
+    single_github_remote(&urls)
 }
 
 /// Resolve where to look for `workspace_branch`'s PR from the real git
@@ -612,10 +726,133 @@ mod tests {
         };
         let resolved = [target("o/a"), Resolution::Indeterminate, target("o/b")];
         let branches = ["feat", "feat", "other"];
-        let ok = attachable(&branches, &resolved);
+        let created = [ws_time(); 3];
+        let ok = attachable(&branches, &created, &resolved, &[]);
         assert!(!ok.contains(&0), "may share the unreadable repo's branch");
         assert!(ok.contains(&2));
-        assert!(attachable(&["feat"], &[target("o/a")]).contains(&0));
+        assert!(attachable(&["feat"], &[ws_time()], &[target("o/a")], &[]).contains(&0));
+    }
+
+    fn target_for(repo: &str) -> Resolution {
+        Resolution::Target(ResolvedTarget {
+            lookup_url: String::new(),
+            head_repo: repo.into(),
+            identity: identity(repo, repo, "feat"),
+        })
+    }
+
+    fn history(resolution: Resolution, ended_after_creation: i64) -> Historical {
+        Historical {
+            branch: "feat".into(),
+            resolution,
+            ended_at: ws_time() + chrono::Duration::minutes(ended_after_creation),
+        }
+    }
+
+    /// Reviewer reproduction: two workspaces from separate clones with the
+    /// same base, head repo and branch; the first is archived. A CLI PR opened
+    /// while both existed must not go to the survivor.
+    #[test]
+    fn an_archived_workspace_on_the_same_identity_still_blocks_attachment() {
+        let live = [target_for("o/a")];
+        let archived_after = history(target_for("o/a"), 5);
+        let ok = attachable(&["feat"], &[ws_time()], &live, &[archived_after]);
+        assert!(ok.is_empty());
+        // Nothing to look at: the survivor attaches.
+        assert!(attachable(&["feat"], &[ws_time()], &live, &[]).contains(&0));
+    }
+
+    #[test]
+    fn history_blocks_only_when_it_could_have_opened_the_pr() {
+        let live = [target_for("o/a")];
+        let created = [ws_time() + chrono::Duration::minutes(10)];
+        let run = |h: Historical| attachable(&["feat"], &created, &live, &[h]);
+        // Ended before the live workspace existed: a reused branch name.
+        assert!(run(history(target_for("o/a"), 5)).contains(&0));
+        // Ended exactly when / after it was created: overlap.
+        assert!(run(history(target_for("o/a"), 10)).is_empty());
+        assert!(run(history(target_for("o/a"), 30)).is_empty());
+        // Another identity (fork) or provider can never be the same PR.
+        assert!(run(history(target_for("o/b"), 30)).contains(&0));
+        assert!(run(history(Resolution::Unsupported, 30)).contains(&0));
+        // An archived repo whose git cannot be read may share the identity.
+        assert!(run(history(Resolution::Indeterminate, 30)).is_empty());
+        // Another branch name is irrelevant.
+        let mut other = history(target_for("o/a"), 30);
+        other.branch = "other".into();
+        assert!(run(other).contains(&0));
+    }
+
+    fn pr_cand(status: MergeStatus) -> PrDiscoveryCandidate {
+        cand(1, status)
+    }
+
+    #[test]
+    fn shared_ownership_still_reports_open_siblings_including_tracked_reopens() {
+        let is = |l: RepoLookup| match l {
+            RepoLookup::OpenSibling => "sibling",
+            RepoLookup::NoMatch => "none",
+            RepoLookup::Attach(_) => "attach",
+            RepoLookup::Tracked(_) => "tracked",
+            _ => "other",
+        };
+        for (selection, may_attach, expected) in [
+            (
+                Selection::Attach(pr_cand(MergeStatus::Open)),
+                true,
+                "attach",
+            ),
+            (
+                Selection::Attach(pr_cand(MergeStatus::Open)),
+                false,
+                "sibling",
+            ),
+            (
+                Selection::Attach(pr_cand(MergeStatus::Merged)),
+                false,
+                "none",
+            ),
+            (
+                Selection::Tracked(pr_cand(MergeStatus::Open)),
+                true,
+                "tracked",
+            ),
+            // A locally closed PR reopened on GitHub: still a live sibling.
+            (
+                Selection::Tracked(pr_cand(MergeStatus::Open)),
+                false,
+                "sibling",
+            ),
+            (
+                Selection::Tracked(pr_cand(MergeStatus::Closed)),
+                false,
+                "none",
+            ),
+            (Selection::None, true, "none"),
+            (
+                Selection::Ambiguous {
+                    count: 2,
+                    open: true,
+                },
+                true,
+                "sibling",
+            ),
+            (
+                Selection::Ambiguous {
+                    count: 2,
+                    open: false,
+                },
+                true,
+                "none",
+            ),
+        ] {
+            let label = format!("{selection:?} attach={may_attach}");
+            assert_eq!(
+                is(lookup_from_selection(selection, may_attach)),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -744,7 +981,60 @@ mod tests {
     }
 
     #[test]
-    fn push_url_or_unusable_explicit_remote_is_ambiguous() {
+    fn push_urls_name_the_head_repository_when_unique() {
+        let dir = checkout(&[("origin", "https://github.com/Org/Repo.git")]);
+        // The same URL as the fetch URL (reviewer reproduction): not ambiguous.
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "https://github.com/Org/Repo.git",
+            ],
+        );
+        assert_eq!(target_of(&dir).head_repo, "Org/Repo");
+        // A different single destination is the head repository.
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "git@github.com:me/Fork.git",
+            ],
+        );
+        let t = target_of(&dir);
+        assert_eq!(t.head_repo, "me/Fork");
+        assert_eq!(t.identity, ("org/repo<-me/fork".into(), "feat".into()));
+        // The same destination listed twice (any spelling) is still one.
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                "https://github.com/ME/fork",
+            ],
+        );
+        assert_eq!(target_of(&dir).head_repo, "me/Fork");
+        // Rewrite rules apply, as git applies them when pushing.
+        git_in(
+            dir.path(),
+            &["config", "url.https://github.com/me/.insteadOf", "mine:"],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.pushurl",
+                "mine:Fork.git",
+            ],
+        );
+        assert_eq!(target_of(&dir).head_repo, "me/Fork");
+    }
+
+    #[test]
+    fn differing_or_foreign_push_urls_are_ambiguous() {
         let dir = checkout(&[("origin", "https://github.com/Org/Repo.git")]);
         git_in(
             dir.path(),
@@ -754,7 +1044,40 @@ mod tests {
                 "git@github.com:me/Repo.git",
             ],
         );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                "git@github.com:you/Repo.git",
+            ],
+        );
         assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+        // One of the destinations is not GitHub.
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.pushurl",
+                "git@github.com:me/Repo.git",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                "https://gitlab.com/me/Repo.git",
+            ],
+        );
+        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+    }
+
+    #[test]
+    fn unusable_explicit_remote_is_ambiguous() {
         let dir = checkout(&[("origin", "https://github.com/Org/Repo.git")]);
         git_in(dir.path(), &["config", "branch.feat.pushRemote", "missing"]);
         assert!(matches!(resolve(&dir), Resolution::Indeterminate));
