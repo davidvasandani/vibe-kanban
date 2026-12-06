@@ -249,8 +249,10 @@ pub async fn sync_pr_to_remote(
     request: UpsertPullRequestRequest,
 ) {
     let url = request.url.clone();
+    let sent_at = chrono::Utc::now();
     if try_sync_pr_to_remote(client, request).await.is_settled()
-        && let Err(e) = db::models::pull_request::PullRequest::mark_synced_by_url(pool, &url).await
+        && let Err(e) =
+            db::models::pull_request::PullRequest::mark_synced_by_url(pool, &url, sent_at).await
     {
         error!("Failed to mark PR {} as synced: {}", url, e);
     }

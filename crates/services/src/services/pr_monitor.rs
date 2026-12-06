@@ -82,7 +82,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         remote_client: Option<RemoteClient>,
         sync_notify: Arc<Notify>,
     ) -> tokio::task::JoinHandle<()> {
-        let service = Self {
+        let service = Arc::new(Self {
             db,
             poll_interval: Duration::from_secs(60),
             analytics,
@@ -91,10 +91,26 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             sync_notify,
             discovery_checked: Mutex::new(HashMap::new()),
             deferred_archives: Mutex::new(HashMap::new()),
-        };
+        });
+        // Discovery is a separate single-flight loop: a slow lookup delays only
+        // the next discovery, never tracked-PR polling or remote sync.
+        let discovery = service.clone();
+        tokio::spawn(async move {
+            discovery.discovery_loop().await;
+        });
         tokio::spawn(async move {
             service.start().await;
         })
+    }
+
+    async fn discovery_loop(&self) {
+        let mut tick = interval(self.poll_interval);
+        loop {
+            tick.tick().await;
+            if let Err(e) = self.discover_external_prs().await {
+                error!("Error discovering external PRs: {}", e);
+            }
+        }
     }
 
     async fn start(&self) {
@@ -104,9 +120,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         );
 
         let mut interval = interval(self.poll_interval);
-        // Discovery has its own schedule and failure path; it never gates the
-        // tracked-PR poll.
-        let mut discovery_interval = tokio::time::interval(self.poll_interval);
 
         loop {
             tokio::select! {
@@ -115,11 +128,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                         error!("Error checking open PRs: {}", e);
                     }
                     self.retry_deferred_archives().await;
-                }
-                _ = discovery_interval.tick() => {
-                    if let Err(e) = self.discover_external_prs().await {
-                        error!("Error discovering external PRs: {}", e);
-                    }
                 }
                 _ = self.sync_notify.notified() => {
                     debug!("PR sync triggered externally");
@@ -615,7 +623,17 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// Sync pending PR status changes to remote server.
     async fn sync_pending_to_remote(&self) {
         if let Some(client) = &self.remote_client {
-            sync_pending_rows(&self.db.pool, client).await;
+            // A merge whose archive decision is still waiting for a complete
+            // discovery must not reach the remote either: the remote would
+            // archive on a merge that hides an undiscovered open sibling.
+            let held: HashSet<uuid::Uuid> = self
+                .deferred_archives
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            sync_pending_rows(&self.db.pool, client, &held).await;
         }
     }
 }
@@ -623,7 +641,11 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 /// Registers pending rows on the remote. Open and closed rows go before merged
 /// rows, and a workspace whose open/closed row could not be synced keeps its
 /// merged rows pending, so the remote never sees a merge without its siblings.
-async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
+async fn sync_pending_rows(
+    pool: &sqlx::SqlitePool,
+    client: &RemoteClient,
+    held_workspaces: &HashSet<uuid::Uuid>,
+) {
     let mut pending = match PullRequest::get_pending_sync(pool).await {
         Ok(prs) => prs,
         Err(e) => {
@@ -640,7 +662,7 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
 
     // Stable sort: merged rows last.
     pending.sort_by_key(|pr| matches!(pr.pr_status, MergeStatus::Merged));
-    let mut deferred_workspaces = std::collections::HashSet::new();
+    let mut deferred_workspaces = held_workspaces.clone();
 
     for pr in &pending {
         let is_merged = matches!(pr.pr_status, MergeStatus::Merged);
@@ -910,10 +932,10 @@ mod sweep_tests {
         })
         .await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 1, "a 500 upsert must stay pending");
         put_status.store(200, std::sync::atomic::Ordering::SeqCst);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
     }
 
@@ -930,7 +952,7 @@ mod sweep_tests {
         })
         .await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
     }
 
@@ -942,7 +964,7 @@ mod sweep_tests {
         registered_row(&pool, ws, 4, MergeStatus::Open).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 500 } else { 200 }).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 2);
         let log = log.lock().unwrap();
         assert!(
@@ -960,7 +982,7 @@ mod sweep_tests {
         registered_row(&pool, ws, 6, MergeStatus::Open).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 404 } else { 200 }).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         let open = log.iter().position(|l| l.contains("pull/6")).unwrap();
@@ -976,7 +998,7 @@ mod sweep_tests {
         // exactly why it must not be the first call.
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         assert!(log.iter().any(|l| l.starts_with("PUT ")), "{log:?}");
@@ -995,11 +1017,11 @@ mod sweep_tests {
         })
         .await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 1);
         put_ok.store(true, std::sync::atomic::Ordering::SeqCst);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
         assert!(log.lock().unwrap().iter().all(|l| !l.starts_with("PATCH ")));
     }
@@ -1010,7 +1032,7 @@ mod sweep_tests {
         registered_row(&pool, Uuid::new_v4(), 9, MergeStatus::Merged).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 1, "{log:?}");
@@ -1023,8 +1045,23 @@ mod sweep_tests {
         registered_row(&pool, Uuid::new_v4(), 10, MergeStatus::Closed).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 404 } else { 200 }).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
         assert!(log.lock().unwrap().iter().any(|l| l.starts_with("PUT ")));
+    }
+
+    #[tokio::test]
+    async fn merge_held_for_incomplete_discovery_is_not_sent() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        registered_row(&pool, ws, 11, MergeStatus::Merged).await;
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        let held = [ws].into_iter().collect();
+        sync_pending_rows(&pool, &client, &held).await;
+        assert_eq!(pending(&pool).await, 1);
+        assert!(log.lock().unwrap().is_empty());
+        sync_pending_rows(&pool, &client, &Default::default()).await;
+        assert_eq!(pending(&pool).await, 0);
     }
 }

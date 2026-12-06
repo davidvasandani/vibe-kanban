@@ -328,12 +328,18 @@ impl PullRequest {
         Ok(())
     }
 
-    /// Same as `mark_synced`, for callers that registered the PR by URL. Dynamic
-    /// SQL, so the offline query cache is unchanged.
-    pub async fn mark_synced_by_url(pool: &SqlitePool, url: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE pull_requests SET synced_at = ? WHERE pr_url = ?")
+    /// Acknowledge a registration made by URL. Only a row not updated since
+    /// `sent_at` is marked: a newer local state was not part of what was sent
+    /// and stays pending. Dynamic SQL, so the offline query cache is unchanged.
+    pub async fn mark_synced_by_url(
+        pool: &SqlitePool,
+        url: &str,
+        sent_at: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE pull_requests SET synced_at = ? WHERE pr_url = ? AND updated_at <= ?")
             .bind(Utc::now())
             .bind(url)
+            .bind(sent_at)
             .execute(pool)
             .await?;
         Ok(())
