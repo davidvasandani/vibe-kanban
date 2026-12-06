@@ -337,7 +337,6 @@ fn github_remote(
         .get_remote_from_branch_name(path, branch)
         .ok()
         .or_else(|| {
-            let (prefix, _) = branch.split_once('/')?;
             let local = std::process::Command::new("git")
                 .arg("-C")
                 .arg(path)
@@ -345,8 +344,19 @@ fn github_remote(
                 .arg(format!("refs/heads/{branch}"))
                 .output()
                 .ok()?;
+            // Remote names may contain a slash (`team/upstream`).
             (!local.status.success())
-                .then(|| remotes.iter().find(|r| r.name == prefix).cloned())
+                .then(|| {
+                    remotes
+                        .iter()
+                        .filter(|r| {
+                            branch
+                                .strip_prefix(r.name.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                        .max_by_key(|r| r.name.len())
+                        .cloned()
+                })
                 .flatten()
         });
     if let Some(remote) = named {
@@ -1238,6 +1248,20 @@ mod tests {
         );
         let Resolution::Target(t) =
             resolve_target(&GitService::new(), dir.path(), "release/main", "feat")
+        else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
+    }
+
+    #[test]
+    fn a_pruned_target_names_a_remote_whose_name_contains_a_slash() {
+        let dir = checkout(&[
+            ("origin", "https://github.com/me/Repo.git"),
+            ("team/upstream", "https://github.com/Org/Repo.git"),
+        ]);
+        let Resolution::Target(t) =
+            resolve_target(&GitService::new(), dir.path(), "team/upstream/main", "feat")
         else {
             panic!("should resolve");
         };
