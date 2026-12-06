@@ -6,7 +6,7 @@ One migration (`20261206000000_pr_archive_hold.sql`): `pull_requests.archive_hol
 `pull_requests.archive_hold TEXT NULL CHECK IN ('pending','open_sibling')`, written in the same statement that records a merge. It replaces the former in-memory `deferred_archives` map.
 - `NULL`: settled. Sent to the remote in the normal sweep order.
 - `pending`: the merge waits for a complete discovery of its workspace. Not sent to the remote; may still trigger archival.
-- `open_sibling`: an open PR for the branch was confirmed but is not linked to this workspace (owned by another workspace, or several candidates). Not sent while it lasts; this merge never triggers archival, even if that PR later closes unmerged.
+- `open_sibling`: an open PR for the branch was confirmed but is not linked to this workspace (owned by another workspace, or several candidates). Terminal: never sent to the remote and never triggers archival, even if that PR later closes unmerged; only a linked open PR in the workspace releases it (without an intent).
 
 Writers: `PullRequest::record_merge` (tracked poll: `NULL` if another row of the workspace is open, else `pending`), and discovery (`insert_discovered`, `refresh_closed`: `pending` for a merge). Decisions are made only by `apply_discoveries` (one `BEGIN IMMEDIATE` transaction, with the archive intent) for merges in the `held_urls` snapshot taken before the provider reads, plus merges it recorded itself.
 

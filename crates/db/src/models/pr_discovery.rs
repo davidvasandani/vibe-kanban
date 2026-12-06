@@ -92,7 +92,10 @@ fn initial_hold(status: &MergeStatus) -> Option<&'static str> {
 
 /// Waiting for a complete discovery; may still trigger archival.
 const HOLD_PENDING: &str = "pending";
-/// An open PR for the branch is not linked here; never triggers archival.
+/// An open PR for the branch is not linked here. Terminal: this merge never
+/// triggers archival and never reaches the remote (the remote would mark the
+/// issue Done and archive on it), even after that PR closes. Only a linked open
+/// PR in the workspace releases it.
 const HOLD_OPEN_SIBLING: &str = "open_sibling";
 
 /// Insert a discovered PR with its real status in one statement. An existing
@@ -208,22 +211,23 @@ pub struct ApplyReport {
     pub merge_intents: Vec<MergeIntent>,
 }
 
-/// Workspaces with a merge that still waits on discovery.
+/// Workspaces with a merge that still waits on discovery (`open_sibling` is
+/// settled and needs no lookups).
 pub async fn held_workspaces(pool: &SqlitePool) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT workspace_id FROM pull_requests
-         WHERE pr_status = 'merged' AND archive_hold IS NOT NULL AND workspace_id IS NOT NULL",
+         WHERE pr_status = 'merged' AND archive_hold = 'pending' AND workspace_id IS NOT NULL",
     )
     .fetch_all(pool)
     .await
 }
 
-/// URLs of the workspace's held merges. Read before the provider is queried:
+/// URLs of the workspace's merges waiting on discovery. Read before the provider is queried:
 /// only a merge held before the lookups started may be decided by them.
 pub async fn held_urls(pool: &SqlitePool, workspace_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT pr_url FROM pull_requests
-         WHERE workspace_id = ? AND pr_status = 'merged' AND archive_hold IS NOT NULL",
+         WHERE workspace_id = ? AND pr_status = 'merged' AND archive_hold = 'pending'",
     )
     .bind(workspace_id)
     .fetch_all(pool)
@@ -237,8 +241,10 @@ pub async fn held_urls(pool: &SqlitePool, workspace_id: Uuid) -> Result<Vec<Stri
 /// recorded by this call) is decided from this call's lookups:
 /// * another PR of the workspace is open: released, never archives;
 /// * an open PR is confirmed but not linked: `open_sibling`, never archives,
-///   still held from the remote;
+///   held from the remote for good;
 /// * a lookup is unknown: stays held, retried by the next call;
+/// * `open_sibling` stays held, whatever later lookups say; only a linked open
+///   PR in the workspace releases it (no intent);
 /// * otherwise: released and, for a `pending` merge, its archive intent is
 ///   written in this transaction (so a crash leaves either the hold or the
 ///   intent, never neither).
@@ -315,18 +321,20 @@ pub async fn apply_discoveries(
     .fetch_all(&mut *tx)
     .await?;
     for (url, number, merged_at, hold) in held {
-        if !decidable.contains(&url.as_str()) {
+        let pending = hold == HOLD_PENDING;
+        if pending && !decidable.contains(&url.as_str()) {
             continue;
         }
-        let pending = hold == HOLD_PENDING;
         let (next, archive) = if local_open > 0 {
             (None, false)
+        } else if !pending {
+            (Some(hold.as_str()), false)
         } else if open_elsewhere {
             (Some(HOLD_OPEN_SIBLING), false)
         } else if !all_known {
             (Some(hold.as_str()), false)
         } else {
-            (None, pending && !archived)
+            (None, !archived)
         };
         sqlx::query(
             "UPDATE pull_requests SET archive_hold = ? WHERE pr_url = ? AND archive_hold = ?",
@@ -988,14 +996,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
-        // The candidate closes unmerged: nothing matches any more.
-        let after = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+        // The candidate closes unmerged: nothing matches any more. The merge
+        // neither archives locally nor reaches the remote (which would mark the
+        // issue Done and archive on it), now or on any later pass.
+        for _ in 0..2 {
+            let after = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+                .await
+                .unwrap();
+            assert!(after.merge_intents.is_empty());
+            assert_eq!(intents(&pool, ws).await, 0);
+            assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
+            assert!(pending_sync_urls(&pool).await.is_empty());
+        }
+        assert!(
+            held_workspaces(&pool).await.unwrap().is_empty(),
+            "no lookups needed"
+        );
+        // A linked open PR in the workspace is the one thing that releases it.
+        PullRequest::create_for_workspace(
+            &pool,
+            ws,
+            repos[1],
+            "main",
+            38,
+            &pr(38, MergeStatus::Open).url,
+        )
+        .await
+        .unwrap();
+        let released = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
             .await
             .unwrap();
-        assert!(after.merge_intents.is_empty());
-        assert_eq!(intents(&pool, ws).await, 0);
+        assert!(released.merge_intents.is_empty());
         assert_eq!(hold_of(&pool, 34).await, None);
-        assert_eq!(pending_sync_urls(&pool).await.len(), 1, "released for sync");
     }
 
     #[tokio::test]
