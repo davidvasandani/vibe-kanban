@@ -64,6 +64,12 @@ Remote outages defer remote events but do not block an eligible local merge.
 Open PRs still block PR-merge intent. Provenance is available from the local
 archive/provenance endpoint, MCP list_workspaces, and the workspace sidebar.
 
+## Pull requests opened outside VK
+
+The PR monitor discovers GitHub PRs across open, closed and merged states. To diagnose a missing attachment, check the base repository, the branch’s push destination, the exact head ref and the workspace creation time. A repository and head branch must identify one PR and one workspace. Archived workspaces with overlapping lifetimes can still make ownership ambiguous.
+
+A discovered merge and its pending archive decision are durable in SQLite. The monitor can send the observed PR state while sibling discovery is incomplete and defer issue completion. When retrying remote sync, acknowledge the exact row version sent so a concurrent status change or workspace relink remains pending.
+
 ## Contributed by
 
 - `vk/e464-issue-and-worksp`
@@ -71,3 +77,5 @@ archive/provenance endpoint, MCP list_workspaces, and the workspace sidebar.
 - `VAS-892` (`vk/1e1c-don-t-auto-archi`)
 
 - VAS-910 (`vk/e8d6-wake-ups-an-auto`)
+
+- `vk/65aa-sync-workspace-a`
