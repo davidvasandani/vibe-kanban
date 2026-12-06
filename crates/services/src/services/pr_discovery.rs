@@ -91,7 +91,9 @@ pub fn select_candidate(
         let Some(created_at) = candidate.created_at else {
             continue;
         };
-        if created_at < workspace_created_at {
+        // A PR already tracked here stays visible whenever it was opened
+        // (it was linked on purpose), so a reopen is never missed.
+        if created_at < workspace_created_at && !known_urls.contains(&pr.url) {
             continue;
         }
         let in_lookup_repo = parse_github_repo(&pr.url).is_some_and(|r| {
@@ -440,14 +442,31 @@ fn github_push_remote(
             (name, found)
         }),
     };
-    let Some((name, found)) = found else {
+    let Some((_, found)) = found else {
         return Ok(None);
     };
-    // The remote a mirror falls back to may have push URLs of its own.
-    Ok(Some(match explicit_push_repo(path, &name)? {
-        Some(pushed) => pushed,
-        None => found,
-    }))
+    // The fallback stands for every remote that fetches from this repository,
+    // and any of them may be the one pushed to, each perhaps with push URLs of
+    // its own: the head repository is known only when they all agree.
+    let mut destinations: Vec<git::GitRemote> = Vec::new();
+    for remote in remotes {
+        let Some(fetch) = parse_github_repo(&remote.url) else {
+            continue;
+        };
+        if !(fetch.owner.eq_ignore_ascii_case(&found.1.owner)
+            && fetch.repo.eq_ignore_ascii_case(&found.1.repo))
+        {
+            continue;
+        }
+        match explicit_push_repo(path, &remote.name)? {
+            Some((url, _)) => destinations.push(git::GitRemote {
+                name: remote.name.clone(),
+                url,
+            }),
+            None => destinations.push(remote.clone()),
+        }
+    }
+    Ok(Some(single_github_remote(&destinations)?.unwrap_or(found)))
 }
 
 /// The single GitHub repository that `remote.<name>.pushurl` URLs name:
@@ -578,6 +597,22 @@ mod tests {
                 assert!(matches!(sel, Selection::Ambiguous { count: 2, .. }));
             }
         }
+    }
+
+    #[test]
+    fn a_tracked_pr_is_seen_even_when_it_predates_the_workspace() {
+        let mut old = cand(1, MergeStatus::Open);
+        old.created_at = Some(ws_time() - chrono::Duration::days(1));
+        assert!(matches!(select(vec![old.clone()], &[]), Selection::None));
+        assert!(matches!(
+            select(vec![old.clone()], &[old.pr.url.as_str()]),
+            Selection::Tracked(_)
+        ));
+        // Ambiguity still counts only PRs that could be the workspace's.
+        assert!(matches!(
+            select(vec![old.clone(), cand(2, MergeStatus::Open)], &[]),
+            Selection::Attach(_)
+        ));
     }
 
     #[test]
@@ -1067,6 +1102,42 @@ mod tests {
         assert_eq!(t.head_repo, "me/Repo");
         assert_eq!(t.identity.0, "org/repo<-me/repo");
         assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
+    }
+
+    #[test]
+    fn mirror_fallback_is_ambiguous_when_remotes_sharing_a_fetch_url_push_elsewhere() {
+        let dir = checkout(&[
+            ("origin", "/srv/shared/repositories/abc"),
+            ("fork-a", "https://github.com/Org/Repo.git"),
+            ("fork-b", "https://github.com/Org/Repo.git"),
+        ]);
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.fork-a.pushurl",
+                "git@github.com:alice/Repo.git",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.fork-b.pushurl",
+                "git@github.com:bob/Repo.git",
+            ],
+        );
+        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+        // Agreeing destinations are one repository again.
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.fork-b.pushurl",
+                "git@github.com:ALICE/Repo.git",
+            ],
+        );
+        assert_eq!(target_of(&dir).head_repo, "alice/Repo");
     }
 
     #[test]
