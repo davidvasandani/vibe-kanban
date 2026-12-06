@@ -29,7 +29,7 @@ use crate::services::{
     github_credentials,
     pr_discovery::{
         DISCOVERY_BATCH, DISCOVERY_CONCURRENCY, DISCOVERY_INTERVAL, Resolution, ResolvedTarget,
-        Selection, due_for_discovery, resolve_target, select_candidate, unique_identities,
+        Selection, attachable, due_for_discovery, resolve_target, select_candidate,
     },
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
@@ -395,15 +395,11 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         })
         .await
         .unwrap_or_else(|_| vec![Resolution::Indeterminate; eligible.len()]);
-        let keys: Vec<(String, String)> = resolved
+        let branches: Vec<&str> = eligible
             .iter()
-            .map(|r| match r {
-                Resolution::Target(t) => t.identity.clone(),
-                _ => (String::new(), String::new()),
-            })
+            .map(|repo| repo.workspace_branch.as_str())
             .collect();
-        let mut usable: HashSet<usize> = unique_identities(&keys).into_iter().collect();
-        usable.retain(|i| matches!(resolved[*i], Resolution::Target(_)));
+        let usable = attachable(&branches, &resolved);
         for (i, repo) in eligible.iter().enumerate() {
             if matches!(resolved[i], Resolution::Target(_)) && !usable.contains(&i) {
                 warn!(
@@ -581,6 +577,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                         RepoLookup::NoMatch
                     }
                 }
+                // Shared branch identity is strictly read-only: the tracked-PR
+                // poll owns an already-linked row, and a linked PR needs no
+                // sibling answer.
+                Selection::Tracked(_) if !may_attach => RepoLookup::NoMatch,
                 Selection::Tracked(candidate) => RepoLookup::Tracked(discovered(candidate)),
                 Selection::None => RepoLookup::NoMatch,
                 // Ownership is uncertain, so nothing attaches. Only an open
@@ -616,6 +616,14 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
     // Rows are acknowledged only if unchanged since this read.
     let read_at = Utc::now();
+    // Read before the rows: a hold only ever clears, so a stale entry merely
+    // keeps the safe flag. A merge confirmed beside an unlinked open PR is recorded on the remote
+    // without re-evaluating its issue, which that open PR keeps unfinished.
+    let open_sibling: HashSet<String> = PullRequest::open_sibling_urls(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut pending = match PullRequest::get_pending_sync(pool).await {
         Ok(prs) => prs,
         Err(e) => {
@@ -632,13 +640,6 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
 
     // Stable sort: merged rows last.
     pending.sort_by_key(|pr| matches!(pr.pr_status, MergeStatus::Merged));
-    // A merge confirmed beside an unlinked open PR is recorded on the remote
-    // without re-evaluating its issue, which that open PR keeps unfinished.
-    let open_sibling: HashSet<String> = PullRequest::open_sibling_urls(pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
     let mut deferred_workspaces: HashSet<uuid::Uuid> = HashSet::new();
 
     for pr in &pending {

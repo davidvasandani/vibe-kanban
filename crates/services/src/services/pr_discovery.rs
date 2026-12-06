@@ -125,6 +125,30 @@ pub fn unique_identities<K: Hash + Eq>(keys: &[K]) -> Vec<usize> {
         .collect()
 }
 
+/// Indices of repos that may attach a PR: a resolved target whose identity no
+/// other repo shares, and whose branch name no unreadable repo might share.
+/// `branches[i]` is repo `i`'s workspace branch.
+pub fn attachable(branches: &[&str], resolved: &[Resolution]) -> HashSet<usize> {
+    let keys: Vec<(String, String)> = resolved
+        .iter()
+        .map(|r| match r {
+            Resolution::Target(t) => t.identity.clone(),
+            _ => (String::new(), String::new()),
+        })
+        .collect();
+    let unreadable: HashSet<&str> = branches
+        .iter()
+        .zip(resolved)
+        .filter(|(_, r)| matches!(r, Resolution::Indeterminate))
+        .map(|(branch, _)| *branch)
+        .collect();
+    unique_identities(&keys)
+        .into_iter()
+        .filter(|i| matches!(resolved[*i], Resolution::Target(_)))
+        .filter(|i| !unreadable.contains(branches[*i]))
+        .collect()
+}
+
 /// Keys due for a lookup: never checked, or last checked at least `interval`
 /// ago. Never-checked first, then least recently checked; at most `batch`.
 /// Ties keep input order, so every key is eventually reached.
@@ -573,6 +597,23 @@ mod tests {
 
     fn resolve(dir: &tempfile::TempDir) -> Resolution {
         resolve_target(&GitService::new(), dir.path(), "main", "feat")
+    }
+
+    #[test]
+    fn unreadable_repo_on_the_same_branch_blocks_attachment() {
+        let target = |repo: &str| {
+            Resolution::Target(ResolvedTarget {
+                lookup_url: String::new(),
+                head_repo: repo.into(),
+                identity: (format!("{repo}<-{repo}"), "feat".into()),
+            })
+        };
+        let resolved = [target("o/a"), Resolution::Indeterminate, target("o/b")];
+        let branches = ["feat", "feat", "other"];
+        let ok = attachable(&branches, &resolved);
+        assert!(!ok.contains(&0), "may share the unreadable repo's branch");
+        assert!(ok.contains(&2));
+        assert!(attachable(&["feat"], &[target("o/a")]).contains(&0));
     }
 
     #[test]

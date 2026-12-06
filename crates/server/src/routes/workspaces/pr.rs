@@ -451,7 +451,7 @@ pub async fn create_pr(
             }
 
             // The monitor registers the row on the remote.
-            register_with_monitor(&deployment, workspace.id).await;
+            register_with_monitor(&deployment, workspace.id, true).await;
 
             // Auto-open PR in browser
             if let Err(e) = utils::browser::open_browser(&pr_info.url).await {
@@ -620,7 +620,7 @@ pub async fn attach_existing_pr(
         }
 
         // The monitor registers the row on the remote.
-        register_with_monitor(&deployment, workspace.id).await;
+        register_with_monitor(&deployment, workspace.id, true).await;
 
         // If PR is merged, archive workspace
         if matches!(pr_info.status, MergeStatus::Merged) {
@@ -1485,12 +1485,18 @@ pub fn router() -> Router<DeploymentImpl> {
 
 /// Make the workspace's PR rows pending as first registrations and wake the
 /// monitor, which owns every outbound PR write.
-pub(super) async fn register_with_monitor(deployment: &DeploymentImpl, workspace_id: Uuid) {
+pub(super) async fn register_with_monitor(
+    deployment: &DeploymentImpl,
+    workspace_id: Uuid,
+    notify: bool,
+) {
     if let Err(e) = PullRequest::reset_sync_for_workspace(&deployment.db().pool, workspace_id).await
     {
         tracing::error!("Failed to queue PR sync for workspace {workspace_id}: {e}");
     }
-    deployment.trigger_pr_sync();
+    if notify {
+        deployment.trigger_pr_sync();
+    }
 }
 
 #[cfg(test)]
