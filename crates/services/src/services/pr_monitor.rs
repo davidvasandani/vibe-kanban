@@ -442,7 +442,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         if report.inserted > 0 {
             info!(%workspace_id, count = report.inserted, "Tracked externally opened PRs");
         }
-        for intent in report.merge_intents {
+        if let Some(intent) = report.merge_intents.first() {
             self.archive_after_merge(workspace_id, intent.pr_number)
                 .await;
         }
