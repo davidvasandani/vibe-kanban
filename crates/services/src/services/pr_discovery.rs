@@ -333,32 +333,33 @@ fn github_remote(
     // remote the name starts with is still the one it names.
     // A local branch of that name (`release/main` beside a remote `release`)
     // is not a remote-tracking name: it follows its tracking configuration.
-    let named = git
-        .get_remote_from_branch_name(path, branch)
-        .ok()
-        .or_else(|| {
-            let local = std::process::Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(["rev-parse", "--verify", "--quiet"])
-                .arg(format!("refs/heads/{branch}"))
-                .output()
-                .ok()?;
-            // Remote names may contain a slash (`team/upstream`).
-            (!local.status.success())
-                .then(|| {
-                    remotes
-                        .iter()
-                        .filter(|r| {
-                            branch
-                                .strip_prefix(r.name.as_str())
-                                .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                        .max_by_key(|r| r.name.len())
-                        .cloned()
-                })
-                .flatten()
-        });
+    let named = if let Ok(remote) = git.get_remote_from_branch_name(path, branch) {
+        Some(remote)
+    } else {
+        let local = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"))
+            .output()
+            .map_err(|_| ())?;
+        match local.status.code() {
+            Some(0) => None,
+            Some(1) => {
+                let mut matching = remotes.iter().filter(|remote| {
+                    branch
+                        .strip_prefix(remote.name.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                });
+                let first = matching.next().cloned();
+                if matching.next().is_some() {
+                    return Err(());
+                }
+                first
+            }
+            _ => return Err(()),
+        }
+    };
     if let Some(remote) = named {
         if let Some(repo) = parse_github_repo(&remote.url) {
             return Ok(Some((remote.url, repo)));
@@ -366,6 +367,7 @@ fn github_remote(
         if is_hosted_url(&remote.url) {
             return Ok(None);
         }
+        return single_github_remote(remotes);
     }
     if let Some(name) = tracking_or_default_remote(path, branch, remotes)?
         && let Some(remote) = remotes.iter().find(|r| r.name == name)
