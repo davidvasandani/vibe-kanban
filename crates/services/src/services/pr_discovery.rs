@@ -232,11 +232,28 @@ fn github_remote(
     }
     if let Some(name) = tracking_or_default_remote(path, branch, remotes)?
         && let Some(remote) = remotes.iter().find(|r| r.name == name)
-        && let Some(repo) = parse_github_repo(&remote.url)
     {
-        return Ok(Some((remote.url.clone(), repo)));
+        if let Some(repo) = parse_github_repo(&remote.url) {
+            return Ok(Some((remote.url.clone(), repo)));
+        }
+        // The base lives on another host (GitLab, GHE): it is not a GitHub
+        // base, and an unrelated GitHub remote must not stand in for it. Only
+        // a local-path remote (a mirror) falls through to the GitHub remote.
+        if is_hosted_url(&remote.url) {
+            return Ok(None);
+        }
     }
     single_github_remote(remotes)
+}
+
+/// Whether `url` points at a remote host (`scheme://` or scp-like
+/// `user@host:path`), as opposed to a local path.
+fn is_hosted_url(url: &str) -> bool {
+    if let Some((scheme, _)) = url.split_once("://") {
+        return scheme != "file";
+    }
+    url.split_once(':')
+        .is_some_and(|(host, _)| host.contains('@') && !host.contains('/'))
 }
 
 /// One value of `git config --get`: `Ok(None)` when unset, `Err` when git
@@ -750,5 +767,18 @@ mod tests {
                 open: true
             }
         ));
+    }
+
+    #[test]
+    fn hosted_non_github_base_is_not_replaced_by_a_github_push_remote() {
+        let dir = checkout(&[
+            ("origin", "https://gitlab.com/o/r.git"),
+            ("fork", "https://github.com/me/Repo.git"),
+        ]);
+        git_in(dir.path(), &["config", "branch.feat.pushRemote", "fork"]);
+        assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+        assert!(is_hosted_url("git@gitlab.com:o/r.git"));
+        assert!(!is_hosted_url("/srv/shared/repositories/abc"));
+        assert!(!is_hosted_url("file:///srv/x"));
     }
 }

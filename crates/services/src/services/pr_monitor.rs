@@ -646,6 +646,8 @@ async fn sync_pending_rows(
     client: &RemoteClient,
     held_workspaces: &HashSet<uuid::Uuid>,
 ) {
+    // Rows are acknowledged only if unchanged since this read.
+    let read_at = Utc::now();
     let mut pending = match PullRequest::get_pending_sync(pool).await {
         Ok(prs) => prs,
         Err(e) => {
@@ -756,7 +758,7 @@ async fn sync_pending_rows(
         }
 
         if settled {
-            if let Err(e) = PullRequest::mark_synced(pool, &pr.id).await {
+            if let Err(e) = PullRequest::mark_synced_by_url(pool, &pr.pr_url, read_at).await {
                 error!("Failed to mark PR #{} as synced: {}", pr.pr_number, e);
             }
         } else if !is_merged && let Some(id) = pr.workspace_id {

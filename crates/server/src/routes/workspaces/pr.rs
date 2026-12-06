@@ -644,7 +644,9 @@ pub async fn attach_existing_pr(
                 url: pr_info.url.clone(),
                 number: pr_info.number as i32,
                 status: pr_status,
-                merged_at: None,
+                merged_at: matches!(pr_info.status, MergeStatus::Merged)
+                    .then_some(pr_info.merged_at)
+                    .flatten(),
                 merge_commit_sha: pr_info.merge_commit_sha.clone(),
                 target_branch_name: workspace_repo.target_branch.clone(),
                 local_workspace_id: workspace.id,
