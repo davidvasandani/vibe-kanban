@@ -365,7 +365,7 @@ pub fn resolve_target(
                 lookup_url,
             })
         }
-        (Ok(None), Ok(None)) => Resolution::Unsupported,
+        (Ok(None), _) => Resolution::Unsupported,
         _ => Resolution::Indeterminate,
     }
 }
