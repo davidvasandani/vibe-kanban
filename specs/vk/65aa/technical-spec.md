@@ -1,0 +1,3 @@
+# Discover externally opened pull requests
+
+The merge monitor must enumerate eligible workspace repositories even when there is no local PR. Resolve the workspace head against GitHub across open, merged and closed states. Require a unique repository and exact head match on both sides before attaching a PR. Skip incomplete, ambiguous and unrelated results. Persist discoveries idempotently and let the existing lifecycle handler process the provider state, including merges predating discovery. Discover all workspace repositories before evaluating archive eligibility. Verify with regression cases for external creation, immediate merge, retries, closed PRs, multiple open PRs and unrelated repositories or branches.
