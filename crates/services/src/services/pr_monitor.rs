@@ -28,8 +28,9 @@ use crate::services::{
     container::ContainerService,
     github_credentials,
     pr_discovery::{
-        DISCOVERY_BATCH, DISCOVERY_CONCURRENCY, DISCOVERY_INTERVAL, Resolution, ResolvedTarget,
-        Selection, attachable, due_for_discovery, resolve_target, select_candidate,
+        DISCOVERY_BATCH, DISCOVERY_CONCURRENCY, DISCOVERY_INTERVAL, DISCOVERY_LOOKUP_TIMEOUT,
+        Resolution, ResolvedTarget, Selection, attachable, due_for_discovery, resolve_target,
+        select_candidate,
     },
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
@@ -452,18 +453,25 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 });
             }
         }
-        // The lookups ran for the branch read at the start of the tick. A
-        // workspace renamed since may now share that name with another, so
-        // nothing from this lookup may be recorded.
-        let branch_now: Option<String> =
-            sqlx::query_scalar("SELECT branch FROM workspaces WHERE id = ?")
-                .bind(workspace_id)
-                .fetch_optional(&self.db.pool)
-                .await?;
-        if mine
-            .iter()
-            .any(|&i| branch_now.as_deref() != Some(eligible[i].workspace_branch.as_str()))
-        {
+        // The lookups ran for the branches read at the start of the tick. If
+        // any branch of this workspace, or the set of workspaces on it, has
+        // changed since (a rename), nothing from this lookup may be recorded.
+        let current = pr_discovery::eligible_repos(&self.db.pool).await?;
+        let owners = |repos: &[EligibleRepo], branch: &str| -> Vec<uuid::Uuid> {
+            let mut ids: Vec<uuid::Uuid> = repos
+                .iter()
+                .filter(|r| r.workspace_branch == branch)
+                .map(|r| r.workspace_id)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        if mine.iter().any(|&i| {
+            let branch = eligible[i].workspace_branch.as_str();
+            !owners(&current, branch).contains(&workspace_id)
+                || owners(&current, branch) != owners(eligible, branch)
+        }) {
             self.discovery_checked.lock().unwrap().remove(&workspace_id);
             return Ok(());
         }
@@ -525,7 +533,17 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         target: &ResolvedTarget,
         may_attach: bool,
     ) -> RepoLookup {
-        match self.lookup_repo(git, repo, target, may_attach).await {
+        let lookup = tokio::time::timeout(
+            DISCOVERY_LOOKUP_TIMEOUT,
+            self.lookup_repo(git, repo, target, may_attach),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(PrMonitorError::GitHostError(GitHostError::Repository(
+                "PR lookup timed out".into(),
+            )))
+        });
+        match lookup {
             Ok(lookup) => lookup,
             Err(PrMonitorError::GitHostError(GitHostError::UnsupportedProvider)) => {
                 RepoLookup::Unsupported

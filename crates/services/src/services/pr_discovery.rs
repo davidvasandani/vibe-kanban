@@ -22,6 +22,8 @@ pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub const DISCOVERY_BATCH: usize = 8;
 /// Provider lookups in flight at once for one workspace.
 pub const DISCOVERY_CONCURRENCY: usize = 4;
+/// A hung provider CLI must not stall discovery for every other workspace.
+pub const DISCOVERY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone)]
 pub enum Selection {
