@@ -85,6 +85,16 @@ fn status_str(status: &MergeStatus) -> &'static str {
     }
 }
 
+/// A merge found by discovery starts held; the same transaction then decides it.
+fn initial_hold(status: &MergeStatus) -> Option<&'static str> {
+    matches!(status, MergeStatus::Merged).then_some(HOLD_PENDING)
+}
+
+/// Waiting for a complete discovery; may still trigger archival.
+const HOLD_PENDING: &str = "pending";
+/// An open PR for the branch is not linked here; never triggers archival.
+const HOLD_OPEN_SIBLING: &str = "open_sibling";
+
 /// Insert a discovered PR with its real status in one statement. An existing
 /// row is never rewritten or re-parented.
 pub async fn insert_discovered(
@@ -95,8 +105,8 @@ pub async fn insert_discovered(
 ) -> Result<InsertOutcome, sqlx::Error> {
     let now = Utc::now();
     let result = sqlx::query(
-        "INSERT INTO pull_requests (id, workspace_id, repo_id, pr_url, pr_number, pr_status, target_branch_name, merged_at, merge_commit_sha, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO pull_requests (id, workspace_id, repo_id, pr_url, pr_number, pr_status, target_branch_name, merged_at, merge_commit_sha, created_at, archive_hold)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(pr_url) DO NOTHING",
     )
     .bind(Uuid::new_v4().to_string())
@@ -109,6 +119,7 @@ pub async fn insert_discovered(
     .bind(pr.merged_at)
     .bind(&pr.merge_commit_sha)
     .bind(now)
+    .bind(initial_hold(&pr.status))
     .execute(&mut *conn)
     .await?;
     let row = sqlx::query_as::<_, PullRequest>("SELECT * FROM pull_requests WHERE pr_url = ?")
@@ -128,9 +139,12 @@ pub async fn insert_discovered(
 /// What the provider lookup said about one repository of a workspace.
 #[derive(Debug, Clone)]
 pub enum RepoLookup {
-    /// The lookup failed, was ambiguous, or was not made. The repo may hold a
-    /// PR we cannot see, so it blocks recording a merge.
+    /// The lookup failed or was not made. The repo may hold a PR we cannot see,
+    /// so a merge stays held and the lookup is retried.
     Unknown,
+    /// Looked up; an open PR matches the branch but cannot be attached (several
+    /// candidates). It is a confirmed sibling, not a failed lookup.
+    OpenSibling,
     /// The repo is outside discovery's scope (no GitHub remote, another
     /// provider). It can never hold a discoverable PR, so it does not block.
     Unsupported,
@@ -150,7 +164,36 @@ pub struct RepoDiscovery {
     pub lookup: RepoLookup,
 }
 
-/// A merged PR that was newly recorded and left the workspace without open PRs.
+/// Move a locally closed, tracked row to the provider's open or merged state.
+/// A merge is held, to be decided in the caller's transaction. Returns whether
+/// this call changed the row, so a repeat is a no-op. Other local states are
+/// owned by the tracked-PR poll and are never rewritten here.
+async fn refresh_closed(
+    conn: &mut SqliteConnection,
+    workspace_id: Uuid,
+    repo_id: Uuid,
+    pr: &DiscoveredPr,
+) -> Result<bool, sqlx::Error> {
+    let merged_at =
+        matches!(pr.status, MergeStatus::Merged).then(|| pr.merged_at.unwrap_or_else(Utc::now));
+    let result = sqlx::query(
+        "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?, archive_hold = ?
+         WHERE pr_url = ? AND workspace_id = ? AND repo_id = ? AND pr_status = 'closed'",
+    )
+    .bind(status_str(&pr.status))
+    .bind(merged_at)
+    .bind(&pr.merge_commit_sha)
+    .bind(Utc::now())
+    .bind(initial_hold(&pr.status))
+    .bind(&pr.url)
+    .bind(workspace_id)
+    .bind(repo_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// A merge whose hold was cleared into an archive intent by this call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeIntent {
     pub pr_number: i64,
@@ -163,121 +206,149 @@ pub struct ApplyReport {
     /// Locally closed rows moved back to open or on to merged.
     pub refreshed: usize,
     pub merge_intents: Vec<MergeIntent>,
-    /// An open PR for this workspace's branch exists but is owned elsewhere:
-    /// no archive intent is recorded and the workspace is not clear to archive.
-    pub blocked: bool,
 }
 
-/// Move a locally closed, tracked row to the provider's open or merged state.
-/// Returns whether this call changed the row, so a repeat is a no-op. Other
-/// local states are owned by the tracked-PR poll and are never rewritten here.
-async fn refresh_closed(
-    conn: &mut SqliteConnection,
-    workspace_id: Uuid,
-    repo_id: Uuid,
-    pr: &DiscoveredPr,
-) -> Result<bool, sqlx::Error> {
-    let merged_at =
-        matches!(pr.status, MergeStatus::Merged).then(|| pr.merged_at.unwrap_or_else(Utc::now));
-    let result = sqlx::query(
-        "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?
-         WHERE pr_url = ? AND workspace_id = ? AND repo_id = ? AND pr_status = 'closed'",
+/// Workspaces with a merge that still waits on discovery.
+pub async fn held_workspaces(pool: &SqlitePool) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT workspace_id FROM pull_requests
+         WHERE pr_status = 'merged' AND archive_hold IS NOT NULL AND workspace_id IS NOT NULL",
     )
-    .bind(status_str(&pr.status))
-    .bind(merged_at)
-    .bind(&pr.merge_commit_sha)
-    .bind(Utc::now())
-    .bind(&pr.url)
-    .bind(workspace_id)
-    .bind(repo_id)
-    .execute(&mut *conn)
-    .await?;
-    Ok(result.rows_affected() == 1)
+    .fetch_all(pool)
+    .await
 }
 
-/// Record every attachable PR of one workspace and, when a newly recorded merge
-/// leaves no open PR, its archive intent, in a single transaction.
+/// URLs of the workspace's held merges. Read before the provider is queried:
+/// only a merge held before the lookups started may be decided by them.
+pub async fn held_urls(pool: &SqlitePool, workspace_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT pr_url FROM pull_requests
+         WHERE workspace_id = ? AND pr_status = 'merged' AND archive_hold IS NOT NULL",
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Record every attachable PR of one workspace and settle its held merges, in a
+/// single transaction.
 ///
-/// Open and closed PRs are recorded first. A merged PR is recorded only when
-/// every repo of the workspace was looked up (or is outside discovery's scope),
-/// because an unknown repo may hold an open PR that must keep the workspace
-/// active; it is rediscovered later. A tracked row that is closed locally
-/// follows its PR when the provider reports it open or merged.
+/// A discovered merge is recorded held. A held merge in `held_before` (or
+/// recorded by this call) is decided from this call's lookups:
+/// * another PR of the workspace is open: released, never archives;
+/// * an open PR is confirmed but not linked: `open_sibling`, never archives,
+///   still held from the remote;
+/// * a lookup is unknown: stays held, retried by the next call;
+/// * otherwise: released and, for a `pending` merge, its archive intent is
+///   written in this transaction (so a crash leaves either the hold or the
+///   intent, never neither).
+///
+/// A tracked row that is closed locally follows its PR when the provider
+/// reports it open or merged.
 pub async fn apply_discoveries(
     pool: &SqlitePool,
     workspace_id: Uuid,
     items: &[RepoDiscovery],
+    held_before: &[String],
 ) -> Result<ApplyReport, sqlx::Error> {
     let all_known = all_known(items);
+    let mut open_elsewhere = items
+        .iter()
+        .any(|item| matches!(item.lookup, RepoLookup::OpenSibling));
     let mut report = ApplyReport::default();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let mut merged_inserted: Vec<(DiscoveredPr, DateTime<Utc>)> = Vec::new();
+    let mut decidable: Vec<&str> = held_before.iter().map(String::as_str).collect();
 
-    for merged_pass in [false, true] {
-        for item in items {
-            let (RepoLookup::Attach(pr) | RepoLookup::Tracked(pr)) = &item.lookup else {
-                continue;
-            };
-            let is_merged = matches!(pr.status, MergeStatus::Merged);
-            if is_merged != merged_pass || (is_merged && !all_known) {
-                continue;
-            }
-            if matches!(pr.status, MergeStatus::Unknown) {
-                continue;
-            }
-            let changed = if matches!(item.lookup, RepoLookup::Tracked(_)) {
-                if matches!(pr.status, MergeStatus::Closed) {
-                    false
-                } else if refresh_closed(&mut tx, workspace_id, item.repo_id, pr).await? {
-                    report.refreshed += 1;
-                    true
-                } else {
-                    false
-                }
+    for item in items {
+        let (RepoLookup::Attach(pr) | RepoLookup::Tracked(pr)) = &item.lookup else {
+            continue;
+        };
+        if matches!(pr.status, MergeStatus::Unknown) {
+            continue;
+        }
+        let changed = if matches!(item.lookup, RepoLookup::Tracked(_)) {
+            if matches!(pr.status, MergeStatus::Closed) {
+                false
+            } else if refresh_closed(&mut tx, workspace_id, item.repo_id, pr).await? {
+                report.refreshed += 1;
+                true
             } else {
-                let outcome = insert_discovered(&mut tx, workspace_id, item.repo_id, pr).await?;
-                match outcome {
-                    InsertOutcome::Inserted(_) => {
-                        report.inserted += 1;
-                        true
-                    }
-                    // An open PR another workspace owns is not attached (one
-                    // owner), but it is still a live PR for this branch.
-                    InsertOutcome::OwnedElsewhere if matches!(pr.status, MergeStatus::Open) => {
-                        report.blocked = true;
-                        false
-                    }
-                    _ => false,
-                }
-            };
-            if changed && is_merged {
-                merged_inserted.push((pr.clone(), pr.merged_at.unwrap_or_else(Utc::now)));
+                false
             }
+        } else {
+            match insert_discovered(&mut tx, workspace_id, item.repo_id, pr).await? {
+                InsertOutcome::Inserted(_) => {
+                    report.inserted += 1;
+                    true
+                }
+                // An open PR another workspace owns is not attached (one
+                // owner), but it is still a live PR for this branch.
+                InsertOutcome::OwnedElsewhere if matches!(pr.status, MergeStatus::Open) => {
+                    open_elsewhere = true;
+                    false
+                }
+                _ => false,
+            }
+        };
+        if changed && matches!(pr.status, MergeStatus::Merged) {
+            decidable.push(&pr.url);
         }
     }
 
-    if !merged_inserted.is_empty() && !report.blocked {
-        let open: i64 = sqlx::query_scalar(
-            "SELECT COUNT(1) FROM pull_requests WHERE workspace_id = ? AND pr_status = 'open'",
-        )
+    let local_open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1) FROM pull_requests WHERE workspace_id = ? AND pr_status = 'open'",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let archived: bool = sqlx::query_scalar("SELECT archived FROM workspaces WHERE id = ?")
         .bind(workspace_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(true);
+    let held: Vec<(String, i64, Option<DateTime<Utc>>, String)> = sqlx::query_as(
+        "SELECT pr_url, pr_number, merged_at, archive_hold FROM pull_requests
+         WHERE workspace_id = ? AND pr_status = 'merged' AND archive_hold IS NOT NULL
+         ORDER BY merged_at",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (url, number, merged_at, hold) in held {
+        if !decidable.contains(&url.as_str()) {
+            continue;
+        }
+        let pending = hold == HOLD_PENDING;
+        let (next, archive) = if local_open > 0 {
+            (None, false)
+        } else if open_elsewhere {
+            (Some(HOLD_OPEN_SIBLING), false)
+        } else if !all_known {
+            (Some(hold.as_str()), false)
+        } else {
+            (None, pending && !archived)
+        };
+        sqlx::query(
+            "UPDATE pull_requests SET archive_hold = ? WHERE pr_url = ? AND archive_hold = ?",
+        )
+        .bind(next)
+        .bind(&url)
+        .bind(&hold)
+        .execute(&mut *tx)
         .await?;
-        if open == 0 {
-            for (pr, at) in merged_inserted {
-                Workspace::record_archive_intent_in(
-                    &mut tx,
-                    workspace_id,
-                    &format!("pr:{}", pr.url),
-                    "pr_merged",
-                    at,
-                )
-                .await?;
-                report.merge_intents.push(MergeIntent {
-                    pr_number: pr.number,
-                    pr_url: pr.url,
-                });
-            }
+        if archive {
+            Workspace::record_archive_intent_in(
+                &mut tx,
+                workspace_id,
+                &format!("pr:{url}"),
+                "pr_merged",
+                merged_at.unwrap_or_else(Utc::now),
+            )
+            .await?;
+            report.merge_intents.push(MergeIntent {
+                pr_number: number,
+                pr_url: url,
+            });
         }
     }
     tx.commit().await?;
@@ -287,6 +358,16 @@ pub async fn apply_discoveries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One monitor pass: snapshot the holds, then apply the lookups.
+    async fn apply(
+        pool: &SqlitePool,
+        ws: Uuid,
+        items: &[RepoDiscovery],
+    ) -> Result<ApplyReport, sqlx::Error> {
+        let held = held_urls(pool, ws).await?;
+        apply_discoveries(pool, ws, items, &held).await
+    }
 
     async fn pool() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -359,7 +440,7 @@ mod tests {
     async fn open_pr_is_recorded_pending_sync_and_open() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        let report = apply_discoveries(&pool, ws, &[attach(repos[0], pr(1, MergeStatus::Open))])
+        let report = apply(&pool, ws, &[attach(repos[0], pr(1, MergeStatus::Open))])
             .await
             .unwrap();
         assert_eq!(report.inserted, 1);
@@ -374,9 +455,9 @@ mod tests {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
         let items = [attach(repos[0], pr(2, MergeStatus::Merged))];
-        let first = apply_discoveries(&pool, ws, &items).await.unwrap();
+        let first = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(first.merge_intents.len(), 1);
-        let second = apply_discoveries(&pool, ws, &items).await.unwrap();
+        let second = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(second.inserted, 0);
         assert!(second.merge_intents.is_empty());
         assert_eq!(intents(&pool, ws).await, 1);
@@ -390,43 +471,18 @@ mod tests {
     async fn closed_pr_has_no_intent() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        let report = apply_discoveries(&pool, ws, &[attach(repos[0], pr(3, MergeStatus::Closed))])
+        let report = apply(&pool, ws, &[attach(repos[0], pr(3, MergeStatus::Closed))])
             .await
             .unwrap();
         assert_eq!(report.inserted, 1);
         assert_eq!(intents(&pool, ws).await, 0);
-    }
-
-    #[tokio::test]
-    async fn merged_waits_for_unknown_sibling_then_attaches() {
-        let pool = pool().await;
-        let (ws, repos) = workspace_with_repos(&pool, 2).await;
-        let failed = RepoDiscovery {
-            repo_id: repos[1],
-            lookup: RepoLookup::Unknown,
-        };
-        let merged = attach(repos[0], pr(4, MergeStatus::Merged));
-        let report = apply_discoveries(&pool, ws, &[merged.clone(), failed])
-            .await
-            .unwrap();
-        assert_eq!(report.inserted, 0);
-        assert_eq!(intents(&pool, ws).await, 0);
-        let healthy = RepoDiscovery {
-            repo_id: repos[1],
-            lookup: RepoLookup::NoMatch,
-        };
-        let report = apply_discoveries(&pool, ws, &[merged, healthy])
-            .await
-            .unwrap();
-        assert_eq!(report.inserted, 1);
-        assert_eq!(report.merge_intents.len(), 1);
     }
 
     #[tokio::test]
     async fn merged_with_sibling_open_pr_records_no_intent() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
-        let report = apply_discoveries(
+        let report = apply(
             &pool,
             ws,
             &[
@@ -446,10 +502,10 @@ mod tests {
         let pool = pool().await;
         let (ws_a, repos_a) = workspace_with_repos(&pool, 1).await;
         let (ws_b, repos_b) = workspace_with_repos(&pool, 1).await;
-        apply_discoveries(&pool, ws_a, &[attach(repos_a[0], pr(7, MergeStatus::Open))])
+        apply(&pool, ws_a, &[attach(repos_a[0], pr(7, MergeStatus::Open))])
             .await
             .unwrap();
-        let report = apply_discoveries(
+        let report = apply(
             &pool,
             ws_b,
             &[attach(repos_b[0], pr(7, MergeStatus::Merged))],
@@ -492,12 +548,12 @@ mod tests {
     async fn closed_discovered_pr_reopens_without_a_second_row() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        apply_discoveries(&pool, ws, &[attach(repos[0], pr(10, MergeStatus::Closed))])
+        apply(&pool, ws, &[attach(repos[0], pr(10, MergeStatus::Closed))])
             .await
             .unwrap();
         assert!(PullRequest::get_open(&pool).await.unwrap().is_empty());
         let items = [tracked(repos[0], pr(10, MergeStatus::Open))];
-        let report = apply_discoveries(&pool, ws, &items).await.unwrap();
+        let report = apply(&pool, ws, &items).await.unwrap();
         assert_eq!((report.inserted, report.refreshed), (0, 1));
         assert!(matches!(status_of(&pool, 10).await, MergeStatus::Open));
         assert_eq!(PullRequest::get_open(&pool).await.unwrap().len(), 1);
@@ -509,7 +565,7 @@ mod tests {
             1
         );
         // Repeating changes nothing.
-        let again = apply_discoveries(&pool, ws, &items).await.unwrap();
+        let again = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(again.refreshed, 0);
     }
 
@@ -517,11 +573,11 @@ mod tests {
     async fn closed_then_reopened_and_merged_between_ticks_archives_once() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        apply_discoveries(&pool, ws, &[attach(repos[0], pr(11, MergeStatus::Closed))])
+        apply(&pool, ws, &[attach(repos[0], pr(11, MergeStatus::Closed))])
             .await
             .unwrap();
         let items = [tracked(repos[0], pr(11, MergeStatus::Merged))];
-        let first = apply_discoveries(&pool, ws, &items).await.unwrap();
+        let first = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(first.refreshed, 1);
         assert_eq!(first.merge_intents.len(), 1);
         assert!(matches!(status_of(&pool, 11).await, MergeStatus::Merged));
@@ -530,7 +586,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(row.merged_at.is_some());
-        let second = apply_discoveries(&pool, ws, &items).await.unwrap();
+        let second = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(second.refreshed, 0);
         assert!(second.merge_intents.is_empty());
         assert_eq!(intents(&pool, ws).await, 1);
@@ -540,13 +596,12 @@ mod tests {
     async fn refresh_only_touches_closed_rows() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        apply_discoveries(&pool, ws, &[attach(repos[0], pr(12, MergeStatus::Open))])
+        apply(&pool, ws, &[attach(repos[0], pr(12, MergeStatus::Open))])
             .await
             .unwrap();
-        let report =
-            apply_discoveries(&pool, ws, &[tracked(repos[0], pr(12, MergeStatus::Merged))])
-                .await
-                .unwrap();
+        let report = apply(&pool, ws, &[tracked(repos[0], pr(12, MergeStatus::Merged))])
+            .await
+            .unwrap();
         assert_eq!(report.refreshed, 0);
         assert!(matches!(status_of(&pool, 12).await, MergeStatus::Open));
     }
@@ -555,7 +610,7 @@ mod tests {
     async fn merged_refresh_respects_sibling_open_and_unknown() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
-        apply_discoveries(
+        apply(
             &pool,
             ws,
             &[
@@ -566,7 +621,7 @@ mod tests {
         .await
         .unwrap();
         let merged = tracked(repos[0], pr(13, MergeStatus::Merged));
-        let report = apply_discoveries(
+        let report = apply(
             &pool,
             ws,
             &[merged.clone(), tracked(repos[1], pr(14, MergeStatus::Open))],
@@ -575,7 +630,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.refreshed, 1);
         assert!(report.merge_intents.is_empty(), "sibling PR is still open");
-        // An unknown sibling defers the merged refresh entirely.
+        // An unknown sibling holds the refreshed merge: no intent yet.
         let (ws2, repos2) = workspace_with_repos(&pool, 2).await;
         let closed = PullRequest::create_for_workspace(
             &pool,
@@ -590,7 +645,7 @@ mod tests {
         PullRequest::update_status(&pool, &closed.pr_url, &MergeStatus::Closed, None, None)
             .await
             .unwrap();
-        let report = apply_discoveries(
+        let report = apply(
             &pool,
             ws2,
             &[
@@ -600,31 +655,34 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report.refreshed, 0);
-        assert!(matches!(status_of(&pool, 20).await, MergeStatus::Closed));
+        assert_eq!(report.refreshed, 1);
+        assert!(report.merge_intents.is_empty());
+        assert!(matches!(status_of(&pool, 20).await, MergeStatus::Merged));
+        assert_eq!(hold_of(&pool, 20).await.as_deref(), Some("pending"));
     }
 
     #[tokio::test]
-    async fn unsupported_sibling_does_not_block_merged_but_unknown_does() {
+    async fn unsupported_sibling_does_not_hold_the_merge_but_unknown_does() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
         let merged = attach(repos[0], pr(15, MergeStatus::Merged));
-        let blocked = apply_discoveries(
+        let blocked = apply(
             &pool,
             ws,
             &[merged.clone(), lookup_only(repos[1], RepoLookup::Unknown)],
         )
         .await
         .unwrap();
-        assert_eq!(blocked.inserted, 0);
-        let report = apply_discoveries(
+        assert_eq!(blocked.inserted, 1);
+        assert!(blocked.merge_intents.is_empty());
+        let report = apply(
             &pool,
             ws,
             &[merged, lookup_only(repos[1], RepoLookup::Unsupported)],
         )
         .await
         .unwrap();
-        assert_eq!(report.inserted, 1);
+        assert_eq!(report.inserted, 0, "already recorded while held");
         assert_eq!(report.merge_intents.len(), 1);
     }
 
@@ -632,7 +690,7 @@ mod tests {
     async fn status_update_keeps_registration_marker_but_stays_pending() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        apply_discoveries(&pool, ws, &[attach(repos[0], pr(16, MergeStatus::Open))])
+        apply(&pool, ws, &[attach(repos[0], pr(16, MergeStatus::Open))])
             .await
             .unwrap();
         let row = PullRequest::find_by_workspace_id(&pool, ws)
@@ -704,7 +762,7 @@ mod tests {
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
         let mut release = pr(30, MergeStatus::Open);
         release.base_branch = "release".into();
-        apply_discoveries(&pool, ws, &[attach(repos[0], release)])
+        apply(&pool, ws, &[attach(repos[0], release)])
             .await
             .unwrap();
         let row = PullRequest::find_by_workspace_id(&pool, ws)
@@ -723,7 +781,7 @@ mod tests {
     async fn sibling_closing_without_merge_is_never_an_archive_trigger() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
-        let report = apply_discoveries(
+        let report = apply(
             &pool,
             ws,
             &[
@@ -743,7 +801,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let later = apply_discoveries(
+        let later = apply(
             &pool,
             ws,
             &[
@@ -775,7 +833,7 @@ mod tests {
     async fn direct_registration_marks_the_row_synced_by_url() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 1).await;
-        apply_discoveries(&pool, ws, &[attach(repos[0], pr(9, MergeStatus::Open))])
+        apply(&pool, ws, &[attach(repos[0], pr(9, MergeStatus::Open))])
             .await
             .unwrap();
         assert_eq!(PullRequest::get_pending_sync(&pool).await.unwrap().len(), 1);
@@ -797,19 +855,162 @@ mod tests {
         );
     }
 
+    async fn hold_of(pool: &SqlitePool, n: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT archive_hold FROM pull_requests WHERE pr_url = ?")
+            .bind(pr(n, MergeStatus::Open).url)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn pending_sync_urls(pool: &SqlitePool) -> Vec<String> {
+        PullRequest::get_pending_sync(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.pr_url)
+            .collect()
+    }
+
+    fn unknown(repo: Uuid) -> RepoDiscovery {
+        lookup_only(repo, RepoLookup::Unknown)
+    }
+
+    fn healthy(repo: Uuid) -> RepoDiscovery {
+        lookup_only(repo, RepoLookup::NoMatch)
+    }
+
+    fn open_sibling(repo: Uuid) -> RepoDiscovery {
+        lookup_only(repo, RepoLookup::OpenSibling)
+    }
+
+    /// A tracked open PR that the poll then sees merged.
+    async fn tracked_merge(pool: &SqlitePool, ws: Uuid, repo: Uuid, n: i64) {
+        let url = pr(n, MergeStatus::Open).url;
+        PullRequest::create_for_workspace(pool, ws, repo, "main", n, &url)
+            .await
+            .unwrap();
+        PullRequest::record_merge(pool, &url, Utc::now(), None)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn open_pr_owned_elsewhere_blocks_the_merge_intent() {
+    async fn tracked_merge_is_held_atomically_and_excluded_from_sync() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 1).await;
+        tracked_merge(&pool, ws, repos[0], 30).await;
+        assert_eq!(hold_of(&pool, 30).await.as_deref(), Some("pending"));
+        assert!(pending_sync_urls(&pool).await.is_empty());
+        // Recording the same merge again never resets or re-opens a decision.
+        let report = apply(&pool, ws, &[healthy(repos[0])]).await.unwrap();
+        assert_eq!(report.merge_intents.len(), 1);
+        PullRequest::record_merge(&pool, &pr(30, MergeStatus::Open).url, Utc::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(hold_of(&pool, 30).await, None);
+        assert_eq!(pending_sync_urls(&pool).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_beside_a_known_open_pr_never_holds_or_archives() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        PullRequest::create_for_workspace(
+            &pool,
+            ws,
+            repos[1],
+            "main",
+            31,
+            &pr(31, MergeStatus::Open).url,
+        )
+        .await
+        .unwrap();
+        tracked_merge(&pool, ws, repos[0], 32).await;
+        assert_eq!(hold_of(&pool, 32).await, None);
+        // The sibling closing without a merge later cannot archive on #32.
+        PullRequest::update_status(
+            &pool,
+            &pr(31, MergeStatus::Open).url,
+            &MergeStatus::Closed,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let report = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+            .await
+            .unwrap();
+        assert!(report.merge_intents.is_empty());
+        assert_eq!(intents(&pool, ws).await, 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_lookups_keep_the_hold_until_complete_then_decide_once() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        tracked_merge(&pool, ws, repos[0], 33).await;
+        for _ in 0..3 {
+            let report = apply(&pool, ws, &[healthy(repos[0]), unknown(repos[1])])
+                .await
+                .unwrap();
+            assert!(report.merge_intents.is_empty());
+            assert_eq!(hold_of(&pool, 33).await.as_deref(), Some("pending"));
+            assert!(pending_sync_urls(&pool).await.is_empty());
+        }
+        let done = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+            .await
+            .unwrap();
+        assert_eq!(done.merge_intents.len(), 1);
+        assert_eq!(hold_of(&pool, 33).await, None);
+        let again = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+            .await
+            .unwrap();
+        assert!(again.merge_intents.is_empty());
+        assert_eq!(intents(&pool, ws).await, 1);
+        assert_eq!(pending_sync_urls(&pool).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn confirmed_open_sibling_never_archives_even_after_an_unmerged_close() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        tracked_merge(&pool, ws, repos[0], 34).await;
+        // Open and unlinked (several candidates): distinct from a failed lookup.
+        let report = apply(&pool, ws, &[healthy(repos[0]), open_sibling(repos[1])])
+            .await
+            .unwrap();
+        assert!(report.merge_intents.is_empty());
+        assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
+        assert!(pending_sync_urls(&pool).await.is_empty());
+        // A failed lookup does not downgrade it back to retryable.
+        apply(&pool, ws, &[healthy(repos[0]), unknown(repos[1])])
+            .await
+            .unwrap();
+        assert_eq!(hold_of(&pool, 34).await.as_deref(), Some("open_sibling"));
+        // The candidate closes unmerged: nothing matches any more.
+        let after = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+            .await
+            .unwrap();
+        assert!(after.merge_intents.is_empty());
+        assert_eq!(intents(&pool, ws).await, 0);
+        assert_eq!(hold_of(&pool, 34).await, None);
+        assert_eq!(pending_sync_urls(&pool).await.len(), 1, "released for sync");
+    }
+
+    #[tokio::test]
+    async fn merge_found_beside_open_pr_owned_elsewhere_is_held_from_sync() {
         let pool = pool().await;
         let (other, other_repos) = workspace_with_repos(&pool, 1).await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
-        apply_discoveries(
+        apply(
             &pool,
             other,
             &[attach(other_repos[0], pr(20, MergeStatus::Open))],
         )
         .await
         .unwrap();
-        let report = apply_discoveries(
+        let report = apply(
             &pool,
             ws,
             &[
@@ -819,8 +1020,96 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(report.blocked);
         assert!(report.merge_intents.is_empty());
         assert_eq!(intents(&pool, ws).await, 0);
+        assert_eq!(hold_of(&pool, 21).await.as_deref(), Some("open_sibling"));
+        assert!(
+            !pending_sync_urls(&pool)
+                .await
+                .contains(&pr(21, MergeStatus::Open).url)
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_held_after_the_snapshot_waits_for_the_next_pass() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 1).await;
+        // The lookups began before the merge was recorded.
+        let snapshot = held_urls(&pool, ws).await.unwrap();
+        tracked_merge(&pool, ws, repos[0], 35).await;
+        let stale = apply_discoveries(&pool, ws, &[healthy(repos[0])], &snapshot)
+            .await
+            .unwrap();
+        assert!(stale.merge_intents.is_empty());
+        assert_eq!(hold_of(&pool, 35).await.as_deref(), Some("pending"));
+        let fresh = apply(&pool, ws, &[healthy(repos[0])]).await.unwrap();
+        assert_eq!(fresh.merge_intents.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn archived_workspace_clears_the_hold_without_an_intent() {
+        let pool = pool().await;
+        let (ws, repos) = workspace_with_repos(&pool, 1).await;
+        tracked_merge(&pool, ws, repos[0], 36).await;
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(ws)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(held_workspaces(&pool).await.unwrap(), vec![ws]);
+        let report = apply(&pool, ws, &[]).await.unwrap();
+        assert!(report.merge_intents.is_empty());
+        assert_eq!(hold_of(&pool, 36).await, None);
+        assert!(held_workspaces(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hold_and_intent_survive_a_restart_with_the_crash_window_covered() {
+        let file = std::env::temp_dir().join(format!("pr-hold-{}.sqlite", Uuid::new_v4()));
+        let file_for_cleanup = file.clone();
+        let connect = |file: std::path::PathBuf| async move {
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(file)
+                        .create_if_missing(true),
+                )
+                .await
+                .unwrap()
+        };
+        // Process 1: the poll records the merge; it dies before discovery runs.
+        let pool = connect(file.clone()).await;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        tracked_merge(&pool, ws, repos[0], 37).await;
+        pool.close().await;
+
+        // Process 2: hold is still there, so the merge is neither sent nor
+        // archived; a failed lookup keeps it that way.
+        let pool = connect(file.clone()).await;
+        assert!(pending_sync_urls(&pool).await.is_empty());
+        assert_eq!(held_workspaces(&pool).await.unwrap(), vec![ws]);
+        apply(&pool, ws, &[healthy(repos[0]), unknown(repos[1])])
+            .await
+            .unwrap();
+        assert_eq!(intents(&pool, ws).await, 0);
+        pool.close().await;
+
+        // Process 3: discovery completes. Hold and intent change in one
+        // transaction; the archive itself has not happened yet (crash window),
+        // and the durable intent is what the monitor loop retries.
+        let pool = connect(file.clone()).await;
+        let report = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+            .await
+            .unwrap();
+        assert_eq!(report.merge_intents.len(), 1);
+        assert_eq!(hold_of(&pool, 37).await, None);
+        assert_eq!(
+            Workspace::pending_archive_workspaces(&pool).await.unwrap(),
+            vec![ws]
+        );
+        assert!(held_workspaces(&pool).await.unwrap().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_file(&file_for_cleanup);
     }
 }

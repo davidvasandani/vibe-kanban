@@ -58,7 +58,7 @@ async fn apply_discoveries(pool: &SqlitePool, workspace: &Workspace, lookups: Ve
 Guarantees:
 - A `Failed` lookup never aborts siblings and is never an error to the caller (logged with workspace, repo, credential owner).
 - Merged PRs are attached only if no lookup of the workspace failed.
-- One transaction per workspace; `archive_workspace` is `Some` only when a merged row was newly inserted and the workspace has no open PR row.
+- One transaction per workspace (`apply_discoveries(pool, ws, items, held_before)`); a merge is recorded with `archive_hold`, and its intent is written only when the hold clears from `pending` (no open PR row, no confirmed open sibling, every repo known).
 - The caller then runs the shared post-intent tail (`archive_workspace_automatically` + `pr_merged` analytics).
 
 ## 5. Remote sync (`crates/services/src/services/remote_sync.rs`)
@@ -92,3 +92,11 @@ The sweep (`sync_pending_rows`) calls `mark_synced` for `Synced | NotApplicable`
 - A tracked merge is committed only after a fresh complete discovery of its workspace; otherwise it is retried next tick.
 - Archive stays merge-triggered only: a sibling closing without merge never archives (unchanged rule).
 
+
+## Round 4: durable merge hold
+- The tracked poll never waits on a provider: `record_merge` writes status and `archive_hold` in one statement. The separate discovery loop retries every workspace with a hold each tick, and decides holds of workspaces it cannot look up (archived, no worktree) from recorded state.
+- `RepoLookup::OpenSibling` (several candidates, one open) and an open PR owned by another workspace both confirm an open sibling: hold `open_sibling`, no archive now or after that PR closes unmerged. A failed lookup stays `Unknown` and never downgrades `open_sibling`.
+- A merge beside a known open PR of the same workspace gets no hold and never archives; the existing sync order covers it. When the sibling later merges, its own decision archives.
+- `open_sibling` clears (no intent) once a complete discovery finds no open sibling; the remote then applies its normal rules to the merge.
+- Restart: holds and intents are rows. Crash before the decision keeps `pending`; crash after commit keeps the intent, which the monitor loop retries.
+- Holds are decided only by lookups started after the hold existed (`held_urls` before provider reads).

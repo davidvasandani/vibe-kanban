@@ -130,6 +130,37 @@ impl PullRequest {
         Ok(())
     }
 
+    /// Record that a tracked PR merged, and its archive hold, in one statement.
+    /// With another open PR in the workspace the merge can never trigger
+    /// archival (no hold: the existing sync order covers a linked open PR).
+    /// Otherwise it is held `pending` until a complete discovery decides.
+    /// Dynamic SQL, so no offline query cache entry.
+    pub async fn record_merge(
+        pool: &SqlitePool,
+        pr_url: &str,
+        merged_at: DateTime<Utc>,
+        merge_commit_sha: Option<String>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE pull_requests
+             SET pr_status = 'merged', merged_at = ?, merge_commit_sha = ?, updated_at = ?,
+                 archive_hold = CASE
+                     WHEN workspace_id IS NULL
+                       OR EXISTS (SELECT 1 FROM pull_requests o
+                                  WHERE o.workspace_id = pull_requests.workspace_id
+                                    AND o.pr_status = 'open' AND o.id <> pull_requests.id)
+                     THEN NULL ELSE 'pending' END
+             WHERE pr_url = ? AND pr_status <> 'merged'",
+        )
+        .bind(merged_at)
+        .bind(merge_commit_sha)
+        .bind(Utc::now())
+        .bind(pr_url)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn find_by_url(
         pool: &SqlitePool,
         pr_url: &str,
@@ -293,24 +324,20 @@ impl PullRequest {
         .await
     }
 
+    /// Rows to send to the remote. Eligibility is decided in the same statement
+    /// that reads the rows, so a hold can never change between the two: a merged
+    /// row is excluded while any merged row of its workspace carries an archive
+    /// hold, because the remote would archive on that merge. Dynamic SQL, so no
+    /// offline query cache entry.
     pub async fn get_pending_sync(pool: &SqlitePool) -> Result<Vec<PullRequest>, sqlx::Error> {
-        sqlx::query_as!(
-            PullRequest,
-            r#"SELECT
-                id,
-                workspace_id AS "workspace_id: Uuid",
-                repo_id AS "repo_id: Uuid",
-                pr_url,
-                pr_number,
-                pr_status AS "pr_status: MergeStatus",
-                target_branch_name,
-                merged_at AS "merged_at: DateTime<Utc>",
-                merge_commit_sha,
-                created_at AS "created_at!: DateTime<Utc>",
-                updated_at AS "updated_at!: DateTime<Utc>",
-                synced_at AS "synced_at: DateTime<Utc>"
-            FROM pull_requests
-            WHERE synced_at IS NULL OR synced_at < updated_at"#,
+        sqlx::query_as::<_, PullRequest>(
+            "SELECT p.* FROM pull_requests p
+             WHERE (p.synced_at IS NULL OR p.synced_at < p.updated_at)
+               AND NOT (p.pr_status = 'merged' AND p.workspace_id IS NOT NULL
+                        AND EXISTS (SELECT 1 FROM pull_requests h
+                                    WHERE h.workspace_id = p.workspace_id
+                                      AND h.pr_status = 'merged'
+                                      AND h.archive_hold IS NOT NULL))",
         )
         .fetch_all(pool)
         .await

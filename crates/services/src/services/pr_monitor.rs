@@ -56,8 +56,6 @@ impl PrMonitorError {
     }
 }
 
-type DeferredArchive = (i64, String, chrono::DateTime<Utc>);
-
 /// Service to monitor PRs and update task status when they are merged
 pub struct PrMonitorService<C: ContainerService> {
     db: DBService,
@@ -68,10 +66,6 @@ pub struct PrMonitorService<C: ContainerService> {
     sync_notify: Arc<Notify>,
     /// Last completed discovery per workspace (memory only; rebuilt after restart).
     discovery_checked: Mutex<HashMap<uuid::Uuid, Instant>>,
-    /// Merges whose archive decision waits for a complete discovery of the
-    /// workspace: `(pr_number, pr_url, merged_at)`. Memory only; a restart
-    /// forgets it, which leaves the workspace active, never wrongly archived.
-    deferred_archives: Mutex<HashMap<uuid::Uuid, DeferredArchive>>,
 }
 
 impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
@@ -90,7 +84,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             remote_client,
             sync_notify,
             discovery_checked: Mutex::new(HashMap::new()),
-            deferred_archives: Mutex::new(HashMap::new()),
         });
         // Discovery is a separate single-flight loop: a slow lookup delays only
         // the next discovery, never tracked-PR polling or remote sync.
@@ -127,7 +120,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     if let Err(e) = self.check_all_open_prs().await {
                         error!("Error checking open PRs: {}", e);
                     }
-                    self.retry_deferred_archives().await;
                 }
                 _ = self.sync_notify.notified() => {
                     debug!("PR sync triggered externally");
@@ -265,24 +257,24 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             None
         };
 
-        PullRequest::update_status(
-            &self.db.pool,
-            &pr.pr_url,
-            &status.status,
-            merged_at,
-            status.merge_commit_sha.clone(),
-        )
-        .await?;
-
-        // If this is a workspace PR and it was merged, try to archive
-        if matches!(&status.status, MergeStatus::Merged)
-            && let Some(workspace_id) = pr.workspace_id
-        {
-            self.try_archive_workspace(
-                workspace_id,
-                pr.pr_number,
+        // A merge is recorded together with its archive hold, in one
+        // statement. The discovery worker decides it later; nothing here waits
+        // on a provider.
+        if let Some(merged_at) = merged_at {
+            PullRequest::record_merge(
+                &self.db.pool,
                 &pr.pr_url,
-                merged_at.unwrap_or_else(Utc::now),
+                merged_at,
+                status.merge_commit_sha.clone(),
+            )
+            .await?;
+        } else {
+            PullRequest::update_status(
+                &self.db.pool,
+                &pr.pr_url,
+                &status.status,
+                None,
+                status.merge_commit_sha.clone(),
             )
             .await?;
         }
@@ -290,82 +282,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         info!("PR #{} status changed to {:?}", pr.pr_number, status.status);
 
         Ok(())
-    }
-
-    /// Archive workspace if all its PRs are merged/closed.
-    ///
-    /// The merge is already recorded. Archiving additionally needs a fresh,
-    /// complete discovery: an open PR in a sibling repository that was never
-    /// discovered must keep the workspace active. When discovery cannot answer
-    /// now, the decision is retried on later ticks.
-    async fn try_archive_workspace(
-        &self,
-        workspace_id: uuid::Uuid,
-        pr_number: i64,
-        pr_url: &str,
-        merged_at: chrono::DateTime<Utc>,
-    ) -> Result<(), PrMonitorError> {
-        self.deferred_archives.lock().unwrap().remove(&workspace_id);
-        // A known open PR already keeps the workspace active; deferring would
-        // let a later close of that PR archive it on this old merge.
-        if PullRequest::count_open_for_workspace(&self.db.pool, workspace_id).await? > 0 {
-            info!(
-                "PR #{} was merged, leaving workspace {} active with open PR(s)",
-                pr_number, workspace_id
-            );
-            return Ok(());
-        }
-        if !self.discover_now(workspace_id).await? {
-            warn!(
-                "PR #{} merged, but discovery of {} is incomplete; deciding archival later",
-                pr_number, workspace_id
-            );
-            self.deferred_archives
-                .lock()
-                .unwrap()
-                .insert(workspace_id, (pr_number, pr_url.to_string(), merged_at));
-            return Ok(());
-        }
-        let Some(workspace) = Workspace::find_by_id(&self.db.pool, workspace_id).await? else {
-            return Ok(());
-        };
-        if workspace.archived {
-            return Ok(());
-        }
-
-        let open_pr_count =
-            PullRequest::count_open_for_workspace(&self.db.pool, workspace_id).await?;
-
-        if open_pr_count == 0 {
-            Workspace::record_archive_intent(
-                &self.db.pool,
-                workspace_id,
-                &format!("pr:{pr_url}"),
-                "pr_merged",
-                merged_at,
-            )
-            .await?;
-            self.archive_after_merge(workspace.id, pr_number).await;
-        } else {
-            info!(
-                "PR #{} was merged, leaving workspace {} active with {} open PR(s)",
-                pr_number, workspace.id, open_pr_count
-            );
-        }
-
-        Ok(())
-    }
-
-    async fn retry_deferred_archives(&self) {
-        let pending: Vec<_> = self.deferred_archives.lock().unwrap().drain().collect();
-        for (workspace_id, (number, url, merged_at)) in pending {
-            if let Err(e) = self
-                .try_archive_workspace(workspace_id, number, &url, merged_at)
-                .await
-            {
-                error!(%workspace_id, "Deferred archive decision failed: {e}");
-            }
-        }
     }
 
     /// Shared tail once a merge intent is durable: archive and report.
@@ -393,11 +309,15 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         }
     }
 
-    /// Find PRs opened outside the app for active workspaces and track them.
+    /// Find PRs opened outside the app for active workspaces, track them, and
+    /// decide held merges.
     ///
-    /// Each tick takes the workspaces due for a look (a bounded batch) and
-    /// looks up every repository of each one afresh, a few at a time, so a
-    /// decision never rests on results from an earlier tick.
+    /// Each tick looks up every repository of the workspaces due (a bounded
+    /// batch on the interval, plus every workspace with a held merge, so a
+    /// failed lookup is retried each tick) afresh, a few at a time, so a
+    /// decision never rests on results from an earlier tick. A held merge in a
+    /// workspace discovery cannot cover (archived, no worktree) has nothing
+    /// to look up and is decided from what is recorded.
     async fn discover_external_prs(&self) -> Result<(), PrMonitorError> {
         let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
         let mut workspace_ids: Vec<uuid::Uuid> = Vec::new();
@@ -406,17 +326,33 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 workspace_ids.push(repo.workspace_id);
             }
         }
-        let due: Vec<uuid::Uuid> = {
+        let held = pr_discovery::held_workspaces(&self.db.pool).await?;
+        for workspace_id in held.iter().filter(|id| !workspace_ids.contains(id)) {
+            if let Err(e) = self.settle_without_lookup(*workspace_id).await {
+                error!(%workspace_id, "Deciding held merge failed: {e}");
+            }
+        }
+        let mut due: Vec<uuid::Uuid> = held
+            .iter()
+            .filter(|id| workspace_ids.contains(id))
+            .copied()
+            .collect();
+        {
             let mut checked = self.discovery_checked.lock().unwrap();
             checked.retain(|id, _| workspace_ids.contains(id));
-            due_for_discovery(
-                &workspace_ids,
+            let rest: Vec<uuid::Uuid> = workspace_ids
+                .iter()
+                .filter(|id| !due.contains(id))
+                .copied()
+                .collect();
+            due.extend(due_for_discovery(
+                &rest,
                 &checked,
                 Instant::now(),
                 DISCOVERY_INTERVAL,
                 DISCOVERY_BATCH,
-            )
-        };
+            ));
+        }
         if due.is_empty() {
             return Ok(());
         }
@@ -482,19 +418,22 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     }
 
     /// Look up every repo of the workspace (a few at a time) and apply the
-    /// result. Returns whether the PRs were applied with every repo known.
+    /// result, deciding the workspace's held merges.
     async fn discover_workspace(
         &self,
         workspace_id: uuid::Uuid,
         eligible: &[EligibleRepo],
         resolved: &[Resolution],
         usable: &HashSet<usize>,
-    ) -> Result<bool, PrMonitorError> {
+    ) -> Result<(), PrMonitorError> {
         let git = self.container.git();
         self.discovery_checked
             .lock()
             .unwrap()
             .insert(workspace_id, Instant::now());
+        // Taken before any provider read: only a merge held by now may be
+        // decided by these lookups.
+        let held = pr_discovery::held_urls(&self.db.pool, workspace_id).await?;
 
         let mine: Vec<usize> = (0..eligible.len())
             .filter(|&i| eligible[i].workspace_id == workspace_id)
@@ -517,8 +456,26 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 });
             }
         }
+        self.apply_and_archive(workspace_id, &items, &held).await
+    }
 
-        let report = pr_discovery::apply_discoveries(&self.db.pool, workspace_id, &items).await?;
+    /// Decide a workspace's held merges when discovery has no repo to look up.
+    async fn settle_without_lookup(&self, workspace_id: uuid::Uuid) -> Result<(), PrMonitorError> {
+        let held = pr_discovery::held_urls(&self.db.pool, workspace_id).await?;
+        self.apply_and_archive(workspace_id, &[], &held).await
+    }
+
+    /// Persist lookups and decisions in one transaction, then archive once for
+    /// the merge intents it recorded. A crash between the two leaves the
+    /// durable intent, which the monitor loop retries.
+    async fn apply_and_archive(
+        &self,
+        workspace_id: uuid::Uuid,
+        items: &[RepoDiscovery],
+        held: &[String],
+    ) -> Result<(), PrMonitorError> {
+        let report =
+            pr_discovery::apply_discoveries(&self.db.pool, workspace_id, items, held).await?;
         if report.inserted > 0 {
             info!(%workspace_id, count = report.inserted, "Tracked externally opened PRs");
         }
@@ -529,20 +486,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             self.archive_after_merge(workspace_id, intent.pr_number)
                 .await;
         }
-        Ok(pr_discovery::all_known(&items) && !report.blocked)
-    }
-
-    /// Fresh, complete discovery for one workspace, run before a merge decides
-    /// archival. A workspace discovery does not cover (archived, no worktree,
-    /// not ready) has nothing to discover and passes.
-    async fn discover_now(&self, workspace_id: uuid::Uuid) -> Result<bool, PrMonitorError> {
-        let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
-        if !eligible.iter().any(|r| r.workspace_id == workspace_id) {
-            return Ok(true);
-        }
-        let (resolved, usable) = self.resolve_all(&eligible).await;
-        self.discover_workspace(workspace_id, &eligible, &resolved, &usable)
-            .await
+        Ok(())
     }
 
     /// One repo's lookup; a failure is `Unknown` (it may hide an open PR),
@@ -611,8 +555,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 Selection::Tracked(candidate) => RepoLookup::Tracked(discovered(candidate)),
                 Selection::None => RepoLookup::NoMatch,
                 // Ownership is uncertain, so nothing attaches. Only an open
-                // candidate is a real sibling PR that must block archival;
-                // closed or merged ones are history and must not.
+                // candidate is a real sibling PR, confirmed, so it is not a
+                // failed lookup; closed or merged ones are history.
                 Selection::Ambiguous { count, open } => {
                     warn!(
                         workspace_id = %repo.workspace_id, repo_id = %repo.repo_id,
@@ -620,7 +564,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                         "Several PRs match this workspace branch; not attaching any"
                     );
                     if open {
-                        RepoLookup::Unknown
+                        RepoLookup::OpenSibling
                     } else {
                         RepoLookup::NoMatch
                     }
@@ -632,17 +576,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// Sync pending PR status changes to remote server.
     async fn sync_pending_to_remote(&self) {
         if let Some(client) = &self.remote_client {
-            // A merge whose archive decision is still waiting for a complete
-            // discovery must not reach the remote either: the remote would
-            // archive on a merge that hides an undiscovered open sibling.
-            let held: HashSet<uuid::Uuid> = self
-                .deferred_archives
-                .lock()
-                .unwrap()
-                .keys()
-                .copied()
-                .collect();
-            sync_pending_rows(&self.db.pool, client, &held).await;
+            sync_pending_rows(&self.db.pool, client).await;
         }
     }
 }
@@ -650,11 +584,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 /// Registers pending rows on the remote. Open and closed rows go before merged
 /// rows, and a workspace whose open/closed row could not be synced keeps its
 /// merged rows pending, so the remote never sees a merge without its siblings.
-async fn sync_pending_rows(
-    pool: &sqlx::SqlitePool,
-    client: &RemoteClient,
-    held_workspaces: &HashSet<uuid::Uuid>,
-) {
+async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
     // Rows are acknowledged only if unchanged since this read.
     let read_at = Utc::now();
     let mut pending = match PullRequest::get_pending_sync(pool).await {
@@ -673,7 +603,7 @@ async fn sync_pending_rows(
 
     // Stable sort: merged rows last.
     pending.sort_by_key(|pr| matches!(pr.pr_status, MergeStatus::Merged));
-    let mut deferred_workspaces = held_workspaces.clone();
+    let mut deferred_workspaces: HashSet<uuid::Uuid> = HashSet::new();
 
     for pr in &pending {
         let is_merged = matches!(pr.pr_status, MergeStatus::Merged);
@@ -943,10 +873,10 @@ mod sweep_tests {
         })
         .await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 1, "a 500 upsert must stay pending");
         put_status.store(200, std::sync::atomic::Ordering::SeqCst);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
     }
 
@@ -963,7 +893,7 @@ mod sweep_tests {
         })
         .await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
     }
 
@@ -975,7 +905,7 @@ mod sweep_tests {
         registered_row(&pool, ws, 4, MergeStatus::Open).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 500 } else { 200 }).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 2);
         let log = log.lock().unwrap();
         assert!(
@@ -993,7 +923,7 @@ mod sweep_tests {
         registered_row(&pool, ws, 6, MergeStatus::Open).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 404 } else { 200 }).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         let open = log.iter().position(|l| l.contains("pull/6")).unwrap();
@@ -1009,7 +939,7 @@ mod sweep_tests {
         // exactly why it must not be the first call.
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         assert!(log.iter().any(|l| l.starts_with("PUT ")), "{log:?}");
@@ -1028,11 +958,11 @@ mod sweep_tests {
         })
         .await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 1);
         put_ok.store(true, std::sync::atomic::Ordering::SeqCst);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
         assert!(log.lock().unwrap().iter().all(|l| !l.starts_with("PATCH ")));
     }
@@ -1043,7 +973,7 @@ mod sweep_tests {
         registered_row(&pool, Uuid::new_v4(), 9, MergeStatus::Merged).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 1, "{log:?}");
@@ -1056,24 +986,100 @@ mod sweep_tests {
         registered_row(&pool, Uuid::new_v4(), 10, MergeStatus::Closed).await;
         let (url, log) = fake_remote(|method, _| if method == "PATCH" { 404 } else { 200 }).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
         assert!(log.lock().unwrap().iter().any(|l| l.starts_with("PUT ")));
     }
 
+    /// Rows not acknowledged yet, held or not.
+    async fn unsynced(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(1) FROM pull_requests WHERE synced_at < updated_at")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_hold(pool: &SqlitePool, pr: &PullRequest, hold: Option<&str>) {
+        sqlx::query("UPDATE pull_requests SET archive_hold = ? WHERE id = ?")
+            .bind(hold)
+            .bind(&pr.id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn merge_held_for_incomplete_discovery_is_not_sent() {
+    async fn held_merge_is_not_sent_in_any_hold_state_and_is_sent_once_released() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
-        registered_row(&pool, ws, 11, MergeStatus::Merged).await;
+        let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
+        // A merged sibling without its own hold is held back with it.
+        registered_row(&pool, ws, 13, MergeStatus::Merged).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        let held = [ws].into_iter().collect();
-        sync_pending_rows(&pool, &client, &held).await;
-        assert_eq!(pending(&pool).await, 1);
-        assert!(log.lock().unwrap().is_empty());
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        for hold in ["pending", "open_sibling"] {
+            set_hold(&pool, &merged, Some(hold)).await;
+            sync_pending_rows(&pool, &client).await;
+            assert_eq!(pending(&pool).await, 0, "hold {hold}");
+            assert_eq!(unsynced(&pool).await, 2, "hold {hold}");
+            assert!(log.lock().unwrap().is_empty(), "hold {hold}");
+        }
+        set_hold(&pool, &merged, None).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
+        assert_eq!(unsynced(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn hold_in_another_workspace_does_not_stop_the_sweep() {
+        let pool = pool().await;
+        let held = registered_row(&pool, Uuid::new_v4(), 14, MergeStatus::Merged).await;
+        set_hold(&pool, &held, Some("pending")).await;
+        registered_row(&pool, Uuid::new_v4(), 15, MergeStatus::Merged).await;
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(unsynced(&pool).await, 1);
+        let log = log.lock().unwrap();
+        assert!(log.iter().all(|l| !l.contains("pull/14")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("pull/15")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn record_merge_hold_survives_a_new_pool_and_blocks_the_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.sqlite");
+        let open = |file: &std::path::Path| {
+            sqlx::sqlite::SqlitePoolOptions::new().connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(file)
+                    .create_if_missing(true),
+            )
+        };
+        let ws = Uuid::new_v4();
+        let url = {
+            let pool = open(&file).await.unwrap();
+            sqlx::migrate!("../db/migrations").run(&pool).await.unwrap();
+            let pr = registered_row(&pool, ws, 16, MergeStatus::Open).await;
+            PullRequest::record_merge(&pool, &pr.pr_url, chrono::Utc::now(), None)
+                .await
+                .unwrap();
+            pool.close().await;
+            pr.pr_url
+        };
+        // "Restart": a new pool over the same file sees the hold and must not
+        // send the merge.
+        let pool = open(&file).await.unwrap();
+        let (remote, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&remote);
+        sync_pending_rows(&pool, &client).await;
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(unsynced(&pool).await, 1);
+        let row = PullRequest::find_by_url(&pool, &url)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(row.pr_status, MergeStatus::Merged));
     }
 
     #[tokio::test]
@@ -1082,7 +1088,7 @@ mod sweep_tests {
         row(&pool, Uuid::new_v4(), 12, MergeStatus::Merged).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        sync_pending_rows(&pool, &client, &Default::default()).await;
+        sync_pending_rows(&pool, &client).await;
         assert_eq!(pending(&pool).await, 0);
         let log = log.lock().unwrap();
         let put = log.iter().position(|l| l.starts_with("PUT ")).unwrap();
