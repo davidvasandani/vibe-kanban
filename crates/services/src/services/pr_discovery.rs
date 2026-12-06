@@ -176,7 +176,8 @@ pub fn attachable(
     let shared_with_history = |i: usize| {
         history.iter().any(|h| {
             h.branch == branches[i]
-                && h.ended_at >= created_at[i]
+                // `updated_at` can be stored to the second, so allow one.
+                && h.ended_at + chrono::Duration::seconds(1) >= created_at[i]
                 && match (&h.resolution, &resolved[i]) {
                     (Resolution::Indeterminate, _) => true,
                     (Resolution::Target(t), Resolution::Target(mine)) => {
@@ -328,7 +329,16 @@ fn github_remote(
 ) -> Result<Option<GitHubRemote>, ()> {
     // A remote-tracking target such as `upstream/main` names its remote itself;
     // a local branch names it through its tracking configuration.
-    if let Ok(remote) = git.get_remote_from_branch_name(path, branch) {
+    // When git cannot resolve the ref (a pruned remote-tracking ref), the
+    // remote the name starts with is still the one it names.
+    let named = git
+        .get_remote_from_branch_name(path, branch)
+        .ok()
+        .or_else(|| {
+            let (prefix, _) = branch.split_once('/')?;
+            remotes.iter().find(|r| r.name == prefix).cloned()
+        });
+    if let Some(remote) = named {
         if let Some(repo) = parse_github_repo(&remote.url) {
             return Ok(Some((remote.url, repo)));
         }
@@ -819,6 +829,12 @@ mod tests {
         let run = |h: Historical| attachable(&["feat"], &created, &live, &[h]);
         // Ended before the live workspace existed: a reused branch name.
         assert!(run(history(target_for("o/a"), 5)).contains(&0));
+        // Ended within the stored second of its creation: still overlap.
+        assert!(run(history(target_for("o/a"), 10)).is_empty());
+        let mut truncated = history(target_for("o/a"), 10);
+        truncated.ended_at =
+            ws_time() + chrono::Duration::minutes(10) - chrono::Duration::milliseconds(900);
+        assert!(run(truncated).is_empty());
         // Ended exactly when / after it was created: overlap.
         assert!(run(history(target_for("o/a"), 10)).is_empty());
         assert!(run(history(target_for("o/a"), 30)).is_empty());
@@ -1180,6 +1196,22 @@ mod tests {
             ],
         );
         assert_eq!(target_of(&dir).head_repo, "Org/Repo");
+    }
+
+    #[test]
+    fn a_pruned_remote_tracking_target_still_names_its_remote() {
+        let dir = checkout(&[
+            ("origin", "https://github.com/me/Repo.git"),
+            ("upstream", "https://github.com/Org/Repo.git"),
+        ]);
+        // No refs/remotes/upstream/main: git cannot resolve it.
+        let Resolution::Target(t) =
+            resolve_target(&GitService::new(), dir.path(), "upstream/main", "feat")
+        else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
+        assert_eq!(t.identity.0, "org/repo<-me/repo");
     }
 
     #[test]
