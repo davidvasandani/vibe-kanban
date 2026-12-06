@@ -1091,7 +1091,7 @@ mod sweep_tests {
     }
 
     #[tokio::test]
-    async fn open_sibling_merge_is_sent_without_reevaluating_its_issue() {
+    async fn open_sibling_workspace_is_sent_without_reevaluating_its_issue() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
         let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
@@ -1110,8 +1110,10 @@ mod sweep_tests {
         };
         let held = skips("pull/11");
         assert!(!held.is_empty() && held.iter().all(|s| *s), "{log:?}");
+        // The unlinked open PR concerns the whole workspace, so a retry of any
+        // of its rows is also sent without re-evaluating the issue.
         let other = skips("pull/13");
-        assert!(!other.is_empty() && other.iter().all(|s| !*s), "{log:?}");
+        assert!(!other.is_empty() && other.iter().all(|s| *s), "{log:?}");
     }
 
     #[tokio::test]

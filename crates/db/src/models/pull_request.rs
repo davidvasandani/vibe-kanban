@@ -22,8 +22,9 @@ pub struct PullRequest {
     pub synced_at: Option<DateTime<Utc>>,
 }
 
-/// A row due for the remote, with whether its merge was confirmed beside an
-/// unlinked open PR (the remote must then not re-evaluate the issue).
+/// A row due for the remote, with whether its workspace has a merge confirmed
+/// beside an unlinked open PR (the remote must then not re-evaluate the issue
+/// for any of the workspace's rows; the hold is terminal).
 #[derive(Debug, Clone, FromRow)]
 pub struct PendingPr {
     #[sqlx(flatten)]
@@ -354,7 +355,9 @@ impl PullRequest {
     /// Dynamic SQL, so no offline query cache entry.
     pub async fn get_pending_sync(pool: &SqlitePool) -> Result<Vec<PendingPr>, sqlx::Error> {
         sqlx::query_as::<_, PendingPr>(&format!(
-            "SELECT p.*, COALESCE(p.archive_hold = 'open_sibling', 0) AS open_sibling
+            "SELECT p.*, EXISTS (SELECT 1 FROM pull_requests h
+                 WHERE h.workspace_id = p.workspace_id AND h.archive_hold = 'open_sibling')
+                 AS open_sibling
              FROM pull_requests p
              WHERE (p.synced_at IS NULL OR p.synced_at < p.updated_at)
                AND NOT {}",
