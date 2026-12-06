@@ -529,7 +529,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             self.archive_after_merge(workspace_id, intent.pr_number)
                 .await;
         }
-        Ok(pr_discovery::all_known(&items))
+        Ok(pr_discovery::all_known(&items) && !report.blocked)
     }
 
     /// Fresh, complete discovery for one workspace, run before a merge decides
@@ -1074,5 +1074,19 @@ mod sweep_tests {
         assert!(log.lock().unwrap().is_empty());
         sync_pending_rows(&pool, &client, &Default::default()).await;
         assert_eq!(pending(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn first_sync_of_a_merged_row_puts_then_patches_linked_issues() {
+        let pool = pool().await;
+        row(&pool, Uuid::new_v4(), 12, MergeStatus::Merged).await;
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client, &Default::default()).await;
+        assert_eq!(pending(&pool).await, 0);
+        let log = log.lock().unwrap();
+        let put = log.iter().position(|l| l.starts_with("PUT ")).unwrap();
+        let patch = log.iter().position(|l| l.starts_with("PATCH ")).unwrap();
+        assert!(put < patch, "{log:?}");
     }
 }

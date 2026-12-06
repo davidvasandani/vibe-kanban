@@ -255,8 +255,9 @@ fn is_hosted_url(url: &str) -> bool {
     if let Some((scheme, _)) = url.split_once("://") {
         return scheme != "file";
     }
+    // scp-like `[user@]host:path`; a single letter is a drive, not a host.
     url.split_once(':')
-        .is_some_and(|(host, _)| host.contains('@') && !host.contains('/'))
+        .is_some_and(|(host, _)| host.len() > 1 && !host.contains('/'))
 }
 
 /// One value of `git config --get`: `Ok(None)` when unset, `Err` when git
@@ -787,6 +788,7 @@ mod tests {
         git_in(dir.path(), &["config", "branch.feat.pushRemote", "fork"]);
         assert!(matches!(resolve(&dir), Resolution::Indeterminate));
         assert!(is_hosted_url("git@gitlab.com:o/r.git"));
+        assert!(is_hosted_url("gitlab.com:o/r.git"));
         assert!(!is_hosted_url("/srv/shared/repositories/abc"));
         assert!(!is_hosted_url("file:///srv/x"));
     }

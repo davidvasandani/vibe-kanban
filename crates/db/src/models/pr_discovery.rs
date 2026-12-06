@@ -163,6 +163,9 @@ pub struct ApplyReport {
     /// Locally closed rows moved back to open or on to merged.
     pub refreshed: usize,
     pub merge_intents: Vec<MergeIntent>,
+    /// An open PR for this workspace's branch exists but is owned elsewhere:
+    /// no archive intent is recorded and the workspace is not clear to archive.
+    pub blocked: bool,
 }
 
 /// Move a locally closed, tracked row to the provider's open or merged state.
@@ -233,11 +236,18 @@ pub async fn apply_discoveries(
                 }
             } else {
                 let outcome = insert_discovered(&mut tx, workspace_id, item.repo_id, pr).await?;
-                if let InsertOutcome::Inserted(_) = outcome {
-                    report.inserted += 1;
-                    true
-                } else {
-                    false
+                match outcome {
+                    InsertOutcome::Inserted(_) => {
+                        report.inserted += 1;
+                        true
+                    }
+                    // An open PR another workspace owns is not attached (one
+                    // owner), but it is still a live PR for this branch.
+                    InsertOutcome::OwnedElsewhere if matches!(pr.status, MergeStatus::Open) => {
+                        report.blocked = true;
+                        false
+                    }
+                    _ => false,
                 }
             };
             if changed && is_merged {
@@ -246,7 +256,7 @@ pub async fn apply_discoveries(
         }
     }
 
-    if !merged_inserted.is_empty() {
+    if !merged_inserted.is_empty() && !report.blocked {
         let open: i64 = sqlx::query_scalar(
             "SELECT COUNT(1) FROM pull_requests WHERE workspace_id = ? AND pr_status = 'open'",
         )
@@ -785,5 +795,32 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn open_pr_owned_elsewhere_blocks_the_merge_intent() {
+        let pool = pool().await;
+        let (other, other_repos) = workspace_with_repos(&pool, 1).await;
+        let (ws, repos) = workspace_with_repos(&pool, 2).await;
+        apply_discoveries(
+            &pool,
+            other,
+            &[attach(other_repos[0], pr(20, MergeStatus::Open))],
+        )
+        .await
+        .unwrap();
+        let report = apply_discoveries(
+            &pool,
+            ws,
+            &[
+                attach(repos[0], pr(21, MergeStatus::Merged)),
+                attach(repos[1], pr(20, MergeStatus::Open)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(report.blocked);
+        assert!(report.merge_intents.is_empty());
+        assert_eq!(intents(&pool, ws).await, 0);
     }
 }

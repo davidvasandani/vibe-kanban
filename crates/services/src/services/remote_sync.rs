@@ -237,7 +237,32 @@ pub async fn try_sync_pr_to_remote(
         Ok(true) => {}
     }
 
-    upsert_pr_on_remote(client, request).await
+    // The upsert reevaluates only this workspace's issue. A PR that is already
+    // merged or closed is then also PATCHed, which re-runs the remote's own
+    // rules for every issue linked to the PR (manual links included).
+    let follow_up = (request.status != api_types::PullRequestStatus::Open).then(|| {
+        api_types::UpdatePullRequestApiRequest {
+            url: request.url.clone(),
+            status: Some(request.status),
+            merged_at: request.merged_at.map(Some),
+            merge_commit_sha: request.merge_commit_sha.clone().map(Some),
+        }
+    });
+    let outcome = upsert_pr_on_remote(client, request).await;
+    match (outcome, follow_up) {
+        (SyncOutcome::Synced, Some(update)) => match client.update_pull_request(update).await {
+            Ok(_) | Err(RemoteClientError::Http { status: 404, .. }) => SyncOutcome::Synced,
+            Err(RemoteClientError::Auth) => SyncOutcome::AuthRequired,
+            Err(e) => {
+                error!(
+                    "Failed to reevaluate linked issues for a registered PR: {}",
+                    e
+                );
+                SyncOutcome::Retry
+            }
+        },
+        (outcome, _) => outcome,
+    }
 }
 
 /// Registers a PR on the remote and, once settled, records that locally, so the
