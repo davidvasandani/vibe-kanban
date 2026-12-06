@@ -610,10 +610,15 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                         RepoLookup::NoMatch
                     }
                 }
-                // Shared branch identity is strictly read-only: the tracked-PR
-                // poll owns an already-linked row, and a linked PR needs no
-                // sibling answer.
-                Selection::Tracked(_) if !may_attach => RepoLookup::NoMatch,
+                // A locally closed PR can reopen between polls. Its known URL
+                // still identifies an open sibling when attachment is ambiguous.
+                Selection::Tracked(candidate) if !may_attach => {
+                    if matches!(candidate.pr.status, MergeStatus::Open) {
+                        RepoLookup::OpenSibling
+                    } else {
+                        RepoLookup::NoMatch
+                    }
+                }
                 Selection::Tracked(candidate) => RepoLookup::Tracked(discovered(candidate)),
                 Selection::None => RepoLookup::NoMatch,
                 // Ownership is uncertain, so nothing attaches. Only an open
