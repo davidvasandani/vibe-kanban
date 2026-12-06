@@ -331,12 +331,23 @@ fn github_remote(
     // a local branch names it through its tracking configuration.
     // When git cannot resolve the ref (a pruned remote-tracking ref), the
     // remote the name starts with is still the one it names.
+    // A local branch of that name (`release/main` beside a remote `release`)
+    // is not a remote-tracking name: it follows its tracking configuration.
     let named = git
         .get_remote_from_branch_name(path, branch)
         .ok()
         .or_else(|| {
             let (prefix, _) = branch.split_once('/')?;
-            remotes.iter().find(|r| r.name == prefix).cloned()
+            let local = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{branch}"))
+                .output()
+                .ok()?;
+            (!local.status.success())
+                .then(|| remotes.iter().find(|r| r.name == prefix).cloned())
+                .flatten()
         });
     if let Some(remote) = named {
         if let Some(repo) = parse_github_repo(&remote.url) {
@@ -1212,6 +1223,25 @@ mod tests {
         };
         assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
         assert_eq!(t.identity.0, "org/repo<-me/repo");
+    }
+
+    #[test]
+    fn a_local_branch_named_like_a_remote_path_follows_its_tracking_config() {
+        let dir = checkout(&[
+            ("origin", "https://github.com/Org/Repo.git"),
+            ("release", "https://github.com/other/Repo.git"),
+        ]);
+        git_in(dir.path(), &["branch", "release/main"]);
+        git_in(
+            dir.path(),
+            &["config", "branch.release/main.remote", "origin"],
+        );
+        let Resolution::Target(t) =
+            resolve_target(&GitService::new(), dir.path(), "release/main", "feat")
+        else {
+            panic!("should resolve");
+        };
+        assert_eq!(t.lookup_url, "https://github.com/Org/Repo.git");
     }
 
     #[test]
