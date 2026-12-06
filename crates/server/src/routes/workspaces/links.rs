@@ -28,10 +28,6 @@ pub async fn link_workspace(
 ) -> Result<ResponseJson<ApiResponse<()>>, ApiError> {
     let client = deployment.remote_client()?;
 
-    // Pending before the remote workspace exists, so a crash between the two
-    // steps still re-registers on restart; reset again once it does exist.
-    super::pr::register_with_monitor(&deployment, workspace.id, false).await;
-
     let stats =
         diff_stream::compute_diff_stats(&deployment.db().pool, deployment.git(), &workspace).await;
 
@@ -67,7 +63,7 @@ pub async fn link_workspace(
 
     // Linking (or relinking) re-registers every PR row on the new issue, even
     // rows already synced. The monitor does the sending.
-    super::pr::register_with_monitor(&deployment, workspace.id, true).await;
+    super::pr::register_with_monitor(&deployment, workspace.id).await;
 
     Ok(ResponseJson(ApiResponse::success(())))
 }

@@ -847,12 +847,12 @@ mod tests {
         assert_eq!(PullRequest::get_pending_sync(&pool).await.unwrap().len(), 1);
         let url = "https://github.com/o/r/pull/9";
         // A state that changed after the request was built stays pending.
-        let before = Utc::now() - chrono::Duration::seconds(5);
-        PullRequest::mark_synced_by_url(&pool, url, before)
+        let observed = PullRequest::get_pending_sync(&pool).await.unwrap()[0].updated_at;
+        PullRequest::mark_synced_by_url(&pool, url, observed - chrono::Duration::seconds(5))
             .await
             .unwrap();
         assert_eq!(PullRequest::get_pending_sync(&pool).await.unwrap().len(), 1);
-        PullRequest::mark_synced_by_url(&pool, url, Utc::now())
+        PullRequest::mark_synced_by_url(&pool, url, observed)
             .await
             .unwrap();
         assert!(
@@ -876,7 +876,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|p| p.pr_url)
+            .map(|p| p.pr.pr_url)
             .collect()
     }
 

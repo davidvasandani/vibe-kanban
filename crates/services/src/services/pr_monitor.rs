@@ -452,6 +452,21 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 });
             }
         }
+        // The lookups ran for the branch read at the start of the tick. A
+        // workspace renamed since may now share that name with another, so
+        // nothing from this lookup may be recorded.
+        let branch_now: Option<String> =
+            sqlx::query_scalar("SELECT branch FROM workspaces WHERE id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&self.db.pool)
+                .await?;
+        if mine
+            .iter()
+            .any(|&i| branch_now.as_deref() != Some(eligible[i].workspace_branch.as_str()))
+        {
+            self.discovery_checked.lock().unwrap().remove(&workspace_id);
+            return Ok(());
+        }
         // A workspace with an incomplete lookup is due again on the next tick,
         // but queues behind the workspaces already waiting, so a persistent
         // failure cannot crowd the batch.
@@ -614,16 +629,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 /// rows, and a workspace whose open/closed row could not be synced keeps its
 /// merged rows pending, so the remote never sees a merge without its siblings.
 async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
-    // Rows are acknowledged only if unchanged since this read.
-    let read_at = Utc::now();
-    // Read before the rows: a hold only ever clears, so a stale entry merely
-    // keeps the safe flag. A merge confirmed beside an unlinked open PR is recorded on the remote
-    // without re-evaluating its issue, which that open PR keeps unfinished.
-    let open_sibling: HashSet<String> = PullRequest::open_sibling_urls(pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
     let mut pending = match PullRequest::get_pending_sync(pool).await {
         Ok(prs) => prs,
         Err(e) => {
@@ -662,12 +667,13 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             MergeStatus::Unknown => continue,
         };
 
+        let skip = pr.open_sibling;
         let request = UpdatePullRequestApiRequest {
             url: pr.pr_url.clone(),
             status: Some(pr_api_status),
             merged_at: pr.merged_at.map(Some),
             merge_commit_sha: pr.merge_commit_sha.clone().map(Some),
-            skip_issue_sync: open_sibling.contains(&pr.pr_url),
+            skip_issue_sync: skip,
         };
 
         let upsert = |pr: &PullRequest, workspace_id: uuid::Uuid| UpsertPullRequestRequest {
@@ -678,7 +684,7 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             merge_commit_sha: pr.merge_commit_sha.clone(),
             target_branch_name: pr.target_branch_name.clone(),
             local_workspace_id: workspace_id,
-            skip_issue_sync: open_sibling.contains(&pr.pr_url),
+            skip_issue_sync: skip,
         };
 
         let mut settled = false;
@@ -736,7 +742,7 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
         }
 
         if settled {
-            if let Err(e) = PullRequest::mark_synced_by_url(pool, &pr.pr_url, read_at).await {
+            if let Err(e) = PullRequest::mark_synced_by_url(pool, &pr.pr_url, pr.updated_at).await {
                 error!("Failed to mark PR #{} as synced: {}", pr.pr_number, e);
             }
         } else if !is_merged && let Some(id) = pr.workspace_id {
@@ -875,8 +881,6 @@ mod sweep_tests {
         PullRequest::update_status(pool, &url, &status, None, None)
             .await
             .unwrap();
-        // Acknowledgements need the row strictly older than the read.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         pr
     }
 
@@ -1114,11 +1118,15 @@ mod sweep_tests {
         let pool = pool().await;
         let ws = Uuid::new_v4();
         let pr = row(&pool, ws, 21, MergeStatus::Open).await;
-        let read_at = chrono::Utc::now();
+        let observed = PullRequest::find_by_url(&pool, &pr.pr_url)
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
         PullRequest::reset_sync_for_workspace(&pool, ws)
             .await
             .unwrap();
-        PullRequest::mark_synced_by_url(&pool, &pr.pr_url, read_at)
+        PullRequest::mark_synced_by_url(&pool, &pr.pr_url, observed)
             .await
             .unwrap();
         assert_eq!(pending(&pool).await, 1);
