@@ -14,6 +14,7 @@ pub mod mcp_oauth;
 pub mod merge;
 pub mod preview_lease;
 pub mod project;
+pub mod pr_discovery;
 pub mod pull_request;
 pub mod repo;
 pub mod repository_admin_lock;

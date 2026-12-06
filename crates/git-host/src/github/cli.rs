@@ -24,7 +24,7 @@ use utils::{
 
 use crate::types::{
     CheckSource, CreatePrRequest, MergeMethod, MergeOutcome, PrCheck, PrComment, PrCommentAuthor,
-    PrReviewComment, PrState, PullRequestDetail, ReviewCommentUser,
+    PrDiscoveryCandidate, PrReviewComment, PrState, PullRequestDetail, ReviewCommentUser,
 };
 
 #[derive(Debug, Clone)]
@@ -121,7 +121,26 @@ struct GhPrResponse {
     head_ref_name: Option<String>,
     #[serde(default)]
     updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    head_repository: Option<GhHeadRepository>,
+    #[serde(default)]
+    head_repository_owner: Option<GhHeadOwner>,
 }
+
+#[derive(Deserialize)]
+struct GhHeadRepository {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhHeadOwner {
+    login: Option<String>,
+}
+
+/// Most PRs `discover_prs_for_branch` accepts; reaching it is an error.
+const DISCOVERY_LIMIT: usize = 100;
 
 #[derive(Debug, Error)]
 pub enum GhCliError {
@@ -374,6 +393,72 @@ impl GhCli {
             None,
         )?;
         Self::parse_pr_list(&raw)
+    }
+
+    /// Like `list_prs_for_branch`, but with head repository and creation time,
+    /// and an error instead of a silently truncated list.
+    pub fn discover_prs_for_branch(
+        &self,
+        repo_info: &GitHubRepoInfo,
+        branch: &str,
+    ) -> Result<Vec<PrDiscoveryCandidate>, GhCliError> {
+        let repo_spec = repo_info.repo_spec();
+        let limit = DISCOVERY_LIMIT.to_string();
+        let raw = self.run(
+            Target::repo(repo_info),
+            [
+                "pr",
+                "list",
+                "--repo",
+                &repo_spec,
+                "--state",
+                "all",
+                "--head",
+                branch,
+                "--limit",
+                &limit,
+                "--json",
+                "number,url,title,headRefName,baseRefName,state,mergedAt,mergeCommit,headRepository,headRepositoryOwner,createdAt",
+            ],
+            None,
+        )?;
+        Self::parse_pr_discovery(&raw)
+    }
+
+    fn parse_pr_discovery(raw: &str) -> Result<Vec<PrDiscoveryCandidate>, GhCliError> {
+        let prs: Vec<GhPrResponse> = serde_json::from_str(raw.trim()).map_err(|err| {
+            GhCliError::UnexpectedOutput(format!(
+                "Failed to parse gh pr list response: {err}; raw: {raw}"
+            ))
+        })?;
+        if prs.len() >= DISCOVERY_LIMIT {
+            return Err(GhCliError::UnexpectedOutput(format!(
+                "gh pr list returned {} PRs for one branch, the lookup limit; the list may be truncated",
+                prs.len()
+            )));
+        }
+        Ok(prs
+            .into_iter()
+            .map(|pr| {
+                let head_repo = match (
+                    pr.head_repository_owner
+                        .as_ref()
+                        .and_then(|o| o.login.as_ref()),
+                    pr.head_repository.as_ref().and_then(|r| r.name.as_ref()),
+                ) {
+                    (Some(owner), Some(name)) if !owner.is_empty() && !name.is_empty() => {
+                        Some(format!("{owner}/{name}"))
+                    }
+                    _ => None,
+                };
+                let created_at = pr.created_at;
+                PrDiscoveryCandidate {
+                    pr: Self::pr_response_to_detail(pr),
+                    head_repo,
+                    created_at,
+                }
+            })
+            .collect())
     }
 
     pub fn list_prs(&self, owner: &str, repo: &str) -> Result<Vec<PullRequestDetail>, GhCliError> {
@@ -1263,6 +1348,58 @@ impl GhCli {
 #[cfg(test)]
 mod pr_management_parser_tests {
     use super::*;
+
+    fn discovery_item(number: usize, head: &str) -> String {
+        format!(
+            r#"{{"number":{number},"url":"https://github.com/o/r/pull/{number}","title":"t",
+            "state":"MERGED","headRefName":"vk/x","baseRefName":"main","mergedAt":"2026-12-01T00:00:00Z",
+            "mergeCommit":{{"oid":"abc"}},"createdAt":"2026-11-30T00:00:00Z",{head}}}"#
+        )
+    }
+
+    #[test]
+    fn discovery_reads_head_repo_and_creation_time() {
+        let head = r#""headRepository":{"id":"R_1","name":"r"},"headRepositoryOwner":{"id":"U_1","login":"fork-owner","name":"F"}"#;
+        let raw = format!("[{}]", discovery_item(7, head));
+        let found = GhCli::parse_pr_discovery(&raw).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].head_repo.as_deref(), Some("fork-owner/r"));
+        assert_eq!(found[0].pr.head_branch, "vk/x");
+        assert!(matches!(found[0].pr.status, MergeStatus::Merged));
+        assert_eq!(
+            found[0].created_at.map(|t| t.to_rfc3339()),
+            Some("2026-11-30T00:00:00+00:00".to_string())
+        );
+    }
+
+    #[test]
+    fn discovery_deleted_fork_and_missing_time_are_unidentified() {
+        let raw = r#"[{"number":1,"url":"https://github.com/o/r/pull/1","state":"OPEN",
+            "headRefName":"vk/x","headRepository":null,"headRepositoryOwner":null}]"#;
+        let found = GhCli::parse_pr_discovery(raw).unwrap();
+        assert_eq!(found[0].head_repo, None);
+        assert_eq!(found[0].created_at, None);
+
+        let half = r#"[{"number":1,"url":"u","headRepository":{"name":"r"},"headRepositoryOwner":{"login":""}}]"#;
+        assert_eq!(GhCli::parse_pr_discovery(half).unwrap()[0].head_repo, None);
+    }
+
+    #[test]
+    fn discovery_errors_when_list_reaches_the_limit() {
+        let items: Vec<String> = (0..DISCOVERY_LIMIT)
+            .map(|n| discovery_item(n, r#""headRepository":null"#))
+            .collect();
+        let raw = format!("[{}]", items.join(","));
+        assert!(matches!(
+            GhCli::parse_pr_discovery(&raw),
+            Err(GhCliError::UnexpectedOutput(_))
+        ));
+        let raw = format!("[{}]", items[..DISCOVERY_LIMIT - 1].join(","));
+        assert_eq!(
+            GhCli::parse_pr_discovery(&raw).unwrap().len(),
+            DISCOVERY_LIMIT - 1
+        );
+    }
 
     #[test]
     fn pr_state_reads_rest_fields_and_hides_test_merge_sha() {

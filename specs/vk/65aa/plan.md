@@ -9,6 +9,18 @@
 - Provider: GitHub only (`ProviderKind`). The `gh` CLI does the lookup, with credentials chosen per request by `services::github_credentials`.
 - Loop: `PrMonitorService::start` ticks every 60 s (`pr_monitor.rs:80-181`). It polls open PR rows, syncs pending rows to remote, then retries pending archive intents.
 
+## Corrections from analysis (supersede conflicting text below)
+
+1. **Internal discovery model, no TS churn.** `PullRequestDetail` is NOT changed. `git-host` gains `PrDiscoveryCandidate { pr, head_repo, created_at }` and `PrDiscovery { host, owner, repo, candidates }` (no `TS` derive) and a trait method `discover_prs_for_branch` (default `UnsupportedProvider`; only GitHub implements it). `list_prs_for_branch` is untouched. No `generate-types` run is needed.
+2. **Exact identity.** A candidate attaches only if: lookup host is `github.com`; the PR URL parses (`parse_github_repo`) to the lookup repo; `head_repo` equals the push remote's `owner/name` (ASCII case-insensitive); head branch equals the workspace branch exactly. Identity is `(host, owner/repo lowercased, branch)`.
+3. **Unique across candidate workspaces.** Before any lookup, resolve the identity of every eligible `(workspace, repo)`. Any identity shared by 2+ candidates (same workspace with duplicate repo registrations, or different workspaces with the same branch) is skipped with a warning and never looked up. A PR can then never attach to two workspaces.
+4. **Tracked side PRs do not hide the workspace PR.** Eligibility no longer excludes repos that already have a `pull_requests` row (OQ-1 resolved differently). Candidates whose URL is already recorded for this `(workspace, repo)` are removed before counting (existing links are preserved and never rewritten); exactly one remaining candidate must exist to attach. A URL recorded for another workspace stays a candidate and yields `OwnedElsewhere` (nothing attached).
+5. **Bounded cost without starvation.** In-memory per-`(workspace, repo)` last-checked map. A repo is due when never checked or last checked at least `DISCOVERY_INTERVAL` (5 min) ago. Each tick looks up at most `DISCOVERY_BATCH` (8) due repos, least recently checked first (never-checked first), so every repo is reached. Entries for repos no longer eligible are pruned. Pure function `due_for_discovery`, tested.
+6. **Remote ordering for multi-repo workspaces.** In `sync_pending_to_remote`, pending open/closed rows are registered before merged rows. If any open/closed row of a workspace fails to sync (`Retry`), that workspace's merged rows are skipped this tick (stay pending), so the remote never sees a merge without its sibling PRs.
+7. **Sync outcomes.** `SyncOutcome { Synced, NotApplicable, Retry }`. `NotApplicable` is only "workspace not on remote" (HEAD false or upsert 404). Auth failure and network/5xx failure are `Retry` (row stays pending; Auth also stops the sweep). This replaces the contract table row that mapped auth to `NotApplicable`.
+8. **Remote issue rules unchanged.** Discovery sends the same `UpsertPullRequestRequest` as the tracked sweep and adds no remote logic.
+9. **Eligibility.** Workspace not archived, has a worktree, repo has a github.com remote.
+
 ## What the code does today (inspection findings)
 
 ### Existing lookup and attach path

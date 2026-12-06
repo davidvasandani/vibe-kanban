@@ -312,81 +312,112 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
     /// Sync pending PR status changes to remote server.
     async fn sync_pending_to_remote(&self) {
-        let Some(client) = &self.remote_client else {
-            return;
-        };
+        if let Some(client) = &self.remote_client {
+            sync_pending_rows(&self.db.pool, client).await;
+        }
+    }
+}
 
-        let pending = match PullRequest::get_pending_sync(&self.db.pool).await {
-            Ok(prs) => prs,
-            Err(e) => {
-                error!("Failed to query pending sync PRs: {}", e);
-                return;
-            }
-        };
-
-        if pending.is_empty() {
+/// Registers pending rows on the remote. Open and closed rows go before merged
+/// rows, and a workspace whose open/closed row could not be synced keeps its
+/// merged rows pending, so the remote never sees a merge without its siblings.
+async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
+    let mut pending = match PullRequest::get_pending_sync(pool).await {
+        Ok(prs) => prs,
+        Err(e) => {
+            error!("Failed to query pending sync PRs: {}", e);
             return;
         }
+    };
 
-        debug!("Syncing {} pending PRs to remote", pending.len());
+    if pending.is_empty() {
+        return;
+    }
 
-        for pr in &pending {
-            let pr_api_status = match &pr.pr_status {
-                MergeStatus::Open => PullRequestStatus::Open,
-                MergeStatus::Merged => PullRequestStatus::Merged,
-                MergeStatus::Closed => PullRequestStatus::Closed,
-                MergeStatus::Unknown => continue,
-            };
+    debug!("Syncing {} pending PRs to remote", pending.len());
 
-            let request = UpdatePullRequestApiRequest {
-                url: pr.pr_url.clone(),
-                status: Some(pr_api_status),
-                merged_at: pr.merged_at.map(Some),
-                merge_commit_sha: pr.merge_commit_sha.clone().map(Some),
-            };
+    // Stable sort: merged rows last.
+    pending.sort_by_key(|pr| matches!(pr.pr_status, MergeStatus::Merged));
+    let mut deferred_workspaces = std::collections::HashSet::new();
 
-            match client.update_pull_request(request).await {
-                Ok(_) => {
-                    if let Err(e) = PullRequest::mark_synced(&self.db.pool, &pr.id).await {
-                        error!("Failed to mark PR #{} as synced: {}", pr.pr_number, e);
-                    }
-                }
-                Err(RemoteClientError::Http { status: 404, .. }) => {
-                    if let Some(workspace_id) = pr.workspace_id {
-                        let request = UpsertPullRequestRequest {
-                            url: pr.pr_url.clone(),
-                            number: pr.pr_number as i32,
-                            status: pr_api_status,
-                            merged_at: pr.merged_at,
-                            merge_commit_sha: pr.merge_commit_sha.clone(),
-                            target_branch_name: pr.target_branch_name.clone(),
-                            local_workspace_id: workspace_id,
-                        };
-                        remote_sync::sync_pr_to_remote(client, request).await;
-                        if let Err(e) = PullRequest::mark_synced(&self.db.pool, &pr.id).await {
-                            error!("Failed to mark PR #{} as synced: {}", pr.pr_number, e);
+    for pr in &pending {
+        let is_merged = matches!(pr.pr_status, MergeStatus::Merged);
+        if is_merged
+            && pr
+                .workspace_id
+                .is_some_and(|id| deferred_workspaces.contains(&id))
+        {
+            debug!(
+                "Deferring merged PR #{} until its sibling PRs reach the remote",
+                pr.pr_number
+            );
+            continue;
+        }
+        let pr_api_status = match &pr.pr_status {
+            MergeStatus::Open => PullRequestStatus::Open,
+            MergeStatus::Merged => PullRequestStatus::Merged,
+            MergeStatus::Closed => PullRequestStatus::Closed,
+            MergeStatus::Unknown => continue,
+        };
+
+        let request = UpdatePullRequestApiRequest {
+            url: pr.pr_url.clone(),
+            status: Some(pr_api_status),
+            merged_at: pr.merged_at.map(Some),
+            merge_commit_sha: pr.merge_commit_sha.clone().map(Some),
+        };
+
+        let mut settled = false;
+        match client.update_pull_request(request).await {
+            Ok(_) => settled = true,
+            Err(RemoteClientError::Http { status: 404, .. }) => {
+                if let Some(workspace_id) = pr.workspace_id {
+                    let request = UpsertPullRequestRequest {
+                        url: pr.pr_url.clone(),
+                        number: pr.pr_number as i32,
+                        status: pr_api_status,
+                        merged_at: pr.merged_at,
+                        merge_commit_sha: pr.merge_commit_sha.clone(),
+                        target_branch_name: pr.target_branch_name.clone(),
+                        local_workspace_id: workspace_id,
+                    };
+                    match remote_sync::try_sync_pr_to_remote(client, request).await {
+                        outcome if outcome.is_settled() => settled = true,
+                        remote_sync::SyncOutcome::AuthRequired => {
+                            debug!("PR sync sweep stopped: not authenticated");
+                            return;
                         }
-                    } else {
-                        warn!(
-                            "PR #{} not found on remote and has no workspace, removing local record",
-                            pr.pr_number
-                        );
-                        if let Err(e) = PullRequest::delete(&self.db.pool, &pr.id).await {
-                            error!("Failed to delete orphaned local PR: {}", e);
-                        }
+                        _ => {}
                     }
-                }
-                Err(RemoteClientError::Auth) => {
-                    debug!("PR sync sweep stopped: not authenticated");
-                    return;
-                }
-                Err(e) => {
-                    error!(
-                        "Failed to sync PR #{} status to remote: {}",
-                        pr.pr_number, e
+                } else {
+                    warn!(
+                        "PR #{} not found on remote and has no workspace, removing local record",
+                        pr.pr_number
                     );
+                    if let Err(e) = PullRequest::delete(pool, &pr.id).await {
+                        error!("Failed to delete orphaned local PR: {}", e);
+                    }
+                    continue;
                 }
             }
+            Err(RemoteClientError::Auth) => {
+                debug!("PR sync sweep stopped: not authenticated");
+                return;
+            }
+            Err(e) => {
+                error!(
+                    "Failed to sync PR #{} status to remote: {}",
+                    pr.pr_number, e
+                );
+            }
+        }
+
+        if settled {
+            if let Err(e) = PullRequest::mark_synced(pool, &pr.id).await {
+                error!("Failed to mark PR #{} as synced: {}", pr.pr_number, e);
+            }
+        } else if !is_merged && let Some(id) = pr.workspace_id {
+            deferred_workspaces.insert(id);
         }
     }
 }

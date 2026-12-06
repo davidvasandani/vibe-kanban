@@ -1,77 +1,51 @@
 # Tasks: Discover externally opened pull requests
 
-**Plan**: `./plan.md`
+**Plan**: `./plan.md` (see its "Corrections from analysis" section, which supersedes older text)
 
-Tasks are ordered by dependency. Tasks marked **[P]** touch independent files
-and may run in parallel within their group. Each task names the file(s) it
-changes.
+Tasks are ordered by dependency. **[P]** tasks touch independent files.
+Annotations: **DONE** code landed, **UNVERIFIED** written but not yet compiled/run, **REPLACED** superseded by a correction, **DROPPED** unnecessary.
 
-**Scope decision (resolves OQ-1):** the initial discovery scope is active
-GitHub workspace repos that lack a `pull_requests` row. "Active" means the
-workspace is not archived and has a worktree. The repo needs a supported GitHub
-remote. Repos that already have a row are not looked up.
-
-## Phase 1: Verification of assumptions (before code that depends on them)
-- [ ] T001 [P] (T-G1) Confirm the installed `gh pr list --json` field names `headRepository`, `headRepositoryOwner`, `createdAt` and the null-fork shape. Save real-shaped fixtures in `crates/git-host/src/services/github/testdata/pr_list_discovery.json`
-- [ ] T002 [P] (T-R1) Check whether `sync_status_from_workflow_signal` (WorkMerged) writes `workspace_archive_events`. Record the answer in `specs/vk/65aa/research.md`
-- [ ] T003 [P] (T-R2) Check that `PullRequestIssueRepository::create` is idempotent across repeated PUTs. Record the answer in `specs/vk/65aa/research.md`
-- [ ] T004 [P] (T-D1) Confirm the `workspaces` / `workspace_repos` / `repos` columns for the eligibility query (`archived`, `worktree_deleted`, repo path). Record them in `specs/vk/65aa/data-model.md`
+## Phase 1: Verification of assumptions
+- [ ] T001 [P] Confirm `gh pr list --json` field names `headRepository{name}`, `headRepositoryOwner{login}`, `createdAt` against the installed gh. **PARTIAL**: parser tests use inline fixtures in the documented gh shape; running `gh pr list --json` needs approval and was not done.
+- [ ] T002 [P] Check whether `sync_status_from_workflow_signal` (WorkMerged) writes `workspace_archive_events`; record in `research.md`.
+- [ ] T003 [P] Check `PullRequestIssueRepository::create` is idempotent across repeated PUTs; record in `research.md`.
+- [ ] T004 [P] Confirm `workspaces` / `workspace_repos` / `repos` columns for the eligibility query; record in `data-model.md`.
 
 ## Phase 2: Provider lookup (`git-host`)
-- [ ] T005 Add `head_repo: Option<String>` and `created_at: Option<DateTime<Utc>>` to `PullRequestDetail`. Set `None` in every existing constructor, including Azure, in `crates/git-host/src/types.rs` and `crates/git-host/src/services/azure/` (depends on T001)
-- [ ] T006 Extend `GhCli::list_prs_for_branch` in `crates/git-host/src/services/github/cli.rs`. Request the three new fields, pass `--limit 100`, and return an error when the result count reaches the limit. Map `head_repo` as `owner/name`, or `None` if either part is null (depends on T005)
-- [ ] T007 Add parser tests in `crates/git-host/src/services/github/cli.rs` (`#[cfg(test)]`) using the T001 fixtures. Cover a normal fork, a deleted fork, and a truncated list that returns an error (depends on T006)
-- [ ] T008 Regenerate the shared TS types in `shared/types.ts` with `pnpm run generate-types` (do not hand-edit). Source: `crates/server/src/bin/generate_types.rs` (depends on T005)
+- [x] T005 **REPLACED**: do not add fields to `PullRequestDetail`. Added internal `PrDiscoveryCandidate` / `PrDiscovery` in `crates/git-host/src/types.rs` (no TS derive).
+- [x] T006 **REPLACED**: `list_prs_for_branch` untouched. Added `GhCli::discover_prs_for_branch` (`--limit 100`, error at the limit, `owner/name` head repo) and trait method `discover_prs_for_branch` (default `UnsupportedProvider`, GitHub impl with retry). **UNVERIFIED** (not compiled).
+- [x] T007 Parser tests in `crates/git-host/src/github/cli.rs`: normal fork, deleted fork/missing time, truncated list. **UNVERIFIED** (not run).
+- [ ] T008 **DROPPED**: no public type changed, so no `generate-types` change. Still run `generate-types:check` in T028.
 
 ## Phase 3: Persistence (`db`)
-- [ ] T009 [P] Add `Workspace::record_archive_intent_in(conn, …)` in `crates/db/src/models/workspace.rs`. Make `record_archive_intent(&pool, …)` delegate to it with no behaviour change
-- [ ] T010 [P] Add `InsertOutcome` and `PullRequest::insert_discovered(conn, …)` in `crates/db/src/models/pull_request.rs`. Use `INSERT … ON CONFLICT(pr_url) DO NOTHING` with the provider's status, `merged_at` and `merge_commit_sha`. Read back by URL and return `OwnedElsewhere` on an owner mismatch
-- [ ] T011 Add the eligibility query (active workspace, GitHub repo, no `pull_requests` row for `(workspace, repo)`) in `crates/db/src/models/workspace.rs` (depends on T004, T010)
-- [ ] T012 Add `db` tests in `crates/db/src/models/pull_request.rs` and `crates/db/src/models/workspace.rs`. Use in-memory migrated SQLite. Cover a fresh insert, a repeat that returns `Existing`, `OwnedElsewhere` untouched, `record_archive_intent_in` idempotence, and the eligibility filter (depends on T009, T010, T011)
-- [ ] T013 Run `pnpm run prepare-db` and commit the updated `crates/db/.sqlx/` cache (depends on T009, T010, T011)
+- [ ] T009 [P] `Workspace::record_archive_intent_in(conn, …)`; `record_archive_intent` delegates.
+- [ ] T010 [P] `InsertOutcome` and `PullRequest::insert_discovered(conn, …)` (`ON CONFLICT(pr_url) DO NOTHING`, owner check → `OwnedElsewhere`).
+- [ ] T011 Eligibility query (active workspace with worktree, repo, **no filter on existing `pull_requests` rows**) (depends on T004).
+- [ ] T012 `db` tests: fresh insert, repeat → `Existing`, `OwnedElsewhere` untouched, intent idempotence, eligibility including a repo with a tracked side PR.
+- [ ] T013 `pnpm run prepare-db`; commit `.sqlx` cache.
 
-## Phase 4: Remote sync retry fix (`services`)
-- [ ] T014 [P] Add `SyncOutcome` and `try_sync_pr_to_remote` in `crates/services/src/services/remote_sync.rs`. Keep `sync_pr_to_remote` as a thin wrapper with an unchanged signature
-- [ ] T015 Make the 404 branch of `sync_pending_to_remote` in `crates/services/src/services/pr_monitor.rs` call `mark_synced` only for `Synced | NotApplicable`. `Retry` leaves the row pending. Auth still stops the sweep (depends on T014)
-- [ ] T016 Add sync-outcome tests in `crates/services/src/services/remote_sync.rs` using the local TCP fake from `lifecycle_tests`. Cover PATCH 404 then PUT 500 (row stays pending), a following PUT 200 (synced), workspace absent (`NotApplicable`) and auth (depends on T014, T015)
+## Phase 4: Remote sync (`services`)
+- [ ] T014 [P] `SyncOutcome` + `try_sync_pr_to_remote` in `remote_sync.rs` (`NotApplicable` only for workspace-absent; auth and other errors → `Retry`). `sync_pr_to_remote` stays a wrapper.
+- [ ] T015 404 branch of `sync_pending_to_remote` marks synced only for `Synced | NotApplicable`; auth stops the sweep, row stays pending.
+- [ ] T015a Sweep ordering: sync pending open/closed rows before merged; a `Retry` for a workspace's non-merged row defers that workspace's merged rows this tick (depends on T015).
+- [ ] T016 Tests with the local TCP fake: PATCH 404 → PUT 500 stays pending; auth stays pending; workspace absent marks synced; ordering/deferral.
 
 ## Phase 5: Discovery logic (`services`)
-- [ ] T017 Add `Selection` and the pure `select_candidate` in `crates/services/src/services/pr_discovery.rs` (new, registered in `crates/services/src/services/mod.rs`). Follow the contract's rule order (depends on T005)
-- [ ] T018 [P] Add `select_candidate` tests in `crates/services/src/services/pr_discovery.rs`. Cover every mixed open/merged/closed pair as `Ambiguous`, stale PR rejected, stale plus newer attaches the newer one, a very old workspace with an old-but-after PR attaches, fork same branch, other branch, `head_repo None`, `created_at None`, empty `head_branch`, and a case-insensitive repo match (depends on T017)
-- [ ] T019 Add `RepoLookup`, `DiscoveryOutcome` and `apply_discoveries(pool, workspace, lookups)` in `crates/services/src/services/pr_discovery.rs`. Behaviour:
-  - Merged attaches are deferred if any lookup failed.
-  - One SQLite transaction per workspace.
-  - The intent is written only when a merged row was newly inserted and `count_open` is 0 (depends on T009, T010, T017)
-- [ ] T020 Add `apply_discoveries` tests in `crates/services/src/services/pr_discovery.rs`. Cover:
-  - open attach: row `open`, `synced_at NULL`, present in `get_open` and `get_pending_sync`
-  - merged attach: provider `merged_at`, one `pr_merged` intent, admission passes
-  - closed attach: no intent
-  - two runs: one row, one intent, no new lifecycle work
-  - failed then found: one row
-  - FR-8 multi-repo ordering: merged plus sibling open writes no intent, merged plus failed sibling is deferred, all healthy writes the intent (depends on T019)
-- [ ] T021 Split `try_archive_workspace` into "record intent" and a shared post-commit tail (`archive_workspace_automatically` + `pr_merged` analytics) in `crates/services/src/services/pr_monitor.rs`. The tracked path must behave exactly as before (depends on T009)
-- [ ] T022 Implement `discover_external_prs` in `crates/services/src/services/pr_monitor.rs`:
-  - Load eligible repos (T011) and group them by workspace.
-  - Skip non-GitHub providers.
-  - Resolve the expected head via `resolve_remote_for_branch` and `parse_github_repo`, and the lookup remote via the target branch.
-  - Resolve credentials with `github_credentials::resolve_for_repo` per repo.
-  - Call `list_prs_for_branch` and then `select_candidate`.
-  - Log failures with repo, workspace and credential owner source, with no token material. Log environmental errors at `warn!`.
-  - Pass the results to `apply_discoveries`, then run the shared tail (T021) (depends on T006, T011, T017, T019, T021)
-- [ ] T023 Wire `discover_external_prs` into `PrMonitorService::start` in `crates/services/src/services/pr_monitor.rs`. It runs on the interval tick only, before `check_all_open_prs`, and not on `sync_notify` (depends on T022)
+- [ ] T017 `pr_discovery.rs` (new): `Selection`, pure `select_candidate` (identity rules, already-tracked URLs removed, FR-5a, dedupe, exactly one).
+- [ ] T017a [P] Pure `unique_identities` (skip identities shared by 2+ candidates) and `due_for_discovery` (interval + batch, LRU, no starvation).
+- [ ] T018 [P] Tests for T017/T017a: all mixed-state pairs ambiguous, stale/reused head, tracked side PR does not hide the workspace PR, fork/other branch/None identity, case-insensitive repo, duplicate registrations, cross-workspace duplicate, batch rotation reaches all repos.
+- [ ] T019 `apply_discoveries` (one SQLite transaction per workspace; merged deferred if any sibling lookup failed or any sibling open/closed attach is not yet recorded; intent only when merged newly inserted and `count_open == 0`).
+- [ ] T020 `apply_discoveries` tests (open, merged, closed, repeat, failed-then-found, FR-8 ordering).
+- [ ] T021 Split `try_archive_workspace` into intent + shared tail (behaviour unchanged for the tracked path).
+- [ ] T022 `discover_external_prs` in `pr_monitor.rs`: eligible → identities → unique → due batch → `resolve_for_repo` + `discover_prs_for_branch` → select → apply → shared tail. Log failures without token material.
+- [ ] T023 Wire into `start()` on the interval tick only, before `check_all_open_prs`.
 
 ## Phase 6: Validation
-- [ ] T024 Add a credential-routing test or assertion in `crates/services/src/services/pr_monitor.rs` that discovery lookups take `(repo_path, target remote URL)` and call `resolve_for_repo`. The existing `github_credentials` tests must keep passing (depends on T022)
-- [ ] T025 FR-11 remote-sync parity check: assert that a discovered merged PR sends the same `UpsertPullRequestRequest` shape as the tracked sweep, including `merged_at`, in `crates/services/src/services/pr_monitor.rs` tests. Use the T002 answer to choose what the remote side asserts (depends on T002, T020, T015)
-- [ ] T026 [P] Update documentation: add a short "external PR discovery" note to the PR monitoring docs, if one exists, under `docs/` (depends on T023)
-- [ ] T027 Update the status of `specs/vk/65aa/plan.md` (resolve OQ-1 as the adopted scope) and move the "Follow-ups" in `specs/vk/65aa/research.md` into issues (depends on T023)
-- [ ] T028 Run the full verification list: `pnpm install --frozen-lockfile`, `pnpm run generate-types:check`, `pnpm run prepare-db` (no diff), `cargo test --workspace`, `pnpm run check`, `pnpm run lint`, `pnpm run format` (depends on T008, T013, T016, T020, T023, T024, T025)
-- [ ] T029 Run independent review passes on the git/credential-adjacent parts (`crates/services/src/services/pr_monitor.rs`, `crates/services/src/services/pr_discovery.rs`). Expect 3–4 passes, with a direct unit test per fix (depends on T028)
+- [ ] T024 Credential-routing assertion (lookup uses `(repo_path, target remote URL)` and `resolve_for_repo`).
+- [ ] T025 Remote parity: discovered merged PR yields the same `UpsertPullRequestRequest` shape (uses T002).
+- [ ] T026 [P] Docs note if a PR-monitoring doc exists.
+- [ ] T027 Update plan status; record follow-ups in `research.md` only (**no external issues**).
+- [ ] T028 Regression: `pnpm install --frozen-lockfile`, `generate-types:check`, `prepare-db` no diff, `cargo test --workspace`, `pnpm run check`, `pnpm run lint`, `pnpm run format`.
+- [ ] T029 **DEFERRED by instruction**: no review, wiki or PR in this pass.
 
-<!--
-Conventions:
-- `T001` … task ids are stable and referenced by the dependency graph.
-- `[P]` … parallel-safe (independent files). Omit for tasks that must be serial.
-- `[ ]` / `[x]` … completion checkbox, toggled from the workbench.
-- `(T-G1)`, `(T-R1)`, `(T-R2)`, `(T-D1)` … the verification item ids from plan.md and research.md.
--->
+Staging: stage only the Phase-10 files when done; no commit/PR.

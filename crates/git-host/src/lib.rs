@@ -12,7 +12,7 @@ use enum_dispatch::enum_dispatch;
 pub use types::{
     CheckSource, ChecksOverall, CreatePrRequest, GitHostError, MergeGate, MergeMethod,
     MergeOutcome, MergeRefusal, PrCheck, PrChecks, PrComment, PrCommentAuthor, PrReference,
-    PrReviewComment, PrState, ProviderKind, PullRequestDetail, ReviewCommentUser, SourceCoverage,
+    PrDiscovery, PrDiscoveryCandidate, PrReviewComment, PrState, ProviderKind, PullRequestDetail, ReviewCommentUser, SourceCoverage,
     SourceRead, SourceState, UnifiedPrComment, UpdatePrFields, aggregate_checks, merge_gate,
     parse_pr_reference, same_repo,
 };
@@ -38,6 +38,18 @@ pub trait GitHostProvider: Send + Sync {
         remote_url: &str,
         branch_name: &str,
     ) -> Result<Vec<PullRequestDetail>, GitHostError>;
+
+    /// Every PR (any state) whose head branch name is `branch_name`, with the
+    /// identity needed to tell forks and reused branch names apart. Errors
+    /// rather than truncating, so a short list is always complete.
+    async fn discover_prs_for_branch(
+        &self,
+        _repo_path: &Path,
+        _remote_url: &str,
+        _branch_name: &str,
+    ) -> Result<PrDiscovery, GitHostError> {
+        Err(GitHostError::UnsupportedProvider)
+    }
 
     async fn get_pr_comments(
         &self,
