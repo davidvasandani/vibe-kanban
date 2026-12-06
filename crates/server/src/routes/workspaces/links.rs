@@ -6,9 +6,7 @@ use axum::{
     response::Json as ResponseJson,
     routing::{delete, post},
 };
-use db::models::{
-    merge::MergeStatus, pr_discovery, pull_request::PullRequest, workspace::Workspace,
-};
+use db::models::{merge::MergeStatus, pull_request::PullRequest, workspace::Workspace};
 use deployment::Deployment;
 use serde::Deserialize;
 use services::services::{diff_stream, remote_client::RemoteClientError, remote_sync};
@@ -83,8 +81,8 @@ pub async fn link_workspace(
             };
             // A merge under an archive hold stays out: the monitor sweep sends
             // it once discovery has decided, as with every other sync path.
-            let held = match pr_discovery::has_merge_hold(&pool, ws_id).await {
-                Ok(held) => held,
+            let held = match PullRequest::held_merge_urls(&pool, ws_id).await {
+                Ok(urls) => urls,
                 Err(e) => {
                     tracing::error!(
                         "Failed to read archive holds for workspace {}: {}",
@@ -95,7 +93,7 @@ pub async fn link_workspace(
                 }
             };
             for pr in pull_requests {
-                if held && matches!(pr.pr_status, MergeStatus::Merged) {
+                if held.contains(&pr.pr_url) {
                     continue;
                 }
                 let pr_status = match pr.pr_status {

@@ -10,7 +10,7 @@ One migration (`20261206000000_pr_archive_hold.sql`): `pull_requests.archive_hol
 
 Writers: `PullRequest::record_merge` (tracked poll: `NULL` if another row of the workspace is open, else `pending`), and discovery (`insert_discovered`, `refresh_closed`: `pending` for a merge). Decisions are made only by `apply_discoveries` (one `BEGIN IMMEDIATE` transaction, with the archive intent) for merges in the `held_urls` snapshot taken before the provider reads, plus merges it recorded itself.
 
-Sync eligibility is part of the `get_pending_sync` statement: a merged row is excluded while any merged row of its workspace has a hold, so hold and row snapshot cannot disagree. Holds do not touch `updated_at`, so `mark_synced_by_url(read_at)` is unaffected.
+Sync eligibility is part of the `get_pending_sync` statement: a merged row is excluded when it has a hold itself or while any merged row of its workspace is `pending` (an `open_sibling` hold excludes only its own merge), so hold and row snapshot cannot disagree. Holds do not touch `updated_at`, so `mark_synced_by_url(read_at)` is unaffected.
 
 ## Existing tables used
 - `pull_requests` (`crates/db/migrations/20260311000000_add_tracked_prs.sql`): `id`, `workspace_id`, `repo_id`, `pr_url UNIQUE`, `pr_number`, `pr_status` (`open|merged|closed|unknown`), `target_branch_name`, `merged_at`, `merge_commit_sha`, `created_at`, `updated_at`, `synced_at`. A discovered row looks like an app-created one. `synced_at` is `NULL` on insert, so the pending-sync sweep picks it up.

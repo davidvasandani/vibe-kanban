@@ -1009,25 +1009,39 @@ mod sweep_tests {
     }
 
     #[tokio::test]
-    async fn held_merge_is_not_sent_in_any_hold_state_and_is_sent_once_released() {
+    async fn pending_hold_blocks_the_workspace_merges_until_released() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
         let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
-        // A merged sibling without its own hold is held back with it.
+        // A merged sibling without its own hold is held back by a pending one.
         registered_row(&pool, ws, 13, MergeStatus::Merged).await;
         let (url, log) = fake_remote(|_, _| 200).await;
         let (client, _dir) = client(&url);
-        for hold in ["pending", "open_sibling"] {
-            set_hold(&pool, &merged, Some(hold)).await;
-            sync_pending_rows(&pool, &client).await;
-            assert_eq!(pending(&pool).await, 0, "hold {hold}");
-            assert_eq!(unsynced(&pool).await, 2, "hold {hold}");
-            assert!(log.lock().unwrap().is_empty(), "hold {hold}");
-        }
+        set_hold(&pool, &merged, Some("pending")).await;
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(unsynced(&pool).await, 2);
+        assert!(log.lock().unwrap().is_empty());
         set_hold(&pool, &merged, None).await;
         sync_pending_rows(&pool, &client).await;
-        assert_eq!(pending(&pool).await, 0);
         assert_eq!(unsynced(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn open_sibling_hold_never_sends_its_merge_but_not_a_later_one() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let merged = registered_row(&pool, ws, 11, MergeStatus::Merged).await;
+        registered_row(&pool, ws, 13, MergeStatus::Merged).await;
+        set_hold(&pool, &merged, Some("open_sibling")).await;
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        for _ in 0..2 {
+            sync_pending_rows(&pool, &client).await;
+            assert_eq!(unsynced(&pool).await, 1);
+        }
+        let log = log.lock().unwrap();
+        assert!(log.iter().all(|l| !l.contains("pull/11")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("pull/13")), "{log:?}");
     }
 
     #[tokio::test]

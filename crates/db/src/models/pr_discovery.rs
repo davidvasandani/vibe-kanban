@@ -222,19 +222,6 @@ pub async fn held_workspaces(pool: &SqlitePool) -> Result<Vec<Uuid>, sqlx::Error
     .await
 }
 
-/// Whether any merge of the workspace carries a hold, in either state: the
-/// same condition `PullRequest::get_pending_sync` applies to keep merged rows
-/// from the remote.
-pub async fn has_merge_hold(pool: &SqlitePool, workspace_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pull_requests
-         WHERE workspace_id = ? AND pr_status = 'merged' AND archive_hold IS NOT NULL)",
-    )
-    .bind(workspace_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// URLs of the workspace's merges waiting on discovery. Read before the provider is queried:
 /// only a merge held before the lookups started may be decided by them.
 pub async fn held_urls(pool: &SqlitePool, workspace_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
@@ -934,17 +921,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_hold_check_covers_both_states_for_the_link_route() {
+    async fn open_sibling_hold_holds_only_its_own_merge_and_later_merges_pass() {
         let pool = pool().await;
         let (ws, repos) = workspace_with_repos(&pool, 2).await;
-        assert!(!has_merge_hold(&pool, ws).await.unwrap());
         tracked_merge(&pool, ws, repos[0], 39).await;
-        assert!(has_merge_hold(&pool, ws).await.unwrap());
+        let held = |pool: SqlitePool| async move {
+            PullRequest::held_merge_urls(&pool, ws).await.unwrap()
+        };
+        // Pending holds every merged row of the workspace.
+        assert_eq!(held(pool.clone()).await.len(), 1);
         apply(&pool, ws, &[healthy(repos[0]), open_sibling(repos[1])])
             .await
             .unwrap();
         assert_eq!(hold_of(&pool, 39).await.as_deref(), Some("open_sibling"));
-        assert!(has_merge_hold(&pool, ws).await.unwrap());
+        assert_eq!(
+            held(pool.clone()).await,
+            vec![pr(39, MergeStatus::Open).url]
+        );
+        // The sibling shows up merged; a later merge decides on its own.
+        tracked_merge(&pool, ws, repos[1], 40).await;
+        assert_eq!(held(pool.clone()).await.len(), 2, "pending #40 holds both");
+        let report = apply(&pool, ws, &[healthy(repos[0]), healthy(repos[1])])
+            .await
+            .unwrap();
+        assert_eq!(report.merge_intents.len(), 1, "only #40 archives");
+        assert_eq!(
+            report.merge_intents[0].pr_url,
+            pr(40, MergeStatus::Open).url
+        );
+        assert_eq!(
+            held(pool.clone()).await,
+            vec![pr(39, MergeStatus::Open).url]
+        );
+        assert_eq!(
+            pending_sync_urls(&pool).await,
+            vec![pr(40, MergeStatus::Open).url]
+        );
     }
 
     #[tokio::test]

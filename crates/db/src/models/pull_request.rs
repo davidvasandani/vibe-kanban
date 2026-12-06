@@ -324,21 +324,41 @@ impl PullRequest {
         .await
     }
 
+    /// Merged rows the remote must not see yet, as a SQL predicate on alias
+    /// `p`. A row with its own hold is excluded, and while any merge of its
+    /// workspace is `pending` every merged row is: the remote would archive on
+    /// them. A terminal `open_sibling` hold excludes only its own merge, so a
+    /// later merge that passed its own decision still reaches the remote.
+    const MERGE_HELD: &str = "(p.pr_status = 'merged' AND (p.archive_hold IS NOT NULL
+        OR (p.workspace_id IS NOT NULL AND EXISTS (SELECT 1 FROM pull_requests h
+            WHERE h.workspace_id = p.workspace_id AND h.pr_status = 'merged'
+              AND h.archive_hold = 'pending'))))";
+
     /// Rows to send to the remote. Eligibility is decided in the same statement
-    /// that reads the rows, so a hold can never change between the two: a merged
-    /// row is excluded while any merged row of its workspace carries an archive
-    /// hold, because the remote would archive on that merge. Dynamic SQL, so no
-    /// offline query cache entry.
+    /// that reads the rows, so a hold can never change between the two.
+    /// Dynamic SQL, so no offline query cache entry.
     pub async fn get_pending_sync(pool: &SqlitePool) -> Result<Vec<PullRequest>, sqlx::Error> {
-        sqlx::query_as::<_, PullRequest>(
+        sqlx::query_as::<_, PullRequest>(&format!(
             "SELECT p.* FROM pull_requests p
              WHERE (p.synced_at IS NULL OR p.synced_at < p.updated_at)
-               AND NOT (p.pr_status = 'merged' AND p.workspace_id IS NOT NULL
-                        AND EXISTS (SELECT 1 FROM pull_requests h
-                                    WHERE h.workspace_id = p.workspace_id
-                                      AND h.pr_status = 'merged'
-                                      AND h.archive_hold IS NOT NULL))",
-        )
+               AND NOT {}",
+            Self::MERGE_HELD
+        ))
+        .fetch_all(pool)
+        .await
+    }
+
+    /// URLs of a workspace's merged rows that `get_pending_sync` would hold
+    /// back, for paths that send a workspace's rows directly.
+    pub async fn held_merge_urls(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(&format!(
+            "SELECT p.pr_url FROM pull_requests p WHERE p.workspace_id = ? AND {}",
+            Self::MERGE_HELD
+        ))
+        .bind(workspace_id)
         .fetch_all(pool)
         .await
     }
