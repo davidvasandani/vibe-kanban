@@ -225,10 +225,13 @@ fn github_remote(
 ) -> Result<Option<GitHubRemote>, ()> {
     // A remote-tracking target such as `upstream/main` names its remote itself;
     // a local branch names it through its tracking configuration.
-    if let Ok(remote) = git.get_remote_from_branch_name(path, branch)
-        && let Some(repo) = parse_github_repo(&remote.url)
-    {
-        return Ok(Some((remote.url, repo)));
+    if let Ok(remote) = git.get_remote_from_branch_name(path, branch) {
+        if let Some(repo) = parse_github_repo(&remote.url) {
+            return Ok(Some((remote.url, repo)));
+        }
+        if is_hosted_url(&remote.url) {
+            return Ok(None);
+        }
     }
     if let Some(name) = tracking_or_default_remote(path, branch, remotes)?
         && let Some(remote) = remotes.iter().find(|r| r.name == name)
@@ -780,5 +783,21 @@ mod tests {
         assert!(is_hosted_url("git@gitlab.com:o/r.git"));
         assert!(!is_hosted_url("/srv/shared/repositories/abc"));
         assert!(!is_hosted_url("file:///srv/x"));
+    }
+
+    #[test]
+    fn hosted_non_github_remote_tracking_target_is_not_replaced_by_origin() {
+        let dir = checkout(&[
+            ("origin", "https://github.com/me/Repo.git"),
+            ("upstream", "https://gitlab.com/o/r.git"),
+        ]);
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/upstream/main", "HEAD"],
+        );
+        assert!(!matches!(
+            resolve_target(&GitService::new(), dir.path(), "upstream/main", "feat"),
+            Resolution::Target(_)
+        ));
     }
 }

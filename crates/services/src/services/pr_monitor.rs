@@ -306,6 +306,15 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         merged_at: chrono::DateTime<Utc>,
     ) -> Result<(), PrMonitorError> {
         self.deferred_archives.lock().unwrap().remove(&workspace_id);
+        // A known open PR already keeps the workspace active; deferring would
+        // let a later close of that PR archive it on this old merge.
+        if PullRequest::count_open_for_workspace(&self.db.pool, workspace_id).await? > 0 {
+            info!(
+                "PR #{} was merged, leaving workspace {} active with open PR(s)",
+                pr_number, workspace_id
+            );
+            return Ok(());
+        }
         if !self.discover_now(workspace_id).await? {
             warn!(
                 "PR #{} merged, but discovery of {} is incomplete; deciding archival later",

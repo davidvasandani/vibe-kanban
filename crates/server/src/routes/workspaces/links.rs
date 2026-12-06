@@ -66,6 +66,8 @@ pub async fn link_workspace(
         let ws_id = workspace.id;
         let client = client.clone();
         tokio::spawn(async move {
+            // Rows are acknowledged only if unchanged since this read.
+            let version = chrono::Utc::now();
             let pull_requests = match PullRequest::find_by_workspace_id(&pool, ws_id).await {
                 Ok(prs) => prs,
                 Err(e) => {
@@ -96,6 +98,7 @@ pub async fn link_workspace(
                         target_branch_name: pr.target_branch_name,
                         local_workspace_id: ws_id,
                     },
+                    version,
                 )
                 .await;
             }

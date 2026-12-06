@@ -462,8 +462,9 @@ pub async fn create_pr(
                     local_workspace_id: workspace.id,
                 };
                 let pool = pool.clone();
+                let version = chrono::Utc::now();
                 tokio::spawn(async move {
-                    remote_sync::sync_pr_to_remote(&pool, &client, request).await;
+                    remote_sync::sync_pr_to_remote(&pool, &client, request, version).await;
                 });
             }
 
@@ -652,8 +653,9 @@ pub async fn attach_existing_pr(
                 local_workspace_id: workspace.id,
             };
             let pool = pool.clone();
+            let version = chrono::Utc::now();
             tokio::spawn(async move {
-                remote_sync::sync_pr_to_remote(&pool, &client, request).await;
+                remote_sync::sync_pr_to_remote(&pool, &client, request, version).await;
             });
         }
 
