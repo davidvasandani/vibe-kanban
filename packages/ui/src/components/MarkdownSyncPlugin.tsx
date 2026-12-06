@@ -5,8 +5,23 @@ import {
   $convertFromMarkdownString,
   type Transformer,
 } from '@lexical/markdown';
+import { $isCodeNode } from '@lexical/code';
+import { $isLinkNode, type LinkNode } from '@lexical/link';
+import {
+  convertUtcDates,
+  findUtcDateMatches,
+  localizeMatch,
+} from '../lib/utc-date';
 import { TableNode } from '@lexical/table';
-import { $getRoot, type EditorState } from 'lexical';
+import {
+  $copyNode,
+  $getRoot,
+  $isElementNode,
+  $isTextNode,
+  type EditorState,
+  type LexicalNode,
+  type TextNode,
+} from 'lexical';
 import { $hasAutoLinks, AUTO_LINK_UPDATE_TAG } from './ReadOnlyAutoLinkPlugin';
 
 type MarkdownSyncPluginProps = {
@@ -14,8 +29,176 @@ type MarkdownSyncPluginProps = {
   onChange?: (markdown: string) => void;
   onEditorStateChange?: (state: EditorState) => void;
   editable: boolean;
+  utcDateAnchor?: string | null;
   transformers: Transformer[];
 };
+
+/**
+ * Contiguous inline prose: text nodes (including those inside links) joined
+ * across formatting boundaries. Code, line breaks and block boundaries end a
+ * run.
+ */
+function $collectTextRuns(root: LexicalNode): TextNode[][] {
+  const runs: TextNode[][] = [];
+  let current: TextNode[] = [];
+  const flush = () => {
+    if (current.length) runs.push(current);
+    current = [];
+  };
+  const visit = (node: LexicalNode) => {
+    if ($isTextNode(node)) {
+      if (node.isSimpleText()) current.push(node);
+      else flush();
+    } else if ($isElementNode(node) && !$isCodeNode(node)) {
+      const inline = node.isInline();
+      if (!inline) flush();
+      node.getChildren().forEach(visit);
+      if (!inline) flush();
+    } else {
+      flush();
+    }
+  };
+  visit(root);
+  flush();
+  return runs;
+}
+
+/** Rebuild each matching inline run in locale order, preserving its links and styles. */
+function $localizeUtcDates(root: LexicalNode, anchorMs: number | null) {
+  for (const run of $collectTextRuns(root)) {
+    const text = run.map((node) => node.getTextContent()).join('');
+    if (run.length === 1) {
+      if (run[0].hasFormat('code')) continue;
+      const local = convertUtcDates(text, anchorMs);
+      if (local !== text) run[0].setTextContent(local);
+      continue;
+    }
+    const matches = findUtcDateMatches(text);
+    if (!matches.length) continue;
+
+    const spans = run.map((node) => ({ node, start: 0, end: 0 }));
+    let offset = 0;
+    for (const span of spans) {
+      span.start = offset;
+      offset += span.node.getTextContentSize();
+      span.end = offset;
+    }
+    const pieces: { node: TextNode; value: string; format?: number }[] = [];
+    const copyRange = (start: number, end: number) => {
+      for (const span of spans) {
+        const left = Math.max(start, span.start);
+        const right = Math.min(end, span.end);
+        if (left < right)
+          pieces.push({ node: span.node, value: text.slice(left, right) });
+      }
+    };
+    let cursor = 0;
+    for (const match of matches) {
+      if (
+        spans.some(
+          ({ node, start, end }) =>
+            node.hasFormat('code') && start < match.end && end > match.start
+        )
+      )
+        continue;
+      const parts = localizeMatch(match, anchorMs);
+      if (!parts) continue;
+      copyRange(cursor, match.start);
+      const pieceStart = pieces.length;
+      let changesPartialLink = false;
+      for (const part of parts) {
+        const digits = /^\p{Number}+$/u.test(part.text)
+          ? /^\d+/.exec(text.slice(part.offset))?.[0]
+          : undefined;
+        if (
+          digits
+            ? digits === part.text
+            : text.startsWith(part.text, part.offset)
+        ) {
+          copyRange(part.offset, part.offset + part.text.length);
+        } else {
+          const span = spans.find((s) => s.end > part.offset)!;
+          if (part.field) {
+            const fieldLength =
+              /^[A-Za-z0-9]+/.exec(text.slice(part.offset))?.[0].length ?? 0;
+            if (
+              spans.some(
+                (other) =>
+                  other.start > part.offset &&
+                  other.start < part.offset + fieldLength &&
+                  other.node.getParent()?.getKey() !==
+                    span.node.getParent()?.getKey()
+              )
+            ) {
+              changesPartialLink = true;
+              break;
+            }
+          }
+          let format = span.node.getFormat();
+          if (digits) {
+            for (const field of spans) {
+              if (
+                field.end > part.offset &&
+                field.start < part.offset + digits.length
+              )
+                format |= field.node.getFormat();
+            }
+          }
+          pieces.push({ node: span.node, value: part.text, format });
+        }
+      }
+      const retainedParents = new Set(
+        pieces
+          .slice(pieceStart)
+          .map((piece) => piece.node.getParent()?.getKey())
+      );
+      const lostLink = spans.some(({ node, start, end }) => {
+        const link = node.getParent();
+        return (
+          start < match.end &&
+          end > match.start &&
+          $isLinkNode(link) &&
+          !retainedParents.has(link.getKey())
+        );
+      });
+      if (changesPartialLink || lostLink) {
+        pieces.length = pieceStart;
+        copyRange(match.start, match.end);
+      }
+      cursor = match.end;
+    }
+    if (!cursor) continue;
+    copyRange(cursor, text.length);
+
+    const first = run[0];
+    const parent = first.getParent();
+    const insertion = $isLinkNode(parent) ? parent : first;
+    if ($isLinkNode(parent)) {
+      const prefix = first.getPreviousSiblings();
+      if (prefix.length)
+        insertion.insertBefore($copyNode(parent).append(...prefix));
+    }
+    let currentLink: LinkNode | null = null;
+    let sourceLink: LinkNode | null = null;
+    for (const piece of pieces) {
+      const link = piece.node.getParent();
+      const node = $copyNode(piece.node).setTextContent(piece.value);
+      if (piece.format !== undefined) node.setFormat(piece.format);
+      if ($isLinkNode(link)) {
+        if (!currentLink || !sourceLink?.is(link)) {
+          currentLink = $copyNode(link);
+          insertion.insertBefore(currentLink);
+          sourceLink = link;
+        }
+        currentLink.append(node);
+      } else {
+        currentLink = null;
+        insertion.insertBefore(node);
+      }
+    }
+    for (const node of run) node.remove();
+  }
+}
 
 /**
  * Handles bidirectional markdown synchronization between Lexical editor and external state.
@@ -27,6 +210,7 @@ export function MarkdownSyncPlugin({
   onChange,
   onEditorStateChange,
   editable,
+  utcDateAnchor,
   transformers,
 }: MarkdownSyncPluginProps) {
   const [editor] = useLexicalComposerContext();
@@ -34,8 +218,15 @@ export function MarkdownSyncPlugin({
   const previousValueRef = useRef<string>();
   const prevTransformersRef = useRef(transformers);
 
+  const anchor = editable ? undefined : utcDateAnchor;
+  const previousAnchor = useRef(anchor);
+
   // Detect transformer changes and force re-parse
-  if (transformers !== prevTransformersRef.current) {
+  if (
+    transformers !== prevTransformersRef.current ||
+    previousAnchor.current !== anchor
+  ) {
+    previousAnchor.current = anchor;
     prevTransformersRef.current = transformers;
     lastSerializedRef.current = undefined;
   }
@@ -115,6 +306,9 @@ export function MarkdownSyncPlugin({
             $getRoot().clear();
           } else {
             $convertFromMarkdownString(value, transformers);
+            if (anchor !== undefined) {
+              $localizeUtcDates($getRoot(), anchor ? Date.parse(anchor) : null);
+            }
           }
 
           // Only position cursor at end if editor already has focus (user is actively editing)
@@ -152,7 +346,7 @@ export function MarkdownSyncPlugin({
     } catch (err) {
       console.error('Failed to parse markdown', err);
     }
-  }, [editor, value, transformers, editable]);
+  }, [editor, value, transformers, editable, anchor]);
 
   // Handle editor changes (editor → external)
   useEffect(() => {
@@ -165,6 +359,7 @@ export function MarkdownSyncPlugin({
       // ReadOnlyAutoLinkPlugin). In an editable editor an auto link can only
       // be user content (pasted from a rendered message), so it syncs.
       if (
+        anchor !== undefined ||
         !onChange ||
         tags.has(AUTO_LINK_UPDATE_TAG) ||
         (!editor.isEditable() && editorState.read($hasAutoLinks))
@@ -181,7 +376,7 @@ export function MarkdownSyncPlugin({
       lastSerializedRef.current = markdown;
       onChange(markdown);
     });
-  }, [editor, onChange, onEditorStateChange, transformers]);
+  }, [editor, onChange, onEditorStateChange, transformers, anchor]);
 
   return null;
 }
