@@ -1579,6 +1579,41 @@ impl GitService {
         Ok(repo.find_branch(branch_name, BranchType::Local).is_ok())
     }
 
+    /// Pick one unused local branch across every repository in a new workspace.
+    pub fn available_workspace_branch(
+        &self,
+        paths: &[PathBuf],
+        original: &str,
+        suffix: &str,
+    ) -> Result<String, GitServiceError> {
+        let repos = paths
+            .iter()
+            .map(|path| self.open_repo(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut candidate = original.to_owned();
+        for attempt in 1u64.. {
+            let reference = format!("refs/heads/{candidate}");
+            let mut occupied = false;
+            for repo in &repos {
+                match repo.find_reference(&reference) {
+                    Ok(_) => {
+                        occupied = true;
+                        break;
+                    }
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if !occupied {
+                return Ok(candidate);
+            }
+            candidate = format!("{original}-{suffix}-{attempt}");
+        }
+        Err(GitServiceError::Git(GitError::from_str(
+            "No available workspace branch",
+        )))
+    }
+
     pub fn rename_local_branch(
         &self,
         worktree_path: &Path,

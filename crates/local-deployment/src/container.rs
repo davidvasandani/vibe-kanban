@@ -36,7 +36,9 @@ use db::{
         session::{Session, SessionError},
         task::Task,
         worker_node::{WorkerMountStatus, WorkerNode, WorkerNodeStatus},
-        workspace::{Workspace, WorkspacePlacement, WorkspacePlacementState},
+        workspace::{
+            Workspace, WorkspaceCreationStatus, WorkspacePlacement, WorkspacePlacementState,
+        },
         workspace_repo::WorkspaceRepo,
     },
 };
@@ -5960,6 +5962,16 @@ impl ContainerService for LocalContainerService {
         &self,
         workspace: &Workspace,
     ) -> Result<ContainerRef, ContainerError> {
+        // Polling clients can arrive before placement or during provisioning.
+        // Only the initial creator may materialize that checkout.
+        if workspace.container_ref.is_none()
+            && workspace.creation_status != WorkspaceCreationStatus::Ready
+        {
+            return Err(ContainerError::Other(anyhow!(
+                "Workspace {} has not finished provisioning",
+                workspace.id
+            )));
+        }
         self.touch(workspace).await?;
 
         // A process crash after deletion was recorded but before the cleanup
