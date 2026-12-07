@@ -322,7 +322,7 @@ contributed to it.
   waits, cancellation and fencing limits, original-code regression proof, and
   distinguishing rejected placement transitions from SQL failures; durable creation
   phase evidence, terminal-state precedence, host-scoped progress polling, and
-  truthful unknown/legacy presentation (`vk/855b-show-the-steps-w`).
+  truthful unknown/legacy presentation (`vk/855b-show-the-steps-w`). Includes branch collision recovery, retained refs, and orphan cleanup (`vk/8733-debug-workspace`).
 - [global-search.md](global-search.md) — Search across remote metadata and host
   conversations: authorization, issue-ID identity/routing, relay targeting,
   deadline isolation, Unicode matching, historical session navigation and
