@@ -423,14 +423,19 @@ impl WorkspaceManager {
                 let mut cleanup_inputs = Vec::new();
                 for (repo, expected_path) in repositories.into_iter().zip(repo_paths) {
                     let checkout = workspace_dir.join(&repo.name);
+                    let resolved_checkout = checkout.canonicalize().ok();
                     // Older clustered worktrees may still be registered in the
                     // original checkout. Query only these two trusted repositories.
                     let mut owner = None;
                     for candidate in [&expected_path, &repo.path] {
                         if let Ok(entries) = git::GitCli::new().list_worktrees(candidate)
-                            && let Some(entry) = entries
-                                .iter()
-                                .find(|entry| Path::new(&entry.path) == checkout)
+                            && let Some(entry) = entries.iter().find(|entry| {
+                                let path = Path::new(&entry.path);
+                                path == checkout
+                                    || resolved_checkout.as_ref().is_some_and(|resolved| {
+                                        path.canonicalize().as_ref().ok() == Some(resolved)
+                                    })
+                            })
                         {
                             if delete_branches && entry.branch.as_deref() == Some(&branch_name) {
                                 owned_branch_repos.push(candidate.clone());
