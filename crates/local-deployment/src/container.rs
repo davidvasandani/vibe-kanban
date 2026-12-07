@@ -1779,7 +1779,6 @@ impl LocalContainerService {
         inputs: &[RepoWorkspaceInput],
         clustered: bool,
     ) -> Result<workspace_manager::WorktreeContainer, ContainerError> {
-        let mut stored_branch = workspace.branch.clone();
         let mut retry_available = true;
         loop {
             // The shared store has already materialized its refs. It can serve
@@ -1796,10 +1795,6 @@ impl LocalContainerService {
             })
             .await
             .map_err(std::io::Error::other)??;
-            if branch != stored_branch {
-                Workspace::update_branch_name(&self.db.pool, workspace.id, &branch).await?;
-                stored_branch.clone_from(&branch);
-            }
             let result = if clustered {
                 WorkspaceManager::create_workspace_fenced(
                     directory,
@@ -1815,7 +1810,13 @@ impl LocalContainerService {
                 Err(WorkspaceError::Worktree(worktree_manager::WorktreeError::GitService(
                     git::GitServiceError::BranchAlreadyExists(_),
                 ))) if retry_available => retry_available = false,
-                other => return other.map_err(Self::map_workspace_manager_error),
+                Ok(created) => {
+                    if branch != workspace.branch {
+                        Workspace::update_branch_name(&self.db.pool, workspace.id, &branch).await?;
+                    }
+                    return Ok(created);
+                }
+                Err(error) => return Err(Self::map_workspace_manager_error(error)),
             }
         }
     }

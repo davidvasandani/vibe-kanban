@@ -275,16 +275,6 @@ impl GitService {
         new_branch_name: &str,
         base_branch_name: &str,
     ) -> Result<(), GitServiceError> {
-        self.create_branch_with_tip(repo_path, new_branch_name, base_branch_name)
-            .map(|_| ())
-    }
-
-    pub fn create_branch_with_tip(
-        &self,
-        repo_path: &Path,
-        new_branch_name: &str,
-        base_branch_name: &str,
-    ) -> Result<String, GitServiceError> {
         let repo = self.open_repo(repo_path)?;
         let commit = Self::resolve_base_commit(&repo, base_branch_name)?;
         if let Err(error) = repo.branch(new_branch_name, &commit, false) {
@@ -298,7 +288,7 @@ impl GitService {
             }
             return Err(error.into());
         }
-        Ok(commit.id().to_string())
+        Ok(())
     }
 
     /// The commit a new workspace branch should start from for `base_branch_name`.

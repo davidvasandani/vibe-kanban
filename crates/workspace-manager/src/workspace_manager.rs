@@ -211,7 +211,6 @@ pub struct RepoWorktree {
     pub repo_name: String,
     pub source_repo_path: PathBuf,
     pub worktree_path: PathBuf,
-    initial_branch_tip: Option<String>,
 }
 
 /// A container directory holding worktrees for all project repos
@@ -407,6 +406,7 @@ impl WorkspaceManager {
                 }
             }
 
+            let provisioned = workspace_dir.is_some();
             if let Some(workspace_dir) = workspace_dir {
                 info!(
                     "Starting background cleanup for workspace {} at {}",
@@ -445,7 +445,7 @@ impl WorkspaceManager {
                 }
             }
 
-            if delete_branches {
+            if delete_branches && provisioned {
                 let git_service = GitService::new();
                 for repo_path in repo_paths {
                     match git_service.delete_branch(&repo_path, &branch_name) {
@@ -551,9 +551,8 @@ impl WorkspaceManager {
                 }
             };
             match create_result {
-                Ok(initial_branch_tip) => {
+                Ok(()) => {
                     created_worktrees.push(RepoWorktree {
-                        initial_branch_tip,
                         repo_id: input.repo.id,
                         repo_name: input.repo.name.clone(),
                         source_repo_path: input.git_path.clone(),
@@ -836,10 +835,6 @@ impl WorkspaceManager {
                 Some(worktree.source_repo_path.clone()),
             );
 
-            let cleanup = match &worktree.initial_branch_tip {
-                Some(tip) => cleanup.with_created_branch(branch_name, tip),
-                None => cleanup,
-            };
             let result = match lock_manager {
                 Some(locks) => {
                     WorktreeManager::cleanup_worktree_fenced(locks, worktree.repo_id, &cleanup)
@@ -1346,7 +1341,7 @@ mod target_branch_guard_tests {
     }
 
     #[tokio::test]
-    async fn a_late_collision_rolls_back_only_branches_created_by_this_attempt() {
+    async fn a_late_collision_rolls_back_worktrees_and_preserves_branch_tips() {
         let temp = tempfile::tempdir().unwrap();
         let first = init_repo(&temp.path().join("first"));
         let last = init_repo(&temp.path().join("last"));
@@ -1367,7 +1362,7 @@ mod target_branch_guard_tests {
             ))
         ));
         let service = git::GitService::new();
-        assert!(!service.local_branch_exists(&first, name).unwrap());
+        assert!(service.local_branch_exists(&first, name).unwrap());
         assert!(service.local_branch_exists(&last, name).unwrap());
         assert!(!directory.exists());
     }

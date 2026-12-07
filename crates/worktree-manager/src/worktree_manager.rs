@@ -411,14 +411,14 @@ fn repository_operation_lock(path: &Path) -> Result<Arc<tokio::sync::Mutex<()>>,
         .clone())
 }
 
-async fn finish_fenced_operation<T>(
-    operation: Result<T, WorktreeError>,
+async fn finish_fenced_operation(
+    operation: Result<(), WorktreeError>,
     guard: RepositoryAdminGuard,
-) -> Result<T, WorktreeError> {
+) -> Result<(), WorktreeError> {
     let release = guard.release().await;
     match operation {
         Err(error) => Err(error),
-        Ok(value) => release.map(|()| value),
+        Ok(()) => release,
     }
 }
 
@@ -426,7 +426,6 @@ async fn finish_fenced_operation<T>(
 pub struct WorktreeCleanup {
     pub worktree_path: PathBuf,
     pub git_repo_path: Option<PathBuf>,
-    created_branch: Option<(String, String)>,
 }
 
 impl WorktreeCleanup {
@@ -434,13 +433,7 @@ impl WorktreeCleanup {
         Self {
             worktree_path,
             git_repo_path,
-            created_branch: None,
         }
-    }
-
-    pub fn with_created_branch(mut self, branch: &str, tip: &str) -> Self {
-        self.created_branch = Some((branch.to_owned(), tip.to_owned()));
-        self
     }
 }
 
@@ -484,31 +477,26 @@ impl WorktreeManager {
         worktree_path: &Path,
         base_branch: &str,
         create_branch: bool,
-    ) -> Result<Option<String>, WorktreeError> {
+    ) -> Result<(), WorktreeError> {
         let lock = repository_operation_lock(repo_path)?;
         let _guard = lock.lock().await;
-        let created_tip = if create_branch {
+        if create_branch {
             let repo_path_owned = repo_path.to_path_buf();
             let branch_name_owned = branch_name.to_string();
             let base_branch_owned = base_branch.to_string();
 
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    GitService::new().create_branch_with_tip(
-                        &repo_path_owned,
-                        &branch_name_owned,
-                        &base_branch_owned,
-                    )
-                })
-                .await
-                .map_err(|e| WorktreeError::TaskJoin(format!("Task join error: {e}")))??,
-            )
-        } else {
-            None
-        };
+            tokio::task::spawn_blocking(move || {
+                GitService::new().create_branch(
+                    &repo_path_owned,
+                    &branch_name_owned,
+                    &base_branch_owned,
+                )
+            })
+            .await
+            .map_err(|e| WorktreeError::TaskJoin(format!("Task join error: {e}")))??;
+        }
 
-        Self::ensure_worktree_exists_unlocked(repo_path, branch_name, worktree_path).await?;
-        Ok(created_tip)
+        Self::ensure_worktree_exists_unlocked(repo_path, branch_name, worktree_path).await
     }
 
     pub async fn create_worktree_fenced(
@@ -519,7 +507,7 @@ impl WorktreeManager {
         worktree_path: &Path,
         base_branch: &str,
         create_branch: bool,
-    ) -> Result<Option<String>, WorktreeError> {
+    ) -> Result<(), WorktreeError> {
         let guard = lock_manager.acquire(repository_id, repo_path).await?;
         let result = Self::create_worktree(
             repo_path,
@@ -1075,14 +1063,6 @@ impl WorktreeManager {
 
         if let Some(repo_path) = resolved_repo_path {
             Self::comprehensive_worktree_cleanup_async(&repo_path, &worktree.worktree_path).await?;
-            if let Some((branch, tip)) = worktree.created_branch.clone() {
-                tokio::task::spawn_blocking(move || {
-                    GitCli::new().rollback_created_branch(&repo_path, &branch, &tip)
-                })
-                .await
-                .map_err(|error| WorktreeError::TaskJoin(error.to_string()))?
-                .map_err(|error| WorktreeError::GitCli(error.to_string()))?;
-            }
         } else {
             // Can't determine repo path, just clean up the worktree directory
             debug!(
