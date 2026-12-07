@@ -420,10 +420,26 @@ impl WorkspaceManager {
                     workspace_dir.display()
                 );
 
+                if workspace_dir.is_symlink() {
+                    warn!(
+                        "Skipping Git cleanup of symlinked workspace {}",
+                        workspace_dir.display()
+                    );
+                    return;
+                }
+                let resolved_workspace = workspace_dir.canonicalize().ok();
                 let mut cleanup_inputs = Vec::new();
                 for (repo, expected_path) in repositories.into_iter().zip(repo_paths) {
                     let checkout = workspace_dir.join(&repo.name);
-                    let resolved_checkout = checkout.canonicalize().ok();
+                    if checkout.is_symlink() {
+                        warn!(
+                            "Skipping Git cleanup of symlinked checkout {}",
+                            checkout.display()
+                        );
+                        continue;
+                    }
+                    let resolved_checkout =
+                        resolved_workspace.as_ref().map(|dir| dir.join(&repo.name));
                     // Older clustered worktrees may still be registered in the
                     // original checkout. Query only these two trusted repositories.
                     let mut owner = None;
@@ -431,10 +447,7 @@ impl WorkspaceManager {
                         if let Ok(entries) = git::GitCli::new().list_worktrees(candidate)
                             && let Some(entry) = entries.iter().find(|entry| {
                                 let path = Path::new(&entry.path);
-                                path == checkout
-                                    || resolved_checkout.as_ref().is_some_and(|resolved| {
-                                        path.canonicalize().as_ref().ok() == Some(resolved)
-                                    })
+                                path == checkout || resolved_checkout.as_deref() == Some(path)
                             })
                         {
                             if delete_branches && entry.branch.as_deref() == Some(&branch_name) {
