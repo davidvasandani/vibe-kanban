@@ -412,7 +412,7 @@ impl WorkspaceManager {
                 }
             }
 
-            let provisioned = workspace_dir.is_some();
+            let mut owned_branch_repos = Vec::new();
             if let Some(workspace_dir) = workspace_dir {
                 info!(
                     "Starting background cleanup for workspace {} at {}",
@@ -420,21 +420,34 @@ impl WorkspaceManager {
                     workspace_dir.display()
                 );
 
-                // `repo_paths` is the deletion context's record of which Git
-                // directory administers each repository's worktree, resolved by
-                // whoever built the context. Pair them back up rather than
-                // re-deriving from `repo.path`, which is wrong for a clustered
-                // workspace.
-                let cleanup_inputs: Vec<RepoWorkspaceInput> = repositories
-                    .iter()
-                    .cloned()
-                    .zip(repo_paths.iter().cloned())
-                    .map(|(repo, git_path)| RepoWorkspaceInput {
+                let mut cleanup_inputs = Vec::new();
+                for (repo, expected_path) in repositories.into_iter().zip(repo_paths) {
+                    let checkout = workspace_dir.join(&repo.name);
+                    // Older clustered worktrees may still be registered in the
+                    // original checkout. Query only these two trusted repositories.
+                    let mut owner = None;
+                    for candidate in [&expected_path, &repo.path] {
+                        if let Ok(entries) = git::GitCli::new().list_worktrees(candidate)
+                            && let Some(entry) = entries
+                                .iter()
+                                .find(|entry| Path::new(&entry.path) == checkout)
+                        {
+                            if delete_branches && entry.branch.as_deref() == Some(&branch_name) {
+                                owned_branch_repos.push(candidate.clone());
+                            }
+                            owner = Some(candidate.clone());
+                            break;
+                        }
+                        if expected_path == repo.path {
+                            break;
+                        }
+                    }
+                    cleanup_inputs.push(RepoWorkspaceInput {
                         target_branch: String::new(),
                         repo,
-                        git_path,
-                    })
-                    .collect();
+                        git_path: owner.unwrap_or(expected_path),
+                    });
+                }
 
                 if let Err(e) = Self::cleanup_workspace(&workspace_dir, &cleanup_inputs).await {
                     error!(
@@ -451,9 +464,9 @@ impl WorkspaceManager {
                 }
             }
 
-            if delete_branches && provisioned {
+            if !owned_branch_repos.is_empty() {
                 let git_service = GitService::new();
-                for repo_path in repo_paths {
+                for repo_path in owned_branch_repos {
                     match git_service.delete_branch(&repo_path, &branch_name) {
                         Ok(()) => {
                             info!("Deleted branch '{}' from repo {:?}", branch_name, repo_path);

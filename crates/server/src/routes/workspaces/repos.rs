@@ -46,6 +46,14 @@ pub async fn add_workspace_repo(
     State(deployment): State<DeploymentImpl>,
     Json(payload): Json<AddWorkspaceRepoRequest>,
 ) -> Result<ResponseJson<ApiResponse<AddWorkspaceRepoResponse>>, ApiError> {
+    if workspace.container_ref.is_none()
+        && workspace.creation_status != db::models::workspace::WorkspaceCreationStatus::Ready
+    {
+        return Err(ApiError::Conflict(format!(
+            "Workspace {} has not finished provisioning",
+            workspace.id
+        )));
+    }
     let mut managed_workspace = deployment
         .workspace_manager()
         .load_managed_workspace(workspace)
