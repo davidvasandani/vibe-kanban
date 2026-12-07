@@ -8231,4 +8231,3 @@ mod interrupted_wip_tests {
         assert!(base_status_section(&[]).is_none());
     }
 }
-                
