@@ -54,6 +54,14 @@ pub enum GitServiceError {
     RebaseInProgress,
 }
 
+fn local_ref_present(repo: &Repository, reference: &str) -> Result<bool, GitServiceError> {
+    match repo.find_reference(reference) {
+        Ok(_) => Ok(true),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Service for managing Git operations in task execution workflows
 #[derive(Clone)]
 pub struct GitService {}
@@ -1591,27 +1599,40 @@ impl GitService {
             .map(|path| self.open_repo(path))
             .collect::<Result<Vec<_>, _>>()?;
         let mut candidate = original.to_owned();
-        for attempt in 1u64.. {
+        let mut attempt = 0u64;
+        let mut fallback = original.to_owned();
+        loop {
             let reference = format!("refs/heads/{candidate}");
+            let descendants = format!("{reference}/*");
             let mut occupied = false;
             for repo in &repos {
-                match repo.find_reference(&reference) {
-                    Ok(_) => {
+                // A ref is a leaf in Git's namespace. An existing parent
+                // blocks every suffixed sibling with the same directory prefix.
+                for (end, _) in candidate.match_indices('/') {
+                    if local_ref_present(repo, &format!("refs/heads/{}", &candidate[..end]))? {
+                        fallback = original.replace('/', "-");
                         occupied = true;
                         break;
                     }
-                    Err(error) if error.code() == git2::ErrorCode::NotFound => {}
-                    Err(error) => return Err(error.into()),
+                }
+                if occupied
+                    || local_ref_present(repo, &reference)?
+                    || repo
+                        .references_glob(&descendants)?
+                        .next()
+                        .transpose()?
+                        .is_some()
+                {
+                    occupied = true;
+                    break;
                 }
             }
             if !occupied {
                 return Ok(candidate);
             }
-            candidate = format!("{original}-{suffix}-{attempt}");
+            attempt += 1;
+            candidate = format!("{fallback}-{suffix}-{attempt}");
         }
-        Err(GitServiceError::Git(GitError::from_str(
-            "No available workspace branch",
-        )))
     }
 
     pub fn rename_local_branch(

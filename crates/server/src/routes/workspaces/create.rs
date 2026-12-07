@@ -43,12 +43,21 @@ async fn create_workspace_record_with_id(
         .as_deref()
         .filter(|branch_label| !branch_label.is_empty())
         .unwrap_or("workspace");
-    let git_branch_name = deployment
+    let mut git_branch_name = deployment
         .container()
         .git_branch_from_workspace(&workspace_id, branch_label)
         .await;
 
-    let mut tx = deployment.db().pool.begin().await?;
+    // Reserve the generated name before another creation can observe it as
+    // available. Worktrees may be provisioned much later on a worker.
+    let mut tx = deployment.db().pool.begin_with("BEGIN IMMEDIATE").await?;
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM workspaces WHERE branch = ?)")
+        .bind(&git_branch_name)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        git_branch_name = format!("{git_branch_name}-{}", workspace_id.simple());
+    }
     let workspace = Workspace::create(
         &mut *tx,
         &CreateWorkspace {
