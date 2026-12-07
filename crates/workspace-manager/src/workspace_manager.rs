@@ -335,7 +335,10 @@ impl ManagedWorkspace {
             .await
     }
 
-    pub async fn prepare_deletion_context(&self) -> Result<WorkspaceDeletionContext, sqlx::Error> {
+    pub async fn prepare_deletion_context(
+        &self,
+        shared_paths: Option<&SharedWorkspacePaths>,
+    ) -> Result<WorkspaceDeletionContext, sqlx::Error> {
         let repositories =
             WorkspaceRepo::find_repos_for_workspace(&self.db.pool, self.workspace.id).await?;
         let session_ids = Session::find_by_workspace_id(&self.db.pool, self.workspace.id)
@@ -345,7 +348,10 @@ impl ManagedWorkspace {
             .collect::<Vec<_>>();
         let repo_paths = repositories
             .iter()
-            .map(|repo| repo.path.clone())
+            .map(|repo| {
+                shared_paths
+                    .map_or_else(|| repo.path.clone(), |paths| paths.repository_dir(repo.id))
+            })
             .collect::<Vec<_>>();
 
         Ok(WorkspaceDeletionContext {

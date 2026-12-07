@@ -1638,7 +1638,7 @@ impl GitService {
                 let (blocked, parent) = branch_conflict(repo, &candidate)?;
                 if blocked {
                     if parent {
-                        fallback = original.replace('/', "-");
+                        fallback = "workspace".to_string();
                     }
                     occupied = true;
                     break;

@@ -148,6 +148,23 @@ pub struct WorkspacePlacement {
 }
 
 impl WorkspacePlacement {
+    /// Local and pre-cluster workspaces use the registered repository.
+    pub async fn uses_shared_store(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(Self::find(pool, workspace_id)
+            .await?
+            .is_some_and(|placement| match placement.placement_state {
+                WorkspacePlacementState::Local => false,
+                WorkspacePlacementState::Reserved
+                | WorkspacePlacementState::Provisioning
+                | WorkspacePlacementState::Ready
+                | WorkspacePlacementState::Failed
+                | WorkspacePlacementState::Cleaning => true,
+            }))
+    }
+
     pub async fn find_all_by_archived(
         pool: &SqlitePool,
         archived: bool,

@@ -1980,23 +1980,9 @@ impl LocalContainerService {
         &self,
         workspace_id: Uuid,
     ) -> Result<Option<SharedRepositoryStore>, ContainerError> {
-        if !self.cluster_config.enabled {
-            return Ok(None);
-        }
-        let Some(placement) = WorkspacePlacement::find(&self.db.pool, workspace_id).await? else {
-            return Ok(None);
-        };
-        // Exhaustive on purpose: a new placement state must be a compile error
-        // here, not a silent fallthrough to the registered checkout.
-        let uses_shared_store = match placement.placement_state {
-            WorkspacePlacementState::Local => false,
-            WorkspacePlacementState::Reserved
-            | WorkspacePlacementState::Provisioning
-            | WorkspacePlacementState::Ready
-            | WorkspacePlacementState::Failed
-            | WorkspacePlacementState::Cleaning => true,
-        };
-        if !uses_shared_store {
+        if !self.cluster_config.enabled
+            || !WorkspacePlacement::uses_shared_store(&self.db.pool, workspace_id).await?
+        {
             return Ok(None);
         }
         let store = SharedRepositoryStore::new(

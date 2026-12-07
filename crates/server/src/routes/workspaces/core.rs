@@ -198,7 +198,18 @@ pub async fn delete_workspace(
     }
 
     let managed_workspace = workspace_manager.load_managed_workspace(workspace).await?;
-    let deletion_context = managed_workspace.prepare_deletion_context().await?;
+    let config = deployment.cluster_config();
+    let shared_paths =
+        if config.enabled && WorkspacePlacement::uses_shared_store(pool, workspace_id).await? {
+            Some(workspace_manager::SharedWorkspacePaths::new(
+                config.shared_root.clone(),
+            )?)
+        } else {
+            None
+        };
+    let deletion_context = managed_workspace
+        .prepare_deletion_context(shared_paths.as_ref())
+        .await?;
     let rows_affected = managed_workspace.delete_record().await?;
 
     if rows_affected == 0 {
