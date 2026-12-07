@@ -411,14 +411,14 @@ fn repository_operation_lock(path: &Path) -> Result<Arc<tokio::sync::Mutex<()>>,
         .clone())
 }
 
-async fn finish_fenced_operation(
-    operation: Result<(), WorktreeError>,
+async fn finish_fenced_operation<T>(
+    operation: Result<T, WorktreeError>,
     guard: RepositoryAdminGuard,
-) -> Result<(), WorktreeError> {
+) -> Result<T, WorktreeError> {
     let release = guard.release().await;
     match operation {
         Err(error) => Err(error),
-        Ok(()) => release,
+        Ok(value) => release.map(|()| value),
     }
 }
 
@@ -477,26 +477,31 @@ impl WorktreeManager {
         worktree_path: &Path,
         base_branch: &str,
         create_branch: bool,
-    ) -> Result<(), WorktreeError> {
+    ) -> Result<Option<String>, WorktreeError> {
         let lock = repository_operation_lock(repo_path)?;
         let _guard = lock.lock().await;
-        if create_branch {
+        let created_tip = if create_branch {
             let repo_path_owned = repo_path.to_path_buf();
             let branch_name_owned = branch_name.to_string();
             let base_branch_owned = base_branch.to_string();
 
-            tokio::task::spawn_blocking(move || {
-                GitService::new().create_branch(
-                    &repo_path_owned,
-                    &branch_name_owned,
-                    &base_branch_owned,
-                )
-            })
-            .await
-            .map_err(|e| WorktreeError::TaskJoin(format!("Task join error: {e}")))??;
-        }
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    GitService::new().create_branch_with_tip(
+                        &repo_path_owned,
+                        &branch_name_owned,
+                        &base_branch_owned,
+                    )
+                })
+                .await
+                .map_err(|e| WorktreeError::TaskJoin(format!("Task join error: {e}")))??,
+            )
+        } else {
+            None
+        };
 
-        Self::ensure_worktree_exists_unlocked(repo_path, branch_name, worktree_path).await
+        Self::ensure_worktree_exists_unlocked(repo_path, branch_name, worktree_path).await?;
+        Ok(created_tip)
     }
 
     pub async fn create_worktree_fenced(
@@ -507,7 +512,7 @@ impl WorktreeManager {
         worktree_path: &Path,
         base_branch: &str,
         create_branch: bool,
-    ) -> Result<(), WorktreeError> {
+    ) -> Result<Option<String>, WorktreeError> {
         let guard = lock_manager.acquire(repository_id, repo_path).await?;
         let result = Self::create_worktree(
             repo_path,

@@ -211,6 +211,7 @@ pub struct RepoWorktree {
     pub repo_name: String,
     pub source_repo_path: PathBuf,
     pub worktree_path: PathBuf,
+    initial_branch_tip: Option<String>,
 }
 
 /// A container directory holding worktrees for all project repos
@@ -550,8 +551,9 @@ impl WorkspaceManager {
                 }
             };
             match create_result {
-                Ok(()) => {
+                Ok(initial_branch_tip) => {
                     created_worktrees.push(RepoWorktree {
+                        initial_branch_tip,
                         repo_id: input.repo.id,
                         repo_name: input.repo.name.clone(),
                         source_repo_path: input.git_path.clone(),
@@ -565,11 +567,13 @@ impl WorkspaceManager {
                     );
 
                     // Rollback: cleanup all worktrees we've created so far
-                    Self::cleanup_created_worktrees(&created_worktrees).await;
+                    let rolled_back =
+                        Self::cleanup_created_worktrees(&created_worktrees, branch_name).await;
 
                     // Also remove the workspace directory if it's empty
                     let cleanup = tokio::fs::remove_dir(workspace_dir).await;
-                    if cleanup.is_ok()
+                    if rolled_back
+                        && cleanup.is_ok()
                         && matches!(
                             &e,
                             WorktreeError::GitService(GitServiceError::BranchAlreadyExists(_))
@@ -816,7 +820,8 @@ impl WorkspaceManager {
     }
 
     /// Helper to cleanup worktrees during rollback
-    async fn cleanup_created_worktrees(worktrees: &[RepoWorktree]) {
+    async fn cleanup_created_worktrees(worktrees: &[RepoWorktree], branch_name: &str) -> bool {
+        let mut complete = true;
         for worktree in worktrees {
             let cleanup = WorktreeCleanup::new(
                 worktree.worktree_path.clone(),
@@ -828,8 +833,22 @@ impl WorkspaceManager {
                     "Failed to cleanup worktree '{}' during rollback: {}",
                     worktree.repo_name, e
                 );
+                complete = false;
+            } else if let Some(tip) = &worktree.initial_branch_tip
+                && let Err(error) = git::GitCli::new().rollback_created_branch(
+                    &worktree.source_repo_path,
+                    branch_name,
+                    tip,
+                )
+            {
+                error!(
+                    "Could not roll back branch {branch_name} in {}: {error}",
+                    worktree.repo_name
+                );
+                complete = false;
             }
         }
+        complete
     }
 
     pub async fn cleanup_orphan_workspaces(&self, allow_reclamation: bool) {
@@ -1317,6 +1336,33 @@ mod target_branch_guard_tests {
             matches!(err, WorkspaceError::TargetBranchAsWorkspaceBranch { .. }),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_collision_rolls_back_only_branches_created_by_this_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = init_repo(&temp.path().join("first"));
+        let last = init_repo(&temp.path().join("last"));
+        let name = "vk/shared";
+        git(&last, &["branch", name]);
+        let inputs = [
+            RepoWorkspaceInput::new(repo_record("first", &first), "main".into()),
+            RepoWorkspaceInput::new(repo_record("last", &last), "main".into()),
+        ];
+        let directory = temp.path().join("workspace");
+        let err = WorkspaceManager::create_workspace(&directory, &inputs, name)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WorkspaceError::Worktree(worktree_manager::WorktreeError::GitService(
+                git::GitServiceError::BranchAlreadyExists(_)
+            ))
+        ));
+        let service = git::GitService::new();
+        assert!(!service.local_branch_exists(&first, name).unwrap());
+        assert!(service.local_branch_exists(&last, name).unwrap());
+        assert!(!directory.exists());
     }
 
     #[tokio::test]

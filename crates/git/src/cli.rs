@@ -1308,6 +1308,35 @@ impl GitCli {
         Ok(commit)
     }
 
+    /// Delete a newly created branch only while it still has its initial tip.
+    pub fn rollback_created_branch(
+        &self,
+        path: &Path,
+        branch: &str,
+        tip: &str,
+    ) -> Result<(), GitCliError> {
+        if self
+            .list_worktrees(path)?
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some(branch))
+        {
+            return Err(GitCliError::CommandFailed(format!(
+                "Branch {branch} is checked out"
+            )));
+        }
+        self.git(
+            path,
+            [
+                "update-ref",
+                "--no-deref",
+                "-d",
+                &format!("refs/heads/{branch}"),
+                tip,
+            ],
+        )
+        .map(|_| ())
+    }
+
     /// Update a ref to a specific sha in the repo.
     pub fn update_ref(
         &self,

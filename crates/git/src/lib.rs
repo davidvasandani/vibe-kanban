@@ -64,6 +64,25 @@ fn local_ref_present(repo: &Repository, reference: &str) -> Result<bool, GitServ
     }
 }
 
+/// Return whether a parent ref blocks the entire directory prefix, or just
+/// this candidate is occupied (including descendants in packed refs).
+fn branch_conflict(repo: &Repository, candidate: &str) -> Result<(bool, bool), GitServiceError> {
+    for (end, _) in candidate.match_indices('/') {
+        if local_ref_present(repo, &format!("refs/heads/{}", &candidate[..end]))? {
+            return Ok((true, true));
+        }
+    }
+    let reference = format!("refs/heads/{candidate}");
+    let occupied = local_ref_present(repo, &reference)?
+        || repo.commondir().join(&reference).is_dir()
+        || repo
+            .references_glob(&format!("{reference}/*"))?
+            .next()
+            .transpose()?
+            .is_some();
+    Ok((occupied, false))
+}
+
 /// Service for managing Git operations in task execution workflows
 #[derive(Clone)]
 pub struct GitService {}
@@ -256,17 +275,30 @@ impl GitService {
         new_branch_name: &str,
         base_branch_name: &str,
     ) -> Result<(), GitServiceError> {
+        self.create_branch_with_tip(repo_path, new_branch_name, base_branch_name)
+            .map(|_| ())
+    }
+
+    pub fn create_branch_with_tip(
+        &self,
+        repo_path: &Path,
+        new_branch_name: &str,
+        base_branch_name: &str,
+    ) -> Result<String, GitServiceError> {
         let repo = self.open_repo(repo_path)?;
         let commit = Self::resolve_base_commit(&repo, base_branch_name)?;
         if let Err(error) = repo.branch(new_branch_name, &commit, false) {
-            if error.code() == git2::ErrorCode::Exists {
+            if error.code() == git2::ErrorCode::Exists
+                || (Reference::is_valid_name(&format!("refs/heads/{new_branch_name}"))
+                    && branch_conflict(&repo, new_branch_name).is_ok_and(|(occupied, _)| occupied))
+            {
                 return Err(GitServiceError::BranchAlreadyExists(
                     new_branch_name.to_owned(),
                 ));
             }
             return Err(error.into());
         }
-        Ok(())
+        Ok(commit.id().to_string())
     }
 
     /// The commit a new workspace branch should start from for `base_branch_name`.
@@ -1611,27 +1643,13 @@ impl GitService {
         let mut attempt = 0u64;
         let mut fallback = original.to_owned();
         loop {
-            let reference = format!("refs/heads/{candidate}");
-            let descendants = format!("{reference}/*");
             let mut occupied = false;
             for repo in &repos {
-                // A ref is a leaf in Git's namespace. An existing parent
-                // blocks every suffixed sibling with the same directory prefix.
-                for (end, _) in candidate.match_indices('/') {
-                    if local_ref_present(repo, &format!("refs/heads/{}", &candidate[..end]))? {
+                let (blocked, parent) = branch_conflict(repo, &candidate)?;
+                if blocked {
+                    if parent {
                         fallback = original.replace('/', "-");
-                        occupied = true;
-                        break;
                     }
-                }
-                if occupied
-                    || local_ref_present(repo, &reference)?
-                    || repo
-                        .references_glob(&descendants)?
-                        .next()
-                        .transpose()?
-                        .is_some()
-                {
                     occupied = true;
                     break;
                 }
