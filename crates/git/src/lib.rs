@@ -46,12 +46,41 @@ pub enum GitServiceError {
         message: String,
         conflicted_files: Vec<String>,
     },
+    #[error("Branch already exists: {0}")]
+    BranchAlreadyExists(String),
     #[error("Branches diverged: {0}")]
     BranchesDiverged(String),
     #[error("{0} has uncommitted changes: {1}")]
     WorktreeDirty(String, String),
     #[error("Rebase in progress; resolve or abort it before retrying")]
     RebaseInProgress,
+}
+
+fn local_ref_present(repo: &Repository, reference: &str) -> Result<bool, GitServiceError> {
+    match repo.find_reference(reference) {
+        Ok(_) => Ok(true),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Return whether a parent ref blocks the entire directory prefix, or just
+/// this candidate is occupied (including descendants in packed refs).
+fn branch_conflict(repo: &Repository, candidate: &str) -> Result<(bool, bool), GitServiceError> {
+    for (end, _) in candidate.match_indices('/') {
+        if local_ref_present(repo, &format!("refs/heads/{}", &candidate[..end]))? {
+            return Ok((true, true));
+        }
+    }
+    let reference = format!("refs/heads/{candidate}");
+    let occupied = local_ref_present(repo, &reference)?
+        || repo.commondir().join(&reference).is_dir()
+        || repo
+            .references_glob(&format!("{reference}/*"))?
+            .next()
+            .transpose()?
+            .is_some();
+    Ok((occupied, false))
 }
 
 /// Service for managing Git operations in task execution workflows
@@ -248,7 +277,17 @@ impl GitService {
     ) -> Result<(), GitServiceError> {
         let repo = self.open_repo(repo_path)?;
         let commit = Self::resolve_base_commit(&repo, base_branch_name)?;
-        repo.branch(new_branch_name, &commit, false)?;
+        if let Err(error) = repo.branch(new_branch_name, &commit, false) {
+            if error.code() == git2::ErrorCode::Exists
+                || (Reference::is_valid_name(&format!("refs/heads/{new_branch_name}"))
+                    && branch_conflict(&repo, new_branch_name).is_ok_and(|(occupied, _)| occupied))
+            {
+                return Err(GitServiceError::BranchAlreadyExists(
+                    new_branch_name.to_owned(),
+                ));
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -1577,6 +1616,40 @@ impl GitService {
     ) -> Result<bool, GitServiceError> {
         let repo = self.open_repo(repo_path)?;
         Ok(repo.find_branch(branch_name, BranchType::Local).is_ok())
+    }
+
+    /// Pick one unused local branch across every repository in a new workspace.
+    pub fn available_workspace_branch(
+        &self,
+        paths: &[PathBuf],
+        original: &str,
+        suffix: &str,
+    ) -> Result<String, GitServiceError> {
+        let repos = paths
+            .iter()
+            .map(|path| self.open_repo(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut candidate = original.to_owned();
+        let mut attempt = 0u64;
+        let mut fallback = original.to_owned();
+        loop {
+            let mut occupied = false;
+            for repo in &repos {
+                let (blocked, parent) = branch_conflict(repo, &candidate)?;
+                if blocked {
+                    if parent {
+                        fallback = "workspace".to_string();
+                    }
+                    occupied = true;
+                    break;
+                }
+            }
+            if !occupied {
+                return Ok(candidate);
+            }
+            attempt += 1;
+            candidate = format!("{fallback}-{suffix}-{attempt}");
+        }
     }
 
     pub fn rename_local_branch(

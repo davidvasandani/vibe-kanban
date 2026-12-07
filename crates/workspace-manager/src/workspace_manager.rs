@@ -19,6 +19,23 @@ use worktree_manager::{
     RepositoryAdminLockManager, WorktreeCleanup, WorktreeError, WorktreeManager,
 };
 
+// Resolve aliases in parent directories only. The checkout itself may have
+// been replaced with a link to an unrelated registered worktree.
+fn same_checkout_path(checkout: &Path, registered: &Path) -> bool {
+    if checkout == registered {
+        return true;
+    }
+    if checkout.file_name() != registered.file_name() {
+        return false;
+    }
+    match (checkout.parent(), registered.parent()) {
+        (Some(left), Some(right)) => left
+            .canonicalize()
+            .is_ok_and(|parent| right.canonicalize().is_ok_and(|other| parent == other)),
+        _ => false,
+    }
+}
+
 const SHARED_REPOSITORIES_DIR: &str = "repositories";
 const SHARED_WORKSPACES_DIR: &str = "workspaces";
 const SHARED_EXECUTION_LOGS_DIR: &str = "execution-logs";
@@ -335,7 +352,10 @@ impl ManagedWorkspace {
             .await
     }
 
-    pub async fn prepare_deletion_context(&self) -> Result<WorkspaceDeletionContext, sqlx::Error> {
+    pub async fn prepare_deletion_context(
+        &self,
+        shared_paths: Option<&SharedWorkspacePaths>,
+    ) -> Result<WorkspaceDeletionContext, sqlx::Error> {
         let repositories =
             WorkspaceRepo::find_repos_for_workspace(&self.db.pool, self.workspace.id).await?;
         let session_ids = Session::find_by_workspace_id(&self.db.pool, self.workspace.id)
@@ -345,7 +365,10 @@ impl ManagedWorkspace {
             .collect::<Vec<_>>();
         let repo_paths = repositories
             .iter()
-            .map(|repo| repo.path.clone())
+            .map(|repo| {
+                shared_paths
+                    .map_or_else(|| repo.path.clone(), |paths| paths.repository_dir(repo.id))
+            })
             .collect::<Vec<_>>();
 
         Ok(WorkspaceDeletionContext {
@@ -406,6 +429,7 @@ impl WorkspaceManager {
                 }
             }
 
+            let mut owned_branch_repos = Vec::new();
             if let Some(workspace_dir) = workspace_dir {
                 info!(
                     "Starting background cleanup for workspace {} at {}",
@@ -413,21 +437,48 @@ impl WorkspaceManager {
                     workspace_dir.display()
                 );
 
-                // `repo_paths` is the deletion context's record of which Git
-                // directory administers each repository's worktree, resolved by
-                // whoever built the context. Pair them back up rather than
-                // re-deriving from `repo.path`, which is wrong for a clustered
-                // workspace.
-                let cleanup_inputs: Vec<RepoWorkspaceInput> = repositories
-                    .iter()
-                    .cloned()
-                    .zip(repo_paths.iter().cloned())
-                    .map(|(repo, git_path)| RepoWorkspaceInput {
+                if workspace_dir.is_symlink() {
+                    warn!(
+                        "Skipping Git cleanup of symlinked workspace {}",
+                        workspace_dir.display()
+                    );
+                    return;
+                }
+                let mut cleanup_inputs = Vec::new();
+                for (repo, expected_path) in repositories.into_iter().zip(repo_paths) {
+                    let checkout = workspace_dir.join(&repo.name);
+                    if checkout.is_symlink() {
+                        warn!(
+                            "Skipping Git cleanup of symlinked checkout {}",
+                            checkout.display()
+                        );
+                        continue;
+                    }
+                    // Older clustered worktrees may still be registered in the
+                    // original checkout. Query only these two trusted repositories.
+                    let mut owner = None;
+                    for candidate in [&expected_path, &repo.path] {
+                        if let Ok(entries) = git::GitCli::new().list_worktrees(candidate)
+                            && let Some(entry) = entries
+                                .iter()
+                                .find(|entry| same_checkout_path(&checkout, Path::new(&entry.path)))
+                        {
+                            if delete_branches && entry.branch.as_deref() == Some(&branch_name) {
+                                owned_branch_repos.push(candidate.clone());
+                            }
+                            owner = Some(candidate.clone());
+                            break;
+                        }
+                        if expected_path == repo.path {
+                            break;
+                        }
+                    }
+                    cleanup_inputs.push(RepoWorkspaceInput {
                         target_branch: String::new(),
                         repo,
-                        git_path,
-                    })
-                    .collect();
+                        git_path: owner.unwrap_or(expected_path),
+                    });
+                }
 
                 if let Err(e) = Self::cleanup_workspace(&workspace_dir, &cleanup_inputs).await {
                     error!(
@@ -444,9 +495,9 @@ impl WorkspaceManager {
                 }
             }
 
-            if delete_branches {
+            if !owned_branch_repos.is_empty() {
                 let git_service = GitService::new();
-                for repo_path in repo_paths {
+                for repo_path in owned_branch_repos {
                     match git_service.delete_branch(&repo_path, &branch_name) {
                         Ok(()) => {
                             info!("Deleted branch '{}' from repo {:?}", branch_name, repo_path);
@@ -565,10 +616,25 @@ impl WorkspaceManager {
                     );
 
                     // Rollback: cleanup all worktrees we've created so far
-                    Self::cleanup_created_worktrees(&created_worktrees).await;
+                    let rolled_back = Self::cleanup_created_worktrees(
+                        &created_worktrees,
+                        branch_name,
+                        lock_manager,
+                    )
+                    .await;
 
                     // Also remove the workspace directory if it's empty
-                    if let Err(cleanup_err) = tokio::fs::remove_dir(workspace_dir).await {
+                    let cleanup = tokio::fs::remove_dir(workspace_dir).await;
+                    if rolled_back
+                        && cleanup.is_ok()
+                        && matches!(
+                            &e,
+                            WorktreeError::GitService(GitServiceError::BranchAlreadyExists(_))
+                        )
+                    {
+                        return Err(WorkspaceError::Worktree(e));
+                    }
+                    if let Err(cleanup_err) = cleanup {
                         debug!(
                             "Could not remove workspace dir during rollback: {}",
                             cleanup_err
@@ -807,20 +873,38 @@ impl WorkspaceManager {
     }
 
     /// Helper to cleanup worktrees during rollback
-    async fn cleanup_created_worktrees(worktrees: &[RepoWorktree]) {
+    async fn cleanup_created_worktrees(
+        worktrees: &[RepoWorktree],
+        branch_name: &str,
+        lock_manager: Option<&RepositoryAdminLockManager>,
+    ) -> bool {
+        let mut complete = true;
         for worktree in worktrees {
             let cleanup = WorktreeCleanup::new(
                 worktree.worktree_path.clone(),
                 Some(worktree.source_repo_path.clone()),
             );
 
-            if let Err(e) = WorktreeManager::cleanup_worktree(&cleanup).await {
+            let result = match lock_manager {
+                Some(locks) => {
+                    WorktreeManager::cleanup_worktree_fenced(locks, worktree.repo_id, &cleanup)
+                        .await
+                }
+                None => WorktreeManager::cleanup_worktree(&cleanup).await,
+            };
+            // External Git clients do not participate in our repository lease.
+            // Keep the ref rather than deleting it underneath a new checkout.
+            warn!(repo = %worktree.source_repo_path.display(), branch = branch_name,
+                "retaining branch after partial workspace provisioning");
+            if let Err(error) = result {
                 error!(
-                    "Failed to cleanup worktree '{}' during rollback: {}",
-                    worktree.repo_name, e
+                    "Could not roll back worktree for {}: {error}",
+                    worktree.repo_name
                 );
+                complete = false;
             }
         }
+        complete
     }
 
     pub async fn cleanup_orphan_workspaces(&self, allow_reclamation: bool) {
@@ -1266,6 +1350,27 @@ mod target_branch_guard_tests {
         repo
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn checkout_paths_resolve_parent_aliases_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("actual");
+        let alias = temp.path().join("alias");
+        fs::create_dir_all(actual.join("repo")).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        assert!(super::same_checkout_path(
+            &alias.join("repo"),
+            &actual.join("repo")
+        ));
+        let unrelated = temp.path().join("elsewhere");
+        fs::create_dir_all(&unrelated).unwrap();
+        std::os::unix::fs::symlink(actual.join("repo"), unrelated.join("repo")).unwrap();
+        assert!(!super::same_checkout_path(
+            &unrelated.join("repo"),
+            &actual.join("repo")
+        ));
+    }
+
     #[test]
     fn target_branch_names_match_in_bare_and_remote_form() {
         assert!(is_target_branch("main", "main"));
@@ -1308,6 +1413,33 @@ mod target_branch_guard_tests {
             matches!(err, WorkspaceError::TargetBranchAsWorkspaceBranch { .. }),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_collision_rolls_back_worktrees_and_preserves_branch_tips() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = init_repo(&temp.path().join("first"));
+        let last = init_repo(&temp.path().join("last"));
+        let name = "vk/shared";
+        git(&last, &["branch", name]);
+        let inputs = [
+            RepoWorkspaceInput::new(repo_record("first", &first), "main".into()),
+            RepoWorkspaceInput::new(repo_record("last", &last), "main".into()),
+        ];
+        let directory = temp.path().join("workspace");
+        let err = WorkspaceManager::create_workspace(&directory, &inputs, name)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WorkspaceError::Worktree(worktree_manager::WorktreeError::GitService(
+                git::GitServiceError::BranchAlreadyExists(_)
+            ))
+        ));
+        let service = git::GitService::new();
+        assert!(service.local_branch_exists(&first, name).unwrap());
+        assert!(service.local_branch_exists(&last, name).unwrap());
+        assert!(!directory.exists());
     }
 
     #[tokio::test]
