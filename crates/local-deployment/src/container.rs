@@ -1782,13 +1782,9 @@ impl LocalContainerService {
         let mut stored_branch = workspace.branch.clone();
         let mut retry_available = true;
         loop {
-            let mut paths = Vec::new();
-            for input in inputs {
-                paths.push(input.git_path.clone());
-                if input.repo.path != input.git_path {
-                    paths.push(input.repo.path.clone());
-                }
-            }
+            // The shared store has already materialized its refs. It can serve
+            // a workspace even when the registered source is no longer mounted.
+            let paths: Vec<_> = inputs.iter().map(|input| input.git_path.clone()).collect();
             let original = workspace.branch.clone();
             let id = workspace.id;
             let branch = tokio::task::spawn_blocking(move || {

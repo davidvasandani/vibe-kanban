@@ -426,6 +426,7 @@ async fn finish_fenced_operation<T>(
 pub struct WorktreeCleanup {
     pub worktree_path: PathBuf,
     pub git_repo_path: Option<PathBuf>,
+    created_branch: Option<(String, String)>,
 }
 
 impl WorktreeCleanup {
@@ -433,7 +434,13 @@ impl WorktreeCleanup {
         Self {
             worktree_path,
             git_repo_path,
+            created_branch: None,
         }
+    }
+
+    pub fn with_created_branch(mut self, branch: &str, tip: &str) -> Self {
+        self.created_branch = Some((branch.to_owned(), tip.to_owned()));
+        self
     }
 }
 
@@ -1068,6 +1075,14 @@ impl WorktreeManager {
 
         if let Some(repo_path) = resolved_repo_path {
             Self::comprehensive_worktree_cleanup_async(&repo_path, &worktree.worktree_path).await?;
+            if let Some((branch, tip)) = worktree.created_branch.clone() {
+                tokio::task::spawn_blocking(move || {
+                    GitCli::new().rollback_created_branch(&repo_path, &branch, &tip)
+                })
+                .await
+                .map_err(|error| WorktreeError::TaskJoin(error.to_string()))?
+                .map_err(|error| WorktreeError::GitCli(error.to_string()))?;
+            }
         } else {
             // Can't determine repo path, just clean up the worktree directory
             debug!(

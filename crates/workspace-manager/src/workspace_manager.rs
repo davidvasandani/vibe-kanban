@@ -567,8 +567,12 @@ impl WorkspaceManager {
                     );
 
                     // Rollback: cleanup all worktrees we've created so far
-                    let rolled_back =
-                        Self::cleanup_created_worktrees(&created_worktrees, branch_name).await;
+                    let rolled_back = Self::cleanup_created_worktrees(
+                        &created_worktrees,
+                        branch_name,
+                        lock_manager,
+                    )
+                    .await;
 
                     // Also remove the workspace directory if it's empty
                     let cleanup = tokio::fs::remove_dir(workspace_dir).await;
@@ -820,7 +824,11 @@ impl WorkspaceManager {
     }
 
     /// Helper to cleanup worktrees during rollback
-    async fn cleanup_created_worktrees(worktrees: &[RepoWorktree], branch_name: &str) -> bool {
+    async fn cleanup_created_worktrees(
+        worktrees: &[RepoWorktree],
+        branch_name: &str,
+        lock_manager: Option<&RepositoryAdminLockManager>,
+    ) -> bool {
         let mut complete = true;
         for worktree in worktrees {
             let cleanup = WorktreeCleanup::new(
@@ -828,21 +836,20 @@ impl WorkspaceManager {
                 Some(worktree.source_repo_path.clone()),
             );
 
-            if let Err(e) = WorktreeManager::cleanup_worktree(&cleanup).await {
+            let cleanup = match &worktree.initial_branch_tip {
+                Some(tip) => cleanup.with_created_branch(branch_name, tip),
+                None => cleanup,
+            };
+            let result = match lock_manager {
+                Some(locks) => {
+                    WorktreeManager::cleanup_worktree_fenced(locks, worktree.repo_id, &cleanup)
+                        .await
+                }
+                None => WorktreeManager::cleanup_worktree(&cleanup).await,
+            };
+            if let Err(error) = result {
                 error!(
-                    "Failed to cleanup worktree '{}' during rollback: {}",
-                    worktree.repo_name, e
-                );
-                complete = false;
-            } else if let Some(tip) = &worktree.initial_branch_tip
-                && let Err(error) = git::GitCli::new().rollback_created_branch(
-                    &worktree.source_repo_path,
-                    branch_name,
-                    tip,
-                )
-            {
-                error!(
-                    "Could not roll back branch {branch_name} in {}: {error}",
+                    "Could not roll back worktree for {}: {error}",
                     worktree.repo_name
                 );
                 complete = false;
