@@ -19,6 +19,23 @@ use worktree_manager::{
     RepositoryAdminLockManager, WorktreeCleanup, WorktreeError, WorktreeManager,
 };
 
+// Resolve aliases in parent directories only. The checkout itself may have
+// been replaced with a link to an unrelated registered worktree.
+fn same_checkout_path(checkout: &Path, registered: &Path) -> bool {
+    if checkout == registered {
+        return true;
+    }
+    if checkout.file_name() != registered.file_name() {
+        return false;
+    }
+    match (checkout.parent(), registered.parent()) {
+        (Some(left), Some(right)) => left
+            .canonicalize()
+            .is_ok_and(|parent| right.canonicalize().is_ok_and(|other| parent == other)),
+        _ => false,
+    }
+}
+
 const SHARED_REPOSITORIES_DIR: &str = "repositories";
 const SHARED_WORKSPACES_DIR: &str = "workspaces";
 const SHARED_EXECUTION_LOGS_DIR: &str = "execution-logs";
@@ -427,7 +444,6 @@ impl WorkspaceManager {
                     );
                     return;
                 }
-                let resolved_workspace = workspace_dir.canonicalize().ok();
                 let mut cleanup_inputs = Vec::new();
                 for (repo, expected_path) in repositories.into_iter().zip(repo_paths) {
                     let checkout = workspace_dir.join(&repo.name);
@@ -438,17 +454,14 @@ impl WorkspaceManager {
                         );
                         continue;
                     }
-                    let resolved_checkout =
-                        resolved_workspace.as_ref().map(|dir| dir.join(&repo.name));
                     // Older clustered worktrees may still be registered in the
                     // original checkout. Query only these two trusted repositories.
                     let mut owner = None;
                     for candidate in [&expected_path, &repo.path] {
                         if let Ok(entries) = git::GitCli::new().list_worktrees(candidate)
-                            && let Some(entry) = entries.iter().find(|entry| {
-                                let path = Path::new(&entry.path);
-                                path == checkout || resolved_checkout.as_deref() == Some(path)
-                            })
+                            && let Some(entry) = entries
+                                .iter()
+                                .find(|entry| same_checkout_path(&checkout, Path::new(&entry.path)))
                         {
                             if delete_branches && entry.branch.as_deref() == Some(&branch_name) {
                                 owned_branch_repos.push(candidate.clone());
@@ -1335,6 +1348,27 @@ mod target_branch_guard_tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "base"]);
         repo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_paths_resolve_parent_aliases_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("actual");
+        let alias = temp.path().join("alias");
+        fs::create_dir_all(actual.join("repo")).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        assert!(super::same_checkout_path(
+            &alias.join("repo"),
+            &actual.join("repo")
+        ));
+        let unrelated = temp.path().join("elsewhere");
+        fs::create_dir_all(&unrelated).unwrap();
+        std::os::unix::fs::symlink(actual.join("repo"), unrelated.join("repo")).unwrap();
+        assert!(!super::same_checkout_path(
+            &unrelated.join("repo"),
+            &actual.join("repo")
+        ));
     }
 
     #[test]
