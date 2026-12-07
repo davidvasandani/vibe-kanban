@@ -842,6 +842,10 @@ impl WorkspaceManager {
                 }
                 None => WorktreeManager::cleanup_worktree(&cleanup).await,
             };
+            // External Git clients do not participate in our repository lease.
+            // Keep the ref rather than deleting it underneath a new checkout.
+            warn!(repo = %worktree.source_repo_path.display(), branch = branch_name,
+                "retaining branch after partial workspace provisioning");
             if let Err(error) = result {
                 error!(
                     "Could not roll back worktree for {}: {error}",
