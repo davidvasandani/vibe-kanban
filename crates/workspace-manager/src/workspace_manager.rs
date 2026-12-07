@@ -568,7 +568,16 @@ impl WorkspaceManager {
                     Self::cleanup_created_worktrees(&created_worktrees).await;
 
                     // Also remove the workspace directory if it's empty
-                    if let Err(cleanup_err) = tokio::fs::remove_dir(workspace_dir).await {
+                    let cleanup = tokio::fs::remove_dir(workspace_dir).await;
+                    if cleanup.is_ok()
+                        && matches!(
+                            &e,
+                            WorktreeError::GitService(GitServiceError::BranchAlreadyExists(_))
+                        )
+                    {
+                        return Err(WorkspaceError::Worktree(e));
+                    }
+                    if let Err(cleanup_err) = cleanup {
                         debug!(
                             "Could not remove workspace dir during rollback: {}",
                             cleanup_err

@@ -96,7 +96,7 @@ use utils::{
     approvals::{ApprovalOutcome, ApprovalRequest},
     log_msg::LogMsg,
     msg_store::MsgStore,
-    text::{git_branch_id, short_uuid, truncate_to_char_boundary},
+    text::{git_branch_id, truncate_to_char_boundary},
     worktree_linkage::WorktreeLinkage,
 };
 use uuid::Uuid;
@@ -1772,6 +1772,58 @@ impl LocalContainerService {
         self.spawn_workspace_cleanup();
     }
 
+    async fn create_initial_worktrees(
+        &self,
+        workspace: &Workspace,
+        directory: &Path,
+        inputs: &[RepoWorkspaceInput],
+        clustered: bool,
+    ) -> Result<workspace_manager::WorktreeContainer, ContainerError> {
+        let mut stored_branch = workspace.branch.clone();
+        let mut retry_available = true;
+        loop {
+            let mut paths = Vec::new();
+            for input in inputs {
+                paths.push(input.git_path.clone());
+                if input.repo.path != input.git_path {
+                    paths.push(input.repo.path.clone());
+                }
+            }
+            let original = workspace.branch.clone();
+            let id = workspace.id;
+            let branch = tokio::task::spawn_blocking(move || {
+                GitService::new().available_workspace_branch(
+                    &paths,
+                    &original,
+                    &id.simple().to_string(),
+                )
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            if branch != stored_branch {
+                Workspace::update_branch_name(&self.db.pool, workspace.id, &branch).await?;
+                stored_branch.clone_from(&branch);
+            }
+            let result = if clustered {
+                WorkspaceManager::create_workspace_fenced(
+                    directory,
+                    inputs,
+                    &branch,
+                    &self.repository_admin_locks,
+                )
+                .await
+            } else {
+                WorkspaceManager::create_workspace(directory, inputs, &branch).await
+            };
+            match result {
+                Err(WorkspaceError::Worktree(worktree_manager::WorktreeError::GitService(
+                    git::GitServiceError::BranchAlreadyExists(_),
+                ))) if retry_available => retry_available = false,
+                other => return other.map_err(Self::map_workspace_manager_error),
+            }
+        }
+    }
+
     fn map_workspace_manager_error(err: WorkspaceError) -> ContainerError {
         match err {
             WorkspaceError::Database(err) => ContainerError::Sqlx(err),
@@ -3334,7 +3386,7 @@ impl LocalContainerService {
 
     fn dir_name_from_workspace(workspace_id: &Uuid, task_title: &str) -> String {
         let task_title_id = git_branch_id(task_title);
-        format!("{}-{}", short_uuid(workspace_id), task_title_id)
+        format!("{}-{}", workspace_id.simple(), task_title_id)
     }
 
     /// Stream a detached process's raw log file into a fresh MsgStore,
@@ -5923,13 +5975,9 @@ impl ContainerService for LocalContainerService {
 
         let (repositories, workspace_inputs) = self.workspace_repo_inputs(workspace.id).await?;
 
-        let created_workspace = WorkspaceManager::create_workspace(
-            &workspace_dir,
-            &workspace_inputs,
-            &workspace.branch,
-        )
-        .await
-        .map_err(Self::map_workspace_manager_error)?;
+        let created_workspace = self
+            .create_initial_worktrees(workspace, &workspace_dir, &workspace_inputs, false)
+            .await?;
 
         // Copy project files and images to workspace
         self.copy_files_and_images(&created_workspace.workspace_dir, workspace)
@@ -7434,14 +7482,9 @@ async fn create_cluster_workspace(
                 .map_err(LocalContainerService::map_workspace_manager_error)?;
         }
 
-        let created_workspace = WorkspaceManager::create_workspace_fenced(
-            &workspace_dir,
-            &workspace_inputs,
-            &workspace.branch,
-            &service.repository_admin_locks,
-        )
-        .await
-        .map_err(LocalContainerService::map_workspace_manager_error)?;
+        let created_workspace = service
+            .create_initial_worktrees(workspace, &workspace_dir, &workspace_inputs, true)
+            .await?;
 
         // Assert portability before this workspace can be advertised as ready.
         // A workspace whose worktrees a worker cannot use must fail loudly here,

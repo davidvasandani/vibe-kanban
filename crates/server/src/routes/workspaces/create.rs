@@ -469,41 +469,7 @@ async fn run_create_and_start_workspace(
         }
     }
 
-    let mut workspace = managed_workspace.workspace;
-    let shared_paths = if deployment.cluster_config().enabled
-        && placement_intent != PlacementIntent::Coordinator
-    {
-        Some(workspace_manager::SharedWorkspacePaths::new(
-            deployment.cluster_config().shared_root.clone(),
-        )?)
-    } else {
-        None
-    };
-    let original = workspace.branch.clone();
-    let workspace_id = workspace.id;
-    let selected = tokio::task::spawn_blocking(move || -> Result<_, git::GitServiceError> {
-        let mut paths = Vec::new();
-        for entry in managed_workspace.repos {
-            paths.push(entry.repo.path);
-            if let Some(shared) = &shared_paths {
-                let store = shared.repository_dir(entry.repo.id);
-                if store.try_exists()? {
-                    paths.push(store);
-                }
-            }
-        }
-        git::GitService::new().available_workspace_branch(
-            &paths,
-            &original,
-            &workspace_id.simple().to_string(),
-        )
-    })
-    .await
-    .map_err(std::io::Error::other)??;
-    if workspace.branch != selected {
-        Workspace::update_branch_name(&deployment.db().pool, workspace.id, &selected).await?;
-        workspace.branch = selected;
-    }
+    let workspace = managed_workspace.workspace;
 
     WorkspaceCreationProgress::report(
         &deployment.db().pool,

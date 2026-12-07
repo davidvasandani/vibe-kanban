@@ -46,6 +46,8 @@ pub enum GitServiceError {
         message: String,
         conflicted_files: Vec<String>,
     },
+    #[error("Branch already exists: {0}")]
+    BranchAlreadyExists(String),
     #[error("Branches diverged: {0}")]
     BranchesDiverged(String),
     #[error("{0} has uncommitted changes: {1}")]
@@ -256,7 +258,14 @@ impl GitService {
     ) -> Result<(), GitServiceError> {
         let repo = self.open_repo(repo_path)?;
         let commit = Self::resolve_base_commit(&repo, base_branch_name)?;
-        repo.branch(new_branch_name, &commit, false)?;
+        if let Err(error) = repo.branch(new_branch_name, &commit, false) {
+            if error.code() == git2::ErrorCode::Exists {
+                return Err(GitServiceError::BranchAlreadyExists(
+                    new_branch_name.to_owned(),
+                ));
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
 
