@@ -49,15 +49,18 @@ fn environment() -> &'static str {
     }
 }
 
-fn rustrak_options(directory: &Path) -> Option<sentry::ClientOptions> {
-    if !directory.join("ready").is_file() {
-        return None;
+fn rustrak_options(directory: &Path) -> Result<sentry::ClientOptions, &'static str> {
+    if !directory.is_absolute() {
+        return Err("credential directory must be absolute");
     }
-    let read = |name: &str| fs::read_to_string(directory.join(name)).ok();
-    let dsn: sentry::types::Dsn = read("dsn")?.trim().parse().ok()?;
+    if !directory.join("ready").is_file() {
+        return Err("credential preparation incomplete");
+    }
+    let read = |name: &'static str| fs::read_to_string(directory.join(name)).map_err(|_| name);
+    let dsn: sentry::types::Dsn = read("dsn")?.trim().parse().map_err(|_| "invalid DSN")?;
     let endpoint = dsn.envelope_api_url();
     if endpoint.origin().ascii_serialization() != "https://errors.vasandani.dev" {
-        return None;
+        return Err("unexpected DSN origin");
     }
     let mut headers = reqwest_sentry::header::HeaderMap::new();
     for (header, file) in [
@@ -66,9 +69,10 @@ fn rustrak_options(directory: &Path) -> Option<sentry::ClientOptions> {
     ] {
         let value = read(file)?;
         if value.trim().is_empty() {
-            return None;
+            return Err(file);
         }
-        let mut value = reqwest_sentry::header::HeaderValue::from_str(value.trim()).ok()?;
+        let mut value =
+            reqwest_sentry::header::HeaderValue::from_str(value.trim()).map_err(|_| file)?;
         value.set_sensitive(true);
         headers.insert(header, value);
     }
@@ -77,8 +81,8 @@ fn rustrak_options(directory: &Path) -> Option<sentry::ClientOptions> {
         .redirect(reqwest_sentry::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
-        .ok()?;
-    Some(sentry::ClientOptions {
+        .map_err(|_| "HTTP client initialization failed")?;
+    Ok(sentry::ClientOptions {
         dsn: Some(dsn),
         transport: Some(Arc::new(
             move |options: &sentry::ClientOptions| -> Arc<dyn sentry::Transport> {
@@ -98,18 +102,22 @@ pub fn init_once(source: SentrySource) {
         let directory = Path::new(&directory);
         let options = rustrak_options(directory);
         // The coordinator consumes these one-shot files before launching agents.
-        for name in ["ready", "dsn", "client_id", "client_secret"] {
-            if let Err(error) = fs::remove_file(directory.join(name))
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("Could not clear a Rustrak runtime credential");
+        if directory == Path::new("/run/vk-rustrak/credentials") {
+            for name in ["ready", "dsn", "client_id", "client_secret"] {
+                if let Err(error) = fs::remove_file(directory.join(name))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("Could not clear a Rustrak runtime credential");
+                }
             }
         }
-        let Some(options) = options else {
-            eprintln!("Rustrak error reporting unavailable: check runtime credentials");
-            return;
-        };
-        options
+        match options {
+            Ok(options) => options,
+            Err(reason) => {
+                eprintln!("Rustrak error reporting unavailable: {reason}");
+                return;
+            }
+        }
     } else {
         let Some(dsn) = source.dsn() else { return };
         sentry::ClientOptions::from(dsn)
@@ -176,16 +184,16 @@ mod tests {
         ] {
             fs::write(dir.join(name), value).unwrap();
         }
-        assert!(rustrak_options(dir).is_none());
+        assert!(rustrak_options(dir).is_err());
         fs::write(dir.join("ready"), "").unwrap();
-        assert!(rustrak_options(dir).is_some());
+        assert!(rustrak_options(dir).is_ok());
         for invalid in [
             "http://test@errors.vasandani.dev/1",
             "https://test@example.org/1",
             "https://test@errors.vasandani.dev:8443/1",
         ] {
             fs::write(dir.join("dsn"), invalid).unwrap();
-            assert!(rustrak_options(dir).is_none());
+            assert!(rustrak_options(dir).is_err());
         }
     }
 }
