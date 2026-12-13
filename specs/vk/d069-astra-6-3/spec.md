@@ -15,8 +15,8 @@ must actually reach Codex.
 
 ## User Stories
 
-- As a Vibe Kanban user, I want GPT-6.3 Astra at the top of the Codex
-  dropdown, so I can use the newest model as I can in Codex itself.
+- As a Vibe Kanban user, I want GPT-6.3 Astra as the newest entry in the
+  Codex dropdown, so I can use the newest model as I can in Codex itself.
 - As a user picking a reasoning level for GPT-6.3 Astra, I want every level
   Codex offers for it (Low through Ultra, plus Persistent) in the usual
   low-to-high order, so the menu reads the same as Codex's.
@@ -27,14 +27,16 @@ must actually reach Codex.
 
 ## Functional Requirements
 
-- FR-1: The Codex dropdown lists GPT-6.3 Astra (label "GPT-6.3 Astra") first,
-  ahead of all existing entries. Every existing entry stays, in its
-  current order.
+- FR-1: The Codex catalog lists GPT-6.3 Astra (label "GPT-6.3 Astra") first,
+  ahead of all existing entries. Every existing entry stays, in its current
+  order. The picker's existing bottom-aligned recency rule then renders
+  catalog-first nearest the trigger, as it does for every executor.
 - FR-2: GPT-6.3 Astra offers exactly these reasoning levels: Low, Medium, High,
   Extra High, Max, Ultra and Persistent, in that order.
 - FR-3: No other model offers Persistent. Codex does not list it for any other
   model.
-- FR-4: A turn started with Persistent selected sends Persistent to Codex.
+- FR-4: A turn started with Persistent (or any effort) selected runs at that
+  effort. Setting it on the thread is not enough; every turn must carry it.
   Saving and reloading that choice keeps it.
 - FR-5: Configuration schemas and generated types that list reasoning levels
   include Persistent, so a profile that stores it loads without error.
