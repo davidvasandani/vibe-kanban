@@ -15,7 +15,7 @@ use utils::github_credentials::GitHubCredentials;
 use crate::{
     GitHostProvider,
     types::{
-        CreatePrRequest, GitHostError, MergeMethod, MergeOutcome, PrChecks, PrComment,
+        CreatePrRequest, GitHostError, MergeMethod, MergeOutcome, PrChecks, PrComment, PrDiscovery,
         PrReviewComment, PrState, ProviderKind, PullRequestDetail, SourceRead, UnifiedPrComment,
         UpdatePrFields, aggregate_checks,
     },
@@ -263,6 +263,48 @@ impl GitHostProvider for GitHubProvider {
             );
         })
         .await
+    }
+
+    async fn discover_prs_for_branch(
+        &self,
+        repo_path: &Path,
+        remote_url: &str,
+        branch_name: &str,
+    ) -> Result<PrDiscovery, GitHostError> {
+        let repo_info = self.get_repo_info(remote_url, repo_path).await?;
+        let host = repo_info
+            .hostname
+            .clone()
+            .unwrap_or_else(|| "github.com".to_string());
+        let (owner, repo) = (repo_info.owner.clone(), repo_info.repo_name.clone());
+        let cli = self.gh_cli.clone();
+        let branch = branch_name.to_string();
+        let candidates = (|| async {
+            let (cli, repo_info, branch) = (cli.clone(), repo_info.clone(), branch.clone());
+            task::spawn_blocking(move || cli.discover_prs_for_branch(&repo_info, &branch))
+                .await
+                .map_err(|err| {
+                    GitHostError::PullRequest(format!(
+                        "Failed to execute GitHub CLI for PR discovery: {err}"
+                    ))
+                })?
+                .map_err(GitHostError::from)
+        })
+        .retry(
+            &ExponentialBuilder::default()
+                .with_min_delay(Duration::from_secs(1))
+                .with_max_delay(Duration::from_secs(30))
+                .with_max_times(3)
+                .with_jitter(),
+        )
+        .when(|e: &GitHostError| e.should_retry())
+        .await?;
+        Ok(PrDiscovery {
+            host,
+            owner,
+            repo,
+            candidates,
+        })
     }
 
     async fn list_prs_for_branch(

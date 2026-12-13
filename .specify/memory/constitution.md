@@ -985,6 +985,22 @@ evidence (worktree directory definitely gone with its parent storage present,
 or definitely re-linked elsewhere). It is removed per entry, never by a blanket
 `git worktree prune`, and it is logged at `info!`.
 
+### LXII. A pooled SQLite connection never carries a transaction between borrowers
+The coordinator database has a single writer, so one connection left inside a
+transaction stops every write in the service. A transaction belongs to exactly
+one borrower. Coordinator pools MUST check every connection on release and on
+acquire, and must close it rather than reuse it while the driver reports a
+non-zero transaction depth. The release check first flushes any queued
+rollback, so an ordinary dropped transaction is not mistaken for a leak. Each
+such close is logged at `error!`. Opening a transaction is a cancellation
+boundary: a `BEGIN IMMEDIATE` (or any custom begin statement) runs where a
+dropped request future cannot interrupt the begin handshake, because the
+driver builds its rollback guard only after that handshake. Production code
+never issues raw `BEGIN`/`SAVEPOINT`/`COMMIT`/`ROLLBACK` SQL. Transactions go
+through the driver's transaction API, so its depth tracking stays truthful.
+Regression tests reproduce the poisoned-connection state and fail without
+the guard.
+
 ## Review: vk/3ffa-upgrade-codex-mo
 
 Applied `/speckit.constitution`: principles II (exact catalog regression
@@ -1035,7 +1051,7 @@ required.
 This constitution supersedes ad-hoc preferences. When a spec or plan conflicts
 with it, the constitution wins or the conflict is recorded as an open question.
 
-**Version**: 0.58.0 (adds LXI: vk-initiated background git work such as the
+**Version**: 0.59.0 (adds LXII: a pooled SQLite connection is closed, never reused, while its transaction depth is non-zero, checked on release after flushing queued rollbacks and again on acquire; custom `BEGIN` statements run outside request cancellation; no raw transaction SQL in production; 3381-coordinator-sqli); 0.58.0 (adds LXI: vk-initiated background git work such as the
 source-checkout branch mirror is single-flight per destination and ref,
 time-bounded with process-group kill, skipped when it would change nothing,
 loud and visible on failure, backed off, and gated on input change after a
@@ -1743,6 +1759,10 @@ correct, so the VIP is authoritative. Only an invalid value (too large, NUL,
 non-UTF-8) is terminal and skips the VIP and the service account. A bad token
 costs a second rejected request at the VIP; the error then names both
 endpoints. This replaces the earlier transport-only fallback rule.
+
+### Task applicability review for 65aa
+
+External PR discovery follows principles II, III, VI, XII and XLV. Test lifecycle outcomes, reuse the existing monitor, enforce unique ownership, and select credentials from the target repository.
 
 ### Application to Vibe Kanban error tracking (2aa3-error-tracking)
 

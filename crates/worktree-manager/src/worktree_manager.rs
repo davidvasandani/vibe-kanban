@@ -496,7 +496,13 @@ impl WorktreeManager {
             .map_err(|e| WorktreeError::TaskJoin(format!("Task join error: {e}")))??;
         }
 
-        Self::ensure_worktree_exists_unlocked(repo_path, branch_name, worktree_path).await
+        let checkout =
+            Self::ensure_worktree_exists_unlocked(repo_path, branch_name, worktree_path).await;
+        if create_branch && let Err(error) = &checkout {
+            tracing::warn!(repo = %repo_path.display(), branch = branch_name, %error,
+                "retaining newly created branch after checkout failed");
+        }
+        checkout
     }
 
     pub async fn create_worktree_fenced(

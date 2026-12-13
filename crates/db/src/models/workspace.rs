@@ -148,6 +148,23 @@ pub struct WorkspacePlacement {
 }
 
 impl WorkspacePlacement {
+    /// Local and pre-cluster workspaces use the registered repository.
+    pub async fn uses_shared_store(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(Self::find(pool, workspace_id)
+            .await?
+            .is_some_and(|placement| match placement.placement_state {
+                WorkspacePlacementState::Local => false,
+                WorkspacePlacementState::Reserved
+                | WorkspacePlacementState::Provisioning
+                | WorkspacePlacementState::Ready
+                | WorkspacePlacementState::Failed
+                | WorkspacePlacementState::Cleaning => true,
+            }))
+    }
+
     pub async fn find_all_by_archived(
         pool: &SqlitePool,
         archived: bool,
@@ -815,9 +832,23 @@ impl Workspace {
         rule: &str,
         triggered_at: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
+        let mut conn = pool.acquire().await?;
+        Self::record_archive_intent_in(&mut conn, workspace_id, trigger_key, rule, triggered_at)
+            .await
+    }
+
+    /// Connection-generic form of [`Self::record_archive_intent`], so an
+    /// intent can commit in the same transaction as the write that caused it.
+    pub async fn record_archive_intent_in(
+        conn: &mut sqlx::SqliteConnection,
+        workspace_id: Uuid,
+        trigger_key: &str,
+        rule: &str,
+        triggered_at: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query("INSERT OR IGNORE INTO workspace_archive_intents (workspace_id, trigger_key, rule, triggered_at, acknowledged) VALUES (?, ?, ?, ?, EXISTS (SELECT 1 FROM workspace_archive_overrides WHERE workspace_id = ? AND julianday(unarchived_at) >= julianday(?)))")
             .bind(workspace_id).bind(trigger_key).bind(rule).bind(triggered_at)
-            .bind(workspace_id).bind(triggered_at).execute(pool).await?;
+            .bind(workspace_id).bind(triggered_at).execute(conn).await?;
         Ok(())
     }
 
@@ -858,7 +889,7 @@ impl Workspace {
         workspace_id: Uuid,
         allow_remote_intents: bool,
     ) -> Result<bool, sqlx::Error> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         let archived = sqlx::query(
             r#"
             UPDATE workspaces SET archived = TRUE, updated_at = datetime('now', 'subsec')
@@ -934,7 +965,7 @@ impl Workspace {
         let name_value = name.filter(|s| !s.is_empty());
         let name_provided = name.is_some();
 
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         if archived == Some(false) {
             sqlx::query("INSERT INTO workspace_archive_overrides VALUES (?, ?) ON CONFLICT(workspace_id) DO UPDATE SET unarchived_at = excluded.unarchived_at")
                 .bind(workspace_id).bind(Utc::now()).execute(&mut *tx).await?;

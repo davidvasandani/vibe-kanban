@@ -15,4 +15,8 @@ pub struct UpsertPullRequestRequest {
     pub merge_commit_sha: Option<String>,
     pub target_branch_name: String,
     pub local_workspace_id: Uuid,
+    /// Record the PR state without re-evaluating the linked issue. Older
+    /// servers ignore it and older clients omit it (both mean `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_issue_sync: bool,
 }

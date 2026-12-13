@@ -158,57 +158,113 @@ pub async fn sync_local_workspace_merge_to_remote(client: &RemoteClient, workspa
     }
 }
 
-async fn upsert_pr_on_remote(client: &RemoteClient, request: UpsertPullRequestRequest) {
+/// Result of one attempt to register a PR on the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// The remote accepted the upsert.
+    Synced,
+    /// The workspace is not on the remote; there is nothing to sync.
+    NotApplicable,
+    /// A transient failure; keep the row pending and try again.
+    Retry,
+    /// Not authenticated; keep the row pending and stop the sweep.
+    AuthRequired,
+}
+
+impl SyncOutcome {
+    /// Whether the local row may be marked synced.
+    pub fn is_settled(self) -> bool {
+        matches!(self, SyncOutcome::Synced | SyncOutcome::NotApplicable)
+    }
+}
+
+async fn upsert_pr_on_remote(
+    client: &RemoteClient,
+    request: UpsertPullRequestRequest,
+) -> SyncOutcome {
     let number = request.number;
     let workspace_id = request.local_workspace_id;
 
-    // Workspace exists, proceed with PR upsert
     match client.upsert_pull_request(request).await {
         Ok(()) => {
             debug!("Synced PR #{} to remote", number);
+            SyncOutcome::Synced
         }
         Err(RemoteClientError::Auth) => {
             debug!("PR #{} sync skipped: not authenticated", number);
+            SyncOutcome::AuthRequired
         }
         Err(RemoteClientError::Http { status: 404, .. }) => {
             debug!(
                 "PR #{} workspace {} not found on remote, skipping sync",
                 number, workspace_id
             );
+            SyncOutcome::NotApplicable
         }
         Err(e) => {
             error!("Failed to sync PR #{} to remote: {}", number, e);
+            SyncOutcome::Retry
         }
     }
 }
 
-/// Syncs PR data to the remote server.
-/// First checks if the workspace exists on remote, then upserts the PR if it does.
-pub async fn sync_pr_to_remote(client: &RemoteClient, request: UpsertPullRequestRequest) {
-    // First check if workspace exists on remote
+/// Syncs PR data to the remote server (called only from the monitor's sweep,
+/// the single outbound PR writer) and reports whether the caller may treat the
+/// row as done. Only "workspace not on the remote" is
+/// `NotApplicable`; every failure is retryable.
+pub async fn try_sync_pr_to_remote(
+    client: &RemoteClient,
+    request: UpsertPullRequestRequest,
+) -> SyncOutcome {
     match client.workspace_exists(request.local_workspace_id).await {
         Ok(false) => {
             debug!(
                 "PR #{} workspace {} not found on remote, skipping sync",
                 request.number, request.local_workspace_id
             );
-            return;
+            return SyncOutcome::NotApplicable;
         }
         Err(RemoteClientError::Auth) => {
             debug!("PR #{} sync skipped: not authenticated", request.number);
-            return;
+            return SyncOutcome::AuthRequired;
         }
         Err(e) => {
             error!(
                 "Failed to check workspace {} existence on remote: {}",
                 request.local_workspace_id, e
             );
-            return;
+            return SyncOutcome::Retry;
         }
         Ok(true) => {}
     }
 
-    upsert_pr_on_remote(client, request).await;
+    // The upsert reevaluates only this workspace's issue. A PR that is already
+    // merged or closed is then also PATCHed, which re-runs the remote's own
+    // rules for every issue linked to the PR (manual links included).
+    let follow_up = (request.status != api_types::PullRequestStatus::Open).then(|| {
+        api_types::UpdatePullRequestApiRequest {
+            url: request.url.clone(),
+            status: Some(request.status),
+            merged_at: request.merged_at.map(Some),
+            merge_commit_sha: request.merge_commit_sha.clone().map(Some),
+            skip_issue_sync: request.skip_issue_sync,
+        }
+    });
+    let outcome = upsert_pr_on_remote(client, request).await;
+    match (outcome, follow_up) {
+        (SyncOutcome::Synced, Some(update)) => match client.update_pull_request(update).await {
+            Ok(_) | Err(RemoteClientError::Http { status: 404, .. }) => SyncOutcome::Synced,
+            Err(RemoteClientError::Auth) => SyncOutcome::AuthRequired,
+            Err(e) => {
+                error!(
+                    "Failed to reevaluate linked issues for a registered PR: {}",
+                    e
+                );
+                SyncOutcome::Retry
+            }
+        },
+        (outcome, _) => outcome,
+    }
 }
 
 /// Syncs all linked workspaces and their PRs to the remote server.

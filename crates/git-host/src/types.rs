@@ -151,6 +151,25 @@ pub struct PullRequestDetail {
     pub head_branch: String,
 }
 
+/// A provider PR plus the identity PR discovery needs. Internal only: it is
+/// deliberately not exported to TypeScript.
+#[derive(Debug, Clone)]
+pub struct PrDiscoveryCandidate {
+    pub pr: PullRequestDetail,
+    /// Head repository as `owner/name`; `None` when the fork is deleted.
+    pub head_repo: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+/// Result of a head-branch lookup, with the exact repository it ran against.
+#[derive(Debug, Clone)]
+pub struct PrDiscovery {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub candidates: Vec<PrDiscoveryCandidate>,
+}
+
 impl From<PullRequestDetail> for PullRequestInfo {
     fn from(d: PullRequestDetail) -> Self {
         PullRequestInfo {

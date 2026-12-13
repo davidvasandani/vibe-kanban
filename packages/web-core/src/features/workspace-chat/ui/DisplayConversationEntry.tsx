@@ -67,7 +67,10 @@ import {
   GlobeIcon,
   PencilSimpleIcon,
 } from '@phosphor-icons/react';
-import { ConversationTimestamp } from './ConversationTimestamp';
+import {
+  ConversationTimestamp,
+  getDisplayEntryTimestamp,
+} from './ConversationTimestamp';
 import { IssueCommentEntry } from './IssueCommentEntry';
 import { useIssueCommentsInConversation } from '../model/contexts/IssueCommentsContext';
 import { standaloneCommentId } from '@/shared/lib/issueCommentDelivery';
@@ -417,6 +420,7 @@ function DisplayConversationEntry(props: Props) {
           content={entry.content}
           workspaceId={workspaceWithSession?.id}
           sessionId={sessionId}
+          anchorTimestamp={getDisplayEntryTimestamp(props.displayEntry)}
         />
       );
 
@@ -525,12 +529,14 @@ function AppChatMarkdown({
   sessionId,
   className,
   maxWidth,
+  utcDates,
 }: {
   content: string;
   workspaceId: string | undefined;
   sessionId: string | undefined;
   className: string | undefined;
   maxWidth: string | undefined;
+  utcDates?: { anchorTimestamp: string | null };
 }) {
   const { viewFileInChanges, findMatchingDiffPath } = useChangesViewActions();
 
@@ -549,6 +555,7 @@ function AppChatMarkdown({
           sessionId={sessionId}
           findMatchingDiffPath={findMatchingDiffPath}
           onCodeClick={viewFileInChanges}
+          utcDates={utcDates}
         />
       )}
     />
@@ -925,10 +932,12 @@ function AssistantMessageEntry({
   content,
   workspaceId,
   sessionId,
+  anchorTimestamp,
 }: {
   content: string;
   workspaceId: string | undefined;
   sessionId: string | undefined;
+  anchorTimestamp: string | null;
 }) {
   return (
     <ChatAssistantMessage
@@ -941,6 +950,7 @@ function AssistantMessageEntry({
           sessionId={sessionId}
           className={undefined}
           maxWidth={undefined}
+          utcDates={{ anchorTimestamp }}
         />
       )}
     />

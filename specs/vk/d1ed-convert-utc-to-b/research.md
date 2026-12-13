@@ -1,0 +1,10 @@
+# Research
+
+- **Where to transform**: Lexical text nodes in the read-only editor, as `ReadOnlyAutoLinkPlugin` does for URLs. Calling `setTextContent` on the existing node keeps its format flags and parent link, so bold and links survive without splitting nodes.
+- **Why not transform the markdown string**: it would have to re-detect code spans and links, and it would change the value fed into the editor. Lexical already knows the code and link structure.
+- **Why not split nodes like auto-link**: auto-link splitting changes markdown export (`&#32;`). In-place replacement does not split, and updates are tagged so they are not exported.
+- **Anchor**: `getDisplayEntryTimestamp` (`ConversationTimestamp.tsx`). Process creation time is intentionally not used as a fallback, since it is not the time of an individual step.
+- **Observed (producers, checked in `vibe-kanban`)**: executors never set a timestamp; `crates/executors/src` has only `timestamp: None` for `NormalizedEntry`. The stamp is added later by `EntryTimestamps::enrich` in `crates/utils/src/msg_store.rs`, and only for `MsgStore::live()` (a newly started execution). It records the first time each entry was observed, and a streamed message replaced in place keeps its first stamp. Replayed or adopted executions use `MsgStore::new()`, so their entries keep `timestamp: null`, and the `MAX_ENTRY_TIMESTAMPS` cap (100,000) also leaves entries unstamped. New assistant messages usually have an anchor; older or replayed ones usually do not, so the no-anchor case is common.
+- **Explicit years need no anchor**: "December 6, 2026 at 01:55 UTC" converts without a timestamp, so the plugin mounts on every assistant message. Only yearless dates need the anchor, and without one they stay unchanged. An explicit year wins over the anchor.
+- **Known limit**: a date split across differently formatted text nodes is not converted.
+- **Not found**: `wiki/markdown-tables.md` and `wiki/read-only-markdown-links.md`, named in `prior-knowledge.md`, are not in this checkout (`homelab/wiki` does not exist). I traced the code paths directly instead.

@@ -36,7 +36,9 @@ use db::{
         session::{Session, SessionError},
         task::Task,
         worker_node::{WorkerMountStatus, WorkerNode, WorkerNodeStatus},
-        workspace::{Workspace, WorkspacePlacement, WorkspacePlacementState},
+        workspace::{
+            Workspace, WorkspaceCreationStatus, WorkspacePlacement, WorkspacePlacementState,
+        },
         workspace_repo::WorkspaceRepo,
     },
 };
@@ -94,7 +96,7 @@ use utils::{
     approvals::{ApprovalOutcome, ApprovalRequest},
     log_msg::LogMsg,
     msg_store::MsgStore,
-    text::{git_branch_id, short_uuid, truncate_to_char_boundary},
+    text::{git_branch_id, truncate_to_char_boundary},
     worktree_linkage::WorktreeLinkage,
 };
 use uuid::Uuid;
@@ -1770,6 +1772,55 @@ impl LocalContainerService {
         self.spawn_workspace_cleanup();
     }
 
+    async fn create_initial_worktrees(
+        &self,
+        workspace: &Workspace,
+        directory: &Path,
+        inputs: &[RepoWorkspaceInput],
+        clustered: bool,
+    ) -> Result<workspace_manager::WorktreeContainer, ContainerError> {
+        let mut retry_available = true;
+        loop {
+            // The shared store has already materialized its refs. It can serve
+            // a workspace even when the registered source is no longer mounted.
+            let paths: Vec<_> = inputs.iter().map(|input| input.git_path.clone()).collect();
+            let original = workspace.branch.clone();
+            let id = workspace.id;
+            let branch = tokio::task::spawn_blocking(move || {
+                GitService::new().available_workspace_branch(
+                    &paths,
+                    &original,
+                    &id.simple().to_string(),
+                )
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            let result = if clustered {
+                WorkspaceManager::create_workspace_fenced(
+                    directory,
+                    inputs,
+                    &branch,
+                    &self.repository_admin_locks,
+                )
+                .await
+            } else {
+                WorkspaceManager::create_workspace(directory, inputs, &branch).await
+            };
+            match result {
+                Err(WorkspaceError::Worktree(worktree_manager::WorktreeError::GitService(
+                    git::GitServiceError::BranchAlreadyExists(_),
+                ))) if retry_available => retry_available = false,
+                Ok(created) => {
+                    if branch != workspace.branch {
+                        Workspace::update_branch_name(&self.db.pool, workspace.id, &branch).await?;
+                    }
+                    return Ok(created);
+                }
+                Err(error) => return Err(Self::map_workspace_manager_error(error)),
+            }
+        }
+    }
+
     fn map_workspace_manager_error(err: WorkspaceError) -> ContainerError {
         match err {
             WorkspaceError::Database(err) => ContainerError::Sqlx(err),
@@ -1929,23 +1980,9 @@ impl LocalContainerService {
         &self,
         workspace_id: Uuid,
     ) -> Result<Option<SharedRepositoryStore>, ContainerError> {
-        if !self.cluster_config.enabled {
-            return Ok(None);
-        }
-        let Some(placement) = WorkspacePlacement::find(&self.db.pool, workspace_id).await? else {
-            return Ok(None);
-        };
-        // Exhaustive on purpose: a new placement state must be a compile error
-        // here, not a silent fallthrough to the registered checkout.
-        let uses_shared_store = match placement.placement_state {
-            WorkspacePlacementState::Local => false,
-            WorkspacePlacementState::Reserved
-            | WorkspacePlacementState::Provisioning
-            | WorkspacePlacementState::Ready
-            | WorkspacePlacementState::Failed
-            | WorkspacePlacementState::Cleaning => true,
-        };
-        if !uses_shared_store {
+        if !self.cluster_config.enabled
+            || !WorkspacePlacement::uses_shared_store(&self.db.pool, workspace_id).await?
+        {
             return Ok(None);
         }
         let store = SharedRepositoryStore::new(
@@ -3332,7 +3369,7 @@ impl LocalContainerService {
 
     fn dir_name_from_workspace(workspace_id: &Uuid, task_title: &str) -> String {
         let task_title_id = git_branch_id(task_title);
-        format!("{}-{}", short_uuid(workspace_id), task_title_id)
+        format!("{}-{}", workspace_id.simple(), task_title_id)
     }
 
     /// Stream a detached process's raw log file into a fresh MsgStore,
@@ -5921,13 +5958,9 @@ impl ContainerService for LocalContainerService {
 
         let (repositories, workspace_inputs) = self.workspace_repo_inputs(workspace.id).await?;
 
-        let created_workspace = WorkspaceManager::create_workspace(
-            &workspace_dir,
-            &workspace_inputs,
-            &workspace.branch,
-        )
-        .await
-        .map_err(Self::map_workspace_manager_error)?;
+        let created_workspace = self
+            .create_initial_worktrees(workspace, &workspace_dir, &workspace_inputs, false)
+            .await?;
 
         // Copy project files and images to workspace
         self.copy_files_and_images(&created_workspace.workspace_dir, workspace)
@@ -5960,6 +5993,16 @@ impl ContainerService for LocalContainerService {
         &self,
         workspace: &Workspace,
     ) -> Result<ContainerRef, ContainerError> {
+        // Polling clients can arrive before placement or during provisioning.
+        // Only the initial creator may materialize that checkout.
+        if workspace.container_ref.is_none()
+            && workspace.creation_status != WorkspaceCreationStatus::Ready
+        {
+            return Err(ContainerError::Other(anyhow!(
+                "Workspace {} has not finished provisioning",
+                workspace.id
+            )));
+        }
         self.touch(workspace).await?;
 
         // A process crash after deletion was recorded but before the cleanup
@@ -7422,14 +7465,9 @@ async fn create_cluster_workspace(
                 .map_err(LocalContainerService::map_workspace_manager_error)?;
         }
 
-        let created_workspace = WorkspaceManager::create_workspace_fenced(
-            &workspace_dir,
-            &workspace_inputs,
-            &workspace.branch,
-            &service.repository_admin_locks,
-        )
-        .await
-        .map_err(LocalContainerService::map_workspace_manager_error)?;
+        let created_workspace = service
+            .create_initial_worktrees(workspace, &workspace_dir, &workspace_inputs, true)
+            .await?;
 
         // Assert portability before this workspace can be advertised as ready.
         // A workspace whose worktrees a worker cannot use must fail loudly here,

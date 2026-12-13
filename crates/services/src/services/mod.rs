@@ -31,6 +31,7 @@ pub mod notification;
 pub mod oauth_credentials;
 pub mod pipeline_stage;
 pub mod pipelines;
+pub mod pr_discovery;
 pub mod pr_monitor;
 
 #[cfg(feature = "qa-mode")]

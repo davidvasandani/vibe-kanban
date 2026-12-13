@@ -75,7 +75,16 @@ proof that a phase never started. A failed read may retain last-reported evidenc
 but must stop presenting it as verified current activity. Test navigation,
 rehydration, missing legacy rows, failed snapshots, and restart recovery.
 
+## Recovering from a generated branch collision
+
+A diff or Git-status request can arrive while initial provisioning is still preparing the checkout. Let the initial creator materialize it. A queued or running workspace without a container path cannot safely take the lazy recovery path. For worker placement, inspect generated names in the shared stores after materialization. A fetch from the registered checkout can introduce a local ref into a store.
+
+Vibe Kanban selects one name across all selected repositories and retries once if Git reports a late collision and the partial worktrees were removed. Look for the retained branch name and repository path in the coordinator journal. An external Git client can check out a ref independently of the service lease, so rollback leaves partial refs available for inspection.
+
+For a failed attempt, identify its full workspace UUID and exact branch. Check for live workspace and session records, worktree registrations in both the registered checkout and the shared store, uncommitted files, and commits reachable only through the ref. A matching task title alone cannot distinguish a failed attempt from its live replacement. Once a ref is confirmed abandoned and its commits are preserved, conditional deletion using its observed object ID protects against a concurrent tip change.
+
 ## Contributed by
 
 - `vk/40fb-workspace-creati`
 - `vk/855b-show-the-steps-w`
+- `vk/8733-debug-workspace`
