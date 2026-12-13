@@ -22,7 +22,8 @@ use crate::{
     auth::RequestContext,
     db::{
         get_txid, issues::IssueRepository, pull_request_issues::PullRequestIssueRepository,
-        pull_requests::PullRequestRepository, workspaces::WorkspaceRepository,
+        pull_requests::PullRequestRepository, releases::ReleaseRepository,
+        workspaces::WorkspaceRepository,
     },
 };
 
@@ -228,13 +229,36 @@ async fn update_pull_request(
         )
     })?;
 
-    for pull_request in pull_requests.iter().filter(|_| !payload.skip_issue_sync) {
-        let issue_ids = PullRequestIssueRepository::issue_ids_for_pr(&mut *tx, pull_request.id)
+    if payload.skip_issue_sync {
+        // The PR monitor is withholding completion; release tracking must
+        // not complete these issues behind its back either.
+        let ids: Vec<_> = pull_requests.iter().map(|pr| pr.id).collect();
+        ReleaseRepository::clear_holds_for_pull_requests(&mut tx, &ids)
             .await
             .map_err(|error| {
-                tracing::error!(?error, "failed to get issue ids for pull request");
+                tracing::error!(?error, "failed to clear release holds");
                 ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
             })?;
+    }
+
+    if !payload.skip_issue_sync {
+        // Sync each affected issue once, in id order: the merge rule locks
+        // the issue row, and a consistent order keeps concurrent updates of
+        // PRs sharing issues from deadlocking.
+        let mut issue_ids = std::collections::BTreeSet::new();
+        for pull_request in &pull_requests {
+            issue_ids.extend(
+                PullRequestIssueRepository::issue_ids_for_pr(&mut *tx, pull_request.id)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(?error, "failed to get issue ids for pull request");
+                        ErrorResponse::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal server error",
+                        )
+                    })?,
+            );
+        }
         for issue_id in issue_ids {
             IssueRepository::sync_status_from_pull_request(&mut tx, issue_id, pr.status)
                 .await
@@ -355,6 +379,15 @@ async fn upsert_pull_request(
             .await
             .map_err(|error| {
                 tracing::error!(?error, %issue_id, "failed to sync issue status after PR upsert");
+                ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
+    } else {
+        // The withheld decision is about the PR, so it applies to every
+        // issue linked to it, not only this workspace's issue.
+        ReleaseRepository::clear_holds_for_pull_requests(&mut tx, &[pr.id])
+            .await
+            .map_err(|error| {
+                tracing::error!(?error, %issue_id, "failed to clear release hold");
                 ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
             })?;
     }

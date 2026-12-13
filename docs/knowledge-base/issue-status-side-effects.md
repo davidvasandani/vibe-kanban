@@ -142,3 +142,11 @@ transaction. New activity retains local reactivation but omits remote archived=f
 completion intent is unacknowledged. Explicit unarchive acknowledges old intent
 and records a cutoff; a genuinely new completion event can archive again.
 See `wiki/issue-workspace-lifecycle.md` for event identity and retry details.
+
+## Release-gated Done (vk/931f-mark-an-issue-do)
+
+The automatic merge → Done path (`IssueRepository::sync_status_from_workflow_signal`)
+is gated on release for PRs in the repository the remote binary was released
+from. The Done side effects (remote workspace archive, archive events) are
+unchanged; they now fire when the release task completes a held issue. See
+`wiki/release-gated-done.md`.

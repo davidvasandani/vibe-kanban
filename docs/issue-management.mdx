@@ -78,6 +78,10 @@ Drag and drop issues between columns to change their status, or within a column 
 | **In review** | Work is done and waiting for your review |
 | **Done** | Completed and verified |
 
+<Note>
+Issues move to **In review** when a pull request is opened, and to **Done** automatically when their linked pull requests are merged. On a self-hosted deployment that tracks its own releases, a merge is not enough: issues whose pull requests target the repository the server was released from stay in **In review** until a release containing every one of those merges has been live for the settle period (10 minutes by default). Pull requests in other repositories still complete their issues on merge. An issue cancelled while it waits for a release stays cancelled.
+</Note>
+
 The **Backlog** and **Cancelled** columns are hidden by default — switch to the **All** tab to see them.
 
 <Frame>

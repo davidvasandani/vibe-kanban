@@ -214,6 +214,9 @@ impl Server {
         }
 
         spawn_jira_sync_task(pool.clone(), http_client.clone(), jwt.clone());
+        crate::release_tracking::start_release_tracking(pool.clone(), http_client.clone())
+            .await
+            .context("release tracking startup failed")?;
 
         let digest_enabled = std::env::var("DIGEST_ENABLED")
             .map(|v| matches!(v.as_str(), "true" | "1"))

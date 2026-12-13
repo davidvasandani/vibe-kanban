@@ -17,6 +17,7 @@ contributed to it.
   Plain code structure belongs in `CLAUDE.md`/`AGENTS.md`, not here.
 
 ## Pages
+- [release-gated-done.md](release-gated-done.md) — Issues reach Done when a live release contains their PRs: own-release.json identity + settle period, GitHub-compare ancestry bound to the verified sha, release holds that respect `skip_issue_sync`, Cancelled preservation, issue-lock discipline (NO KEY UPDATE, single read, lock-then-delete) and the full-schema remote test helper (`vk/931f-mark-an-issue-do`).
 - [Assistant date localization](assistant-date-localization.md) covers timestamp provenance and read-only Markdown conversion (`vk/d1ed-convert-utc-to-b`).
 
 - [mcp-gateway-reauth.md](mcp-gateway-reauth.md) — Stable agent capabilities, upstream OAuth renewal, bounded auth probes, proactive expiry handling, browser callback lifetime and scoped refusals (`vk/9784-auto-auth-renew`).

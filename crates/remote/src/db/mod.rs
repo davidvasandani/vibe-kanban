@@ -28,6 +28,7 @@ pub mod project_statuses;
 pub mod projects;
 pub mod pull_request_issues;
 pub mod pull_requests;
+pub mod releases;
 pub mod reviews;
 pub mod slack_configs;
 pub mod tags;

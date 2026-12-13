@@ -15,6 +15,7 @@ mod middleware;
 pub mod mutation_definition;
 pub mod notifications;
 pub mod r2;
+pub mod release_tracking;
 pub mod routes;
 pub mod shape_definition;
 pub mod shape_route;

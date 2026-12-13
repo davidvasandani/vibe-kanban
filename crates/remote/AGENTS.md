@@ -56,6 +56,7 @@ The billing crate (`vk-billing` feature) is a private dependency stripped at bui
 | `routes/mod.rs` | Router tree, SPA fallback from `/srv/static` |
 | `db/mod.rs` | Pool creation, migrations, `ensure_electric_role_password()` |
 | `auth/` | JWT, OAuth providers (GitHub/Google), session middleware |
+| `release_tracking/` | Release-gated Done (fork addition): reads the binary's own `release.json`, waits a settle period, verifies merged PRs are ancestors of the release commit via GitHub compare, then completes their issues. See "Release-gated Done" below |
 | `jira/` | Bidirectional Jira sync (fork addition): REST client, status mapping, per-field 3-way merge, background reconciler; per-project config via `routes/jira_sync.rs`, links streamed via `PROJECT_JIRA_LINKS_SHAPE` |
 
 ## ElectricSQL Integration
@@ -123,6 +124,70 @@ This generates both the Axum router and TypeScript type metadata (via `HasJsonPa
 - Uses `VITE_APP_BASE_URL` and `VITE_API_BASE_URL` (baked in at build time)
 - OAuth uses PKCE flow (`pkce.ts`)
 - ElectricSQL shapes consumed via the proxy at `/shape/*`
+
+## Release-gated Done
+
+`IssueRepository::sync_status_from_workflow_signal(WorkMerged)` moves an issue
+to Done only when every linked PR is merged **and** every PR in a
+release-tracked repository has a `pull_request_releases` row. Gating is on
+while `release_tracked_repositories` has a row, which the
+`release_tracking` task writes at startup from this binary's own
+`build-<id>/release.json` (`repository` key, else owner/repo of `run_url`;
+`sha`). Startup awaits that registration before serving requests, so no
+merge is judged against a stale table. With no identity the table is
+cleared, so `cargo run`, `local-build.sh` releases and other deployments keep
+merge-means-Done. The merge rule locks the issue row first (`FOR UPDATE`) so a
+concurrent merge and release record cannot both miss completion.
+
+When the merge rule finds every PR merged but some tracked PR unreleased, it
+writes an `issue_release_holds` row. The release task completes **only held
+issues**: a merge the local PR monitor withheld (`skip_issue_sync`) never
+created a hold, and a `skip_issue_sync` update clears existing holds for that
+PR's issues, so release tracking never bypasses the monitor's decision.
+Release-gated completion never overrides Cancelled, whichever event (release
+or the last merge) satisfies the gate.
+
+Containment is checked for the PR's stored `merge_commit_sha`, which the PR
+monitor reports from GitHub; it is not re-resolved through the pulls API
+unless missing (quota). A release row is written only if that stored sha is
+still the one verified.
+
+Scope: this gates the **issue** status (and the remote archive that Done
+triggers). The local PR monitor's own archive-on-merge (VAS-892 PR-merge
+intent) is a separate rule and still archives a workspace when its PR merges.
+
+Accepted races (deliberately not locked further): PR unlinking takes no
+issue lock, because every lock order conflicts with either the PR-update path
+or issue deletion and a deadlock 500s a user request. An unlink committing
+while a release re-check is mid-decision can therefore still see the issue go
+Done. Unlinking a PR that blocked completion does not re-run the merge rule
+(as before this change); the next PR event or a manual move completes it.
+
+Known limitation (pre-existing, not introduced here): `skip_issue_sync` is
+not persisted per PR. A later non-skipped update for a *different* linked PR
+re-runs the merge rule; before release gating that completed the issue at
+once, now it creates a hold that the next live release completes.
+
+After `VK_RELEASE_SETTLE_SECS` (default 600, longer than the homelab health
+gate, so a rolled-back release never marks anything) the task polls every
+`VK_RELEASE_POLL_SECS` (default 300). For each merged, unreleased PR of the
+repository (matched with the same URL parser as the gate) it runs GitHub
+`compare/{merge}...{release}` (`ahead`/`identical` = contained), inserts the
+release row and re-runs the merge rule for the PR's held issues in one
+transaction, then sweeps every held issue (covers a PR linked concurrently
+with its release being recorded). The migration backfills every
+already-merged PR as released. Startup registration retries briefly and then
+fails startup rather than serving with stale tracking state.
+
+Env: `VK_RELEASE_TRACKING` (`off` disables), `VK_RELEASE_MANIFEST`,
+`VK_RELEASE_REPOSITORY`, `VK_RELEASE_SHA`, `VK_RELEASE_SETTLE_SECS`,
+`VK_RELEASE_POLL_SECS`, `VK_RELEASE_GITHUB_TOKEN` (optional; the fork is
+public), `VK_RELEASE_GITHUB_API_BASE`.
+
+DB tests in `db/releases.rs` apply the real migrations themselves
+(`migrations = false` + `apply_schema`), because the Electric migration's
+cluster-wide role and database grant collide across `#[sqlx::test]`
+databases.
 
 ## Database
 
