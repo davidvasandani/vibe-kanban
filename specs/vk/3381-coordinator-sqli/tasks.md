@@ -44,7 +44,7 @@ All paths are relative to the `vibe-kanban` repository.
 ## Phase 6: Polish
 
 - [x] T015 Run `cargo test -p db`, `cargo check --workspace`, `cargo clippy -p db -p server --all-targets`, and `pnpm run format`. Depends on: T003–T014.
-- [ ] T016 [P] Write the knowledge page `wiki/sqlite-transaction-hygiene.md` and add an INDEX line in `wiki/INDEX.md`. Depends on: T015.
+- [x] T016 [P] Write the knowledge page `wiki/sqlite-transaction-hygiene.md` and add an INDEX line in `wiki/INDEX.md`. Depends on: T015.
 
 ## Dependencies
 
