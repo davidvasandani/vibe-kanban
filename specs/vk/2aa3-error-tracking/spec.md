@@ -11,4 +11,4 @@ Operators need to find backend failures in the Vibe Kanban project on Rustrak, w
 
 ## Credential references
 
-Use op://Homelab/Vibe Kanban Rustrak/dsn and the client_id and client_secret fields of the Homelab item Cloudflare Access Service Token - errors.vasandani.dev.
+The forwarder reads dsn, client_id and client_secret from the Ingest item in the dedicated Vibe Kanban Rustrak vault.
