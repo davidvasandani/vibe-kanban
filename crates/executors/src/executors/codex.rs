@@ -53,6 +53,15 @@ mod tests {
             .and_then(serde_json::Value::as_array)
             .expect("discovery patch contains models");
 
+        let astra_6_3_default: Vec<_> = models[0]["reasoning_options"]
+            .as_array()
+            .expect("model reasoning options")
+            .iter()
+            .filter(|option| option["is_default"] == true)
+            .map(|option| option["id"].as_str().expect("reasoning option id"))
+            .collect();
+        assert_eq!(astra_6_3_default, ["medium"]);
+
         let actual: Vec<_> = models
             .iter()
             .map(|model| {
@@ -1164,7 +1173,8 @@ impl StandardCodingAgentExecutor for Codex {
             ]
             .map(|e| e.as_ref().to_string()),
         );
-        let persistent_reasoning_options = ReasoningOption::from_names(
+        // GPT-6.3 Astra: `model/list` reports `defaultReasoningEffort: medium`.
+        let persistent_reasoning_options: Vec<_> = ReasoningOption::from_names(
             [
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
@@ -1175,7 +1185,13 @@ impl StandardCodingAgentExecutor for Codex {
                 ReasoningEffort::Persistent,
             ]
             .map(|e| e.as_ref().to_string()),
-        );
+        )
+        .into_iter()
+        .map(|option| ReasoningOption {
+            is_default: option.id == ReasoningEffort::Medium.as_ref(),
+            ..option
+        })
+        .collect();
 
         let options = ExecutorDiscoveredOptions {
             model_selector: ModelSelectorConfig {
@@ -1556,10 +1572,14 @@ impl Codex {
             ));
         }
 
-        let (thread_id, resolved_model) = match resume_session {
+        let (thread_id, resolved_model, resolved_effort) = match resume_session {
             None => {
                 let response = client.thread_start(thread_start_params.clone()).await?;
-                (response.thread.id, response.model)
+                (
+                    response.thread.id,
+                    response.model,
+                    response.reasoning_effort,
+                )
             }
             Some(session_id) => {
                 match client
@@ -1571,7 +1591,11 @@ impl Codex {
                 {
                     Ok(response) => {
                         tracing::debug!("forked thread, new thread_id={}", response.thread.id);
-                        (response.thread.id, response.model)
+                        (
+                            response.thread.id,
+                            response.model,
+                            response.reasoning_effort,
+                        )
                     }
                     Err(error) => {
                         match classify_fork_rejection(&error, &session_id) {
@@ -1611,7 +1635,11 @@ impl Codex {
                                             thread_id = %response.thread.id,
                                             "Successfully resumed thread from local rollout history"
                                         );
-                                        (response.thread.id, response.model)
+                                        (
+                                            response.thread.id,
+                                            response.model,
+                                            response.reasoning_effort,
+                                        )
                                     }
                                     Err(resume_error) => {
                                         // Resume also failed (e.g., same lineage error
@@ -1628,7 +1656,11 @@ impl Codex {
                                             replacement_thread_id = %response.thread.id,
                                             "Started replacement thread after thread/resume failure"
                                         );
-                                        (response.thread.id, response.model)
+                                        (
+                                            response.thread.id,
+                                            response.model,
+                                            response.reasoning_effort,
+                                        )
                                     }
                                 }
                             }
@@ -1644,7 +1676,11 @@ impl Codex {
                                     replacement_thread_id = %response.thread.id,
                                     "Codex conversation was missing; started a replacement in the same workspace"
                                 );
-                                (response.thread.id, response.model)
+                                (
+                                    response.thread.id,
+                                    response.model,
+                                    response.reasoning_effort,
+                                )
                             }
                             None => return Err(error),
                         }
@@ -1654,6 +1690,7 @@ impl Codex {
         };
 
         client.set_resolved_model(resolved_model.clone());
+        client.set_resolved_reasoning_effort(resolved_effort);
         client.register_session(&thread_id).await?;
         let collaboration_mode = client.initial_collaboration_mode()?;
 
