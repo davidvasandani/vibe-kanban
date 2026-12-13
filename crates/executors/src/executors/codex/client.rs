@@ -25,7 +25,10 @@ use codex_app_server_protocol::{
     ToolRequestUserInputResponse, TurnCompletedNotification, TurnStartParams, TurnStartResponse,
     TurnStatus, UserInput,
 };
-use codex_protocol::config_types::{CollaborationMode, ModeKind, Settings};
+use codex_protocol::{
+    config_types::{CollaborationMode, ModeKind, Settings},
+    openai_models::ReasoningEffort,
+};
 use futures::TryFutureExt;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{self, Value};
@@ -61,6 +64,7 @@ pub struct AppServerClient {
     auto_approve: bool,
     plan_mode: bool,
     resolved_model: OnceLock<String>,
+    resolved_reasoning_effort: OnceLock<Option<ReasoningEffort>>,
     pending_plan: Mutex<Option<PendingPlan>>,
     repo_context: RepoContext,
     commit_reminder: bool,
@@ -88,6 +92,7 @@ impl AppServerClient {
             auto_approve,
             plan_mode,
             resolved_model: OnceLock::new(),
+            resolved_reasoning_effort: OnceLock::new(),
             pending_plan: Mutex::new(None),
             thread_id: Mutex::new(None),
             pending_feedback: Mutex::new(VecDeque::new()),
@@ -105,6 +110,15 @@ impl AppServerClient {
 
     pub fn set_resolved_model(&self, model: String) {
         let _ = self.resolved_model.set(model);
+    }
+
+    /// The effort Codex resolved for the thread (`thread/start`, `fork` or
+    /// `resume` response). Every `turn/start` collaboration mode must repeat
+    /// it: Codex applies the mode's settings in place of the thread's, so a
+    /// `None` here runs the turn at the model's default effort and silently
+    /// drops the user's selection.
+    pub fn set_resolved_reasoning_effort(&self, effort: Option<ReasoningEffort>) {
+        let _ = self.resolved_reasoning_effort.set(effort);
     }
 
     fn rpc(&self) -> &JsonRpcPeer {
@@ -198,7 +212,7 @@ impl AppServerClient {
             mode,
             settings: Settings {
                 model,
-                reasoning_effort: None,
+                reasoning_effort: self.resolved_reasoning_effort.get().cloned().flatten(),
                 developer_instructions: None,
             },
         })
@@ -1285,5 +1299,56 @@ mod mcp_inventory_tests {
         assert_eq!(snapshot.tool_count, Some(0));
         assert_eq!(snapshot.tool_names, None);
         assert_eq!(snapshot.tool_schema_fingerprint, None);
+    }
+}
+
+#[cfg(test)]
+mod collaboration_mode_tests {
+    use super::*;
+
+    fn client(plan_mode: bool) -> Arc<AppServerClient> {
+        AppServerClient::new(
+            LogWriter::new(tokio::io::sink()),
+            None,
+            true,
+            plan_mode,
+            RepoContext::default(),
+            false,
+            String::new(),
+            CancellationToken::new(),
+        )
+    }
+
+    /// Codex replaces the thread's settings with the turn's collaboration
+    /// mode, so the mode must repeat the thread's resolved effort or every
+    /// turn silently runs at the model default.
+    #[test]
+    fn collaboration_mode_repeats_the_resolved_reasoning_effort() {
+        for plan_mode in [false, true] {
+            let client = client(plan_mode);
+            client.set_resolved_model("gpt-6.3-astra".to_string());
+            client.set_resolved_reasoning_effort(Some(ReasoningEffort::Custom(
+                "persistent".to_string(),
+            )));
+
+            let mode = client
+                .initial_collaboration_mode()
+                .expect("collaboration mode");
+            let wire = serde_json::to_value(&mode).expect("mode serializes");
+            assert_eq!(wire["settings"]["model"], "gpt-6.3-astra");
+            assert_eq!(wire["settings"]["reasoning_effort"], "persistent");
+        }
+    }
+
+    #[test]
+    fn collaboration_mode_without_a_resolved_effort_sends_none() {
+        let client = client(false);
+        client.set_resolved_model("gpt-6.2-astra".to_string());
+        client.set_resolved_reasoning_effort(None);
+
+        let mode = client
+            .initial_collaboration_mode()
+            .expect("collaboration mode");
+        assert_eq!(mode.settings.reasoning_effort, None);
     }
 }

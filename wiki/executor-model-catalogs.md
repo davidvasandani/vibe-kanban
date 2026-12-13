@@ -50,6 +50,40 @@ Do not bundle a model-menu refresh with a hand-written Codex CLI bump. The CLI
 pin is Renovate-managed, and protocol/dependency upgrades have a much larger
 blast radius than discovery data.
 
+## New effort values and the turn's collaboration mode
+
+A refresh can add an effort as well as a model. GPT-6.3 Astra (0.177.4)
+added `persistent` ("keep working on long-running tasks"), after `ultra`.
+The picker's options alone are not enough, for three reasons:
+
+- `Codex::apply_overrides` parses the picker's `reasoning_id` with VK's own
+  `ReasoningEffort` enum and **silently ignores** IDs it doesn't know. Add the
+  variant, then run `pnpm run generate-types`. Use a `//` comment on the
+  variant, not `///`: a doc comment makes schemars split the enum into
+  `oneOf`.
+- `ReasoningOption::from_names` ranks known IDs and sorts unranked ones by
+  label, so a new ID can land out of order ("Persistent" before "Ultra").
+  Rank it.
+- `from_names` marks `high` as default. `model/list` gives each model a
+  `defaultReasoningEffort`, and 6.3 Astra's is `medium`. Set `is_default`
+  from that record.
+
+Until `vk/d069-astra-6-3`, every VK Codex turn ran at the model's default
+effort, whatever the user picked. `turn/start` sends a `collaborationMode`
+whose `settings` **replace** the thread's settings, and VK sent
+`reasoning_effort: null`. `thread/start` reported the right effort, while the
+rollout's `turn_context.effort` was `None`. The client now records the
+`reasoning_effort` from the thread/start, fork or resume response and repeats
+it in every mode. To verify an effort end to end, read `turn_context` from the
+session rollout. The `thread/start` response or a `codex exec` smoke test
+does not exercise this path. The app server needs the `experimentalApi`
+capability for `collaborationMode`.
+
+In December 2026, 0.171.0 neither listed nor ran `gpt-6.3-astra` ("not
+supported when using Codex with a ChatGPT account"); 0.177.4 did both. The
+same model/list marked `gpt-5.6-sol` and `gpt-5.6-terra` hidden. VK still
+advertises them, pending a decision.
+
 ## Claude CLI upgrades
 
 Claude's launch command, picker, and context-window inference are separate
@@ -135,6 +169,7 @@ can't change the map. Before changing the catalog, check the turn's log for
 - `vk/094a-update-chatgpt-m`
 - `vk/3ffa-upgrade-codex-mo`
 - `vk/b1ec-align-codex-mode`
+- `vk/d069-astra-6-3`
 
 - `vk/129c-update-to-opus-5`
 - `vk/6823-model-menu`

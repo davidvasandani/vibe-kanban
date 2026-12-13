@@ -53,6 +53,15 @@ mod tests {
             .and_then(serde_json::Value::as_array)
             .expect("discovery patch contains models");
 
+        let astra_6_3_default: Vec<_> = models[0]["reasoning_options"]
+            .as_array()
+            .expect("model reasoning options")
+            .iter()
+            .filter(|option| option["is_default"] == true)
+            .map(|option| option["id"].as_str().expect("reasoning option id"))
+            .collect();
+        assert_eq!(astra_6_3_default, ["medium"]);
+
         let actual: Vec<_> = models
             .iter()
             .map(|model| {
@@ -73,6 +82,19 @@ mod tests {
         assert_eq!(
             actual,
             vec![
+                (
+                    "gpt-6.3-astra",
+                    "GPT-6.3 Astra",
+                    vec![
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                        "persistent",
+                    ],
+                ),
                 (
                     "gpt-6.2-astra",
                     "GPT-6.2 Astra",
@@ -124,6 +146,40 @@ mod tests {
                     vec!["low", "medium", "high", "xhigh", "max"],
                 ),
             ]
+        );
+    }
+
+    /// GPT-6.3 Astra's `persistent` effort must survive the picker → config →
+    /// thread-start path. `apply_overrides` silently ignores effort IDs it
+    /// cannot parse, so a picker-only change would drop the selection.
+    #[test]
+    fn persistent_reasoning_override_reaches_thread_config() {
+        let mut codex: Codex =
+            serde_json::from_value(serde_json::json!({})).expect("default Codex config");
+        codex.apply_overrides(&crate::profile::ExecutorConfig {
+            model_id: Some("gpt-6.3-astra".to_string()),
+            reasoning_id: Some("persistent".to_string()),
+            ..crate::profile::ExecutorConfig::new(crate::executors::BaseCodingAgent::Codex)
+        });
+
+        assert_eq!(
+            codex.model_reasoning_effort,
+            Some(super::ReasoningEffort::Persistent)
+        );
+        let params = codex.build_thread_start_params(std::path::Path::new("/tmp"));
+        let config = params.config.expect("config overrides present");
+        assert_eq!(
+            config.get("model_reasoning_effort"),
+            Some(&serde_json::Value::String("persistent".to_string()))
+        );
+
+        // A saved profile keeps the choice across a reload.
+        let saved = serde_json::to_value(&codex).expect("Codex config serializes");
+        assert_eq!(saved["model_reasoning_effort"], "persistent");
+        let reloaded: Codex = serde_json::from_value(saved).expect("Codex config reloads");
+        assert_eq!(
+            reloaded.model_reasoning_effort,
+            Some(super::ReasoningEffort::Persistent)
         );
     }
 
@@ -903,6 +959,8 @@ pub enum ReasoningEffort {
     Xhigh,
     Max,
     Ultra,
+    // Keep working on long-running tasks (GPT-6.3 Astra only).
+    Persistent,
 }
 
 /// Model reasoning summary style
@@ -1115,11 +1173,36 @@ impl StandardCodingAgentExecutor for Codex {
             ]
             .map(|e| e.as_ref().to_string()),
         );
+        // GPT-6.3 Astra: `model/list` reports `defaultReasoningEffort: medium`.
+        let persistent_reasoning_options: Vec<_> = ReasoningOption::from_names(
+            [
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+                ReasoningEffort::Ultra,
+                ReasoningEffort::Persistent,
+            ]
+            .map(|e| e.as_ref().to_string()),
+        )
+        .into_iter()
+        .map(|option| ReasoningOption {
+            is_default: option.id == ReasoningEffort::Medium.as_ref(),
+            ..option
+        })
+        .collect();
 
         let options = ExecutorDiscoveredOptions {
             model_selector: ModelSelectorConfig {
                 model_aliases: Default::default(),
                 models: vec![
+                    ModelInfo {
+                        id: "gpt-6.3-astra".to_string(),
+                        name: "GPT-6.3 Astra".to_string(),
+                        provider_id: None,
+                        reasoning_options: persistent_reasoning_options,
+                    },
                     ModelInfo {
                         id: "gpt-6.2-astra".to_string(),
                         name: "GPT-6.2 Astra".to_string(),
@@ -1489,10 +1572,14 @@ impl Codex {
             ));
         }
 
-        let (thread_id, resolved_model) = match resume_session {
+        let (thread_id, resolved_model, resolved_effort) = match resume_session {
             None => {
                 let response = client.thread_start(thread_start_params.clone()).await?;
-                (response.thread.id, response.model)
+                (
+                    response.thread.id,
+                    response.model,
+                    response.reasoning_effort,
+                )
             }
             Some(session_id) => {
                 match client
@@ -1504,7 +1591,11 @@ impl Codex {
                 {
                     Ok(response) => {
                         tracing::debug!("forked thread, new thread_id={}", response.thread.id);
-                        (response.thread.id, response.model)
+                        (
+                            response.thread.id,
+                            response.model,
+                            response.reasoning_effort,
+                        )
                     }
                     Err(error) => {
                         match classify_fork_rejection(&error, &session_id) {
@@ -1544,7 +1635,11 @@ impl Codex {
                                             thread_id = %response.thread.id,
                                             "Successfully resumed thread from local rollout history"
                                         );
-                                        (response.thread.id, response.model)
+                                        (
+                                            response.thread.id,
+                                            response.model,
+                                            response.reasoning_effort,
+                                        )
                                     }
                                     Err(resume_error) => {
                                         // Resume also failed (e.g., same lineage error
@@ -1561,7 +1656,11 @@ impl Codex {
                                             replacement_thread_id = %response.thread.id,
                                             "Started replacement thread after thread/resume failure"
                                         );
-                                        (response.thread.id, response.model)
+                                        (
+                                            response.thread.id,
+                                            response.model,
+                                            response.reasoning_effort,
+                                        )
                                     }
                                 }
                             }
@@ -1577,7 +1676,11 @@ impl Codex {
                                     replacement_thread_id = %response.thread.id,
                                     "Codex conversation was missing; started a replacement in the same workspace"
                                 );
-                                (response.thread.id, response.model)
+                                (
+                                    response.thread.id,
+                                    response.model,
+                                    response.reasoning_effort,
+                                )
                             }
                             None => return Err(error),
                         }
@@ -1587,6 +1690,7 @@ impl Codex {
         };
 
         client.set_resolved_model(resolved_model.clone());
+        client.set_resolved_reasoning_effort(resolved_effort);
         client.register_session(&thread_id).await?;
         let collaboration_mode = client.initial_collaboration_mode()?;
 

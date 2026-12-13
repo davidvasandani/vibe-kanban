@@ -1849,7 +1849,7 @@ export type SandboxMode = "auto" | "read-only" | "workspace-write" | "danger-ful
 
 export type AskForApproval = "unless-trusted" | "on-failure" | "on-request" | "never";
 
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 
 export type ReasoningSummary = "auto" | "concise" | "detailed" | "none";
 
