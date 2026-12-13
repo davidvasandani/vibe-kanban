@@ -9,6 +9,6 @@ Operators need to find backend failures in the Vibe Kanban project on Rustrak, w
 - Machine credentials stay out of agent environments, logs and frontend assets.
 - Delivery uses authenticated ingress at errors.vasandani.dev.
 
-## Open questions
+## Credential references
 
 Use op://Homelab/Vibe Kanban Rustrak/dsn and the client_id and client_secret fields of the Homelab item Cloudflare Access Service Token - errors.vasandani.dev.

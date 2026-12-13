@@ -1,6 +1,6 @@
 use std::{
-    fs,
     path::Path,
+    process::{Command, Stdio},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -49,15 +49,13 @@ fn environment() -> &'static str {
     }
 }
 
-fn rustrak_options(directory: &Path) -> Result<sentry::ClientOptions, &'static str> {
-    if !directory.is_absolute() {
-        return Err("credential directory must be absolute");
-    }
-    if !directory.join("ready").is_file() {
-        return Err("credential preparation incomplete");
-    }
-    let read = |name: &'static str| fs::read_to_string(directory.join(name)).map_err(|_| name);
-    let dsn: sentry::types::Dsn = read("dsn")?.trim().parse().map_err(|_| "invalid DSN")?;
+fn rustrak_options(credentials: &str) -> Result<sentry::ClientOptions, &'static str> {
+    let mut fields = credentials.lines();
+    let dsn: sentry::types::Dsn = fields
+        .next()
+        .ok_or("missing DSN")?
+        .parse()
+        .map_err(|_| "invalid DSN")?;
     let endpoint = dsn.envelope_api_url();
     if endpoint.origin().ascii_serialization() != "https://errors.vasandani.dev" {
         return Err("unexpected DSN origin");
@@ -67,7 +65,7 @@ fn rustrak_options(directory: &Path) -> Result<sentry::ClientOptions, &'static s
         ("cf-access-client-id", "client_id"),
         ("cf-access-client-secret", "client_secret"),
     ] {
-        let value = read(file)?;
+        let value = fields.next().ok_or(file)?;
         if value.trim().is_empty() {
             return Err(file);
         }
@@ -75,6 +73,9 @@ fn rustrak_options(directory: &Path) -> Result<sentry::ClientOptions, &'static s
             reqwest_sentry::header::HeaderValue::from_str(value.trim()).map_err(|_| file)?;
         value.set_sensitive(true);
         headers.insert(header, value);
+    }
+    if fields.next().is_some() {
+        return Err("unexpected credential format");
     }
     let client = reqwest_sentry::Client::builder()
         .default_headers(headers)
@@ -97,24 +98,24 @@ fn rustrak_options(directory: &Path) -> Result<sentry::ClientOptions, &'static s
 }
 
 pub fn init_once(source: SentrySource) {
-    let directory = std::env::var_os("VK_RUSTRAK_CREDENTIALS_DIRECTORY");
-    let mut options = if let (SentrySource::Backend, Some(directory)) = (source, directory) {
-        let directory = Path::new(&directory);
-        if directory != Path::new("/run/vk-rustrak/credentials") {
-            eprintln!(
-                "Rustrak error reporting unavailable: unexpected coordinator credential directory"
-            );
-            return;
-        }
-        let options = rustrak_options(directory);
-        // The coordinator consumes these one-shot files before launching agents.
-        for name in ["ready", "dsn", "client_id", "client_secret"] {
-            if let Err(error) = fs::remove_file(directory.join(name))
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("Could not clear a Rustrak runtime credential");
+    let helper = std::env::var_os("VK_RUSTRAK_CREDENTIAL_HELPER");
+    let mut options = if let (SentrySource::Backend, Some(helper)) = (source, helper) {
+        let options = (|| {
+            if !Path::new(&helper).is_absolute() {
+                return Err("credential helper must have an absolute path");
             }
-        }
+            let output = Command::new(helper)
+                .stdin(Stdio::null())
+                .stderr(Stdio::inherit())
+                .output()
+                .map_err(|_| "could not run credential helper")?;
+            if !output.status.success() {
+                return Err("credential helper failed");
+            }
+            rustrak_options(
+                std::str::from_utf8(&output.stdout).map_err(|_| "invalid credential encoding")?,
+            )
+        })();
         match options {
             Ok(options) => options,
             Err(reason) => {
@@ -179,25 +180,15 @@ mod tests {
 
     #[test]
     fn credentials_require_complete_configuration_and_trusted_origin() {
-        let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path();
-        for (name, value) in [
-            ("dsn", "https://test@errors.vasandani.dev/1"),
-            ("client_id", "test"),
-            ("client_secret", "example"),
-        ] {
-            fs::write(dir.join(name), value).unwrap();
-        }
-        assert!(rustrak_options(dir).is_err());
-        fs::write(dir.join("ready"), "").unwrap();
-        assert!(rustrak_options(dir).is_ok());
+        assert!(rustrak_options("").is_err());
+        assert!(rustrak_options("https://test@errors.vasandani.dev/1\nid").is_err());
+        assert!(rustrak_options("https://test@errors.vasandani.dev/1\nid\nsecret\n").is_ok());
         for invalid in [
             "http://test@errors.vasandani.dev/1",
             "https://test@example.org/1",
             "https://test@errors.vasandani.dev:8443/1",
         ] {
-            fs::write(dir.join("dsn"), invalid).unwrap();
-            assert!(rustrak_options(dir).is_err());
+            assert!(rustrak_options(&format!("{invalid}\nid\nsecret")).is_err());
         }
     }
 }
