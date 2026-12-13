@@ -78,12 +78,17 @@ fn sqlite_transaction_depth(conn: &SqliteConnection) -> usize {
 /// sqlx 0.8 builds the rollback guard only after the begin handshake finishes.
 /// For a custom begin statement, that handshake has a second await after
 /// `BEGIN` has already run. A request future dropped in that window (for
-/// example on a client disconnect) would leak a write-locked transaction. The
-/// handshake runs on its own task, so it always finishes. If the caller is gone,
-/// the finished `Transaction` is dropped with the task and rolls back normally.
+/// example on a client disconnect) would leak a write-locked transaction.
+///
+/// The connection is acquired in the caller, so an abandoned caller still
+/// leaves the pool queue. Only the handshake runs on its own task, so it always
+/// finishes once it starts. If the caller is gone by then, the finished
+/// `Transaction` is dropped with the task and rolls back normally.
+/// `Transaction::begin` is what `Pool::begin_with` calls internally. It is
+/// `#[doc(hidden)]` but public in sqlx 0.8.
 pub async fn begin_immediate(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>, Error> {
-    let pool = pool.clone();
-    tokio::spawn(async move { pool.begin_with("BEGIN IMMEDIATE").await })
+    let conn = pool.acquire().await?;
+    tokio::spawn(Transaction::begin(conn, Some("BEGIN IMMEDIATE".into())))
         .await
         .map_err(|_| Error::WorkerCrashed)?
 }
@@ -523,8 +528,8 @@ mod tests {
         let db = TempDatabase::new("cancel-begin").await;
         // Deliberately unguarded, so this exercises `begin_immediate` alone.
         let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .connect_with(db.options())
+            .max_connections(1)
+            .connect_with(db.options().busy_timeout(Duration::from_secs(10)))
             .await
             .unwrap();
         query("CREATE TABLE items (value TEXT NOT NULL)")
@@ -532,27 +537,48 @@ mod tests {
             .await
             .unwrap();
 
-        for _ in 0..200 {
-            // Polls once, then drops the caller mid-handshake.
-            assert!(begin_immediate(&pool).now_or_never().is_none());
-        }
-        // Let the detached begin tasks finish and hand their connections back.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // An outside writer holds the write lock, so the pool's BEGIN IMMEDIATE
+        // is still waiting inside SQLite when the caller gives up.
+        let outside = SqlitePool::connect_with(db.options()).await.unwrap();
+        let mut blocker = outside.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        query("INSERT INTO items(value) VALUES ('outside')")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
 
-        let mut first = pool.acquire().await.unwrap();
-        let mut second = pool.acquire().await.unwrap();
-        assert!(!first.is_in_transaction());
-        assert!(!second.is_in_transaction());
+        let abandoned =
+            tokio::time::timeout(Duration::from_millis(300), begin_immediate(&pool)).await;
+        assert!(
+            abandoned.is_err(),
+            "caller cancelled while BEGIN is in flight"
+        );
+        blocker.commit().await.unwrap();
+
+        // The detached handshake now completes and its Transaction is dropped with
+        // the task. max_connections(1) means this waits for that connection.
+        let mut conn = tokio::time::timeout(Duration::from_secs(10), pool.acquire())
+            .await
+            .expect("detached begin returned its connection")
+            .unwrap();
+        assert!(!conn.is_in_transaction());
         query("INSERT INTO items(value) VALUES ('after')")
-            .execute(&mut *first)
+            .execute(&mut *conn)
             .await
             .unwrap();
-        query("INSERT INTO items(value) VALUES ('after')")
-            .execute(&mut *second)
-            .await
-            .unwrap();
-        drop((first, second));
-        assert_eq!(count(&pool, "after").await, 2);
+        drop(conn);
+        assert_eq!(count(&pool, "after").await, 1);
+        assert_eq!(count(&pool, "outside").await, 1);
+
+        // A caller that is cancelled while waiting for a connection never starts
+        // a transaction and leaves the pool queue.
+        let held = pool.acquire().await.unwrap();
+        assert!(begin_immediate(&pool).now_or_never().is_none());
+        drop(held);
+        let conn = pool.acquire().await.unwrap();
+        assert!(!conn.is_in_transaction());
+        drop(conn);
+
+        outside.close().await;
         pool.close().await;
     }
 }
