@@ -167,7 +167,7 @@ impl PullRequest {
         merged_at: DateTime<Utc>,
         merge_commit_sha: Option<String>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         let recorded = sqlx::query(
             "UPDATE pull_requests
              SET pr_status = 'merged', merged_at = ?, merge_commit_sha = ?, updated_at = ?,
@@ -465,7 +465,7 @@ impl PullRequest {
         url: &str,
         observed_updated_at: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         let current: Option<(String, DateTime<Utc>)> = sqlx::query_as(
             "SELECT CAST(updated_at AS TEXT), updated_at FROM pull_requests WHERE pr_url = ?",
         )

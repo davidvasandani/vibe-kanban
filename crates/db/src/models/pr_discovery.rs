@@ -332,7 +332,7 @@ pub async fn apply_discoveries(
         .iter()
         .any(|item| matches!(item.lookup, RepoLookup::OpenSibling));
     let mut report = ApplyReport::default();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::begin_immediate(pool).await?;
     let mut decidable: Vec<&str> = held_before.iter().map(String::as_str).collect();
 
     for item in items {
