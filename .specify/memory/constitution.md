@@ -1763,3 +1763,16 @@ endpoints. This replaces the earlier transport-only fallback rule.
 ### Task applicability review for 65aa
 
 External PR discovery follows principles II, III, VI, XII and XLV. Test lifecycle outcomes, reuse the existing monitor, enforce unique ownership, and select credentials from the target repository.
+
+## Review: vk/d069-astra-6-3
+
+No principle changes. The GPT-6.3 Astra catalog refresh is governed by II (the
+exact ordered catalog test is the contract), III/VI (extend the existing
+discovery catalog and `ReasoningEffort` enum, no new plumbing), IX (efforts are
+copied from the vendor's `model/list`, and unknown efforts in agent output
+still decode through the protocol's `Custom` variant), L (no advertised model
+is removed), and XXI. Under XXI, a picker that offers `persistent` needs a
+consumer (`apply_overrides`) that accepts it. Otherwise the selection is
+dropped silently. The deployed-CLI ship gate from the `vk/b1ec` review still
+applies: Codex 0.171.0 rejects the model, so merging waits on an
+operator-approved homelab Codex upgrade.

@@ -74,6 +74,19 @@ mod tests {
             actual,
             vec![
                 (
+                    "gpt-6.3-astra",
+                    "GPT-6.3 Astra",
+                    vec![
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                        "persistent",
+                    ],
+                ),
+                (
                     "gpt-6.2-astra",
                     "GPT-6.2 Astra",
                     vec!["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -124,6 +137,40 @@ mod tests {
                     vec!["low", "medium", "high", "xhigh", "max"],
                 ),
             ]
+        );
+    }
+
+    /// GPT-6.3 Astra's `persistent` effort must survive the picker → config →
+    /// thread-start path. `apply_overrides` silently ignores effort IDs it
+    /// cannot parse, so a picker-only change would drop the selection.
+    #[test]
+    fn persistent_reasoning_override_reaches_thread_config() {
+        let mut codex: Codex =
+            serde_json::from_value(serde_json::json!({})).expect("default Codex config");
+        codex.apply_overrides(&crate::profile::ExecutorConfig {
+            model_id: Some("gpt-6.3-astra".to_string()),
+            reasoning_id: Some("persistent".to_string()),
+            ..crate::profile::ExecutorConfig::new(crate::executors::BaseCodingAgent::Codex)
+        });
+
+        assert_eq!(
+            codex.model_reasoning_effort,
+            Some(super::ReasoningEffort::Persistent)
+        );
+        let params = codex.build_thread_start_params(std::path::Path::new("/tmp"));
+        let config = params.config.expect("config overrides present");
+        assert_eq!(
+            config.get("model_reasoning_effort"),
+            Some(&serde_json::Value::String("persistent".to_string()))
+        );
+
+        // A saved profile keeps the choice across a reload.
+        let saved = serde_json::to_value(&codex).expect("Codex config serializes");
+        assert_eq!(saved["model_reasoning_effort"], "persistent");
+        let reloaded: Codex = serde_json::from_value(saved).expect("Codex config reloads");
+        assert_eq!(
+            reloaded.model_reasoning_effort,
+            Some(super::ReasoningEffort::Persistent)
         );
     }
 
@@ -903,6 +950,8 @@ pub enum ReasoningEffort {
     Xhigh,
     Max,
     Ultra,
+    // Keep working on long-running tasks (GPT-6.3 Astra only).
+    Persistent,
 }
 
 /// Model reasoning summary style
@@ -1115,11 +1164,29 @@ impl StandardCodingAgentExecutor for Codex {
             ]
             .map(|e| e.as_ref().to_string()),
         );
+        let persistent_reasoning_options = ReasoningOption::from_names(
+            [
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+                ReasoningEffort::Ultra,
+                ReasoningEffort::Persistent,
+            ]
+            .map(|e| e.as_ref().to_string()),
+        );
 
         let options = ExecutorDiscoveredOptions {
             model_selector: ModelSelectorConfig {
                 model_aliases: Default::default(),
                 models: vec![
+                    ModelInfo {
+                        id: "gpt-6.3-astra".to_string(),
+                        name: "GPT-6.3 Astra".to_string(),
+                        provider_id: None,
+                        reasoning_options: persistent_reasoning_options,
+                    },
                     ModelInfo {
                         id: "gpt-6.2-astra".to_string(),
                         name: "GPT-6.2 Astra".to_string(),

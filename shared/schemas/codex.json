@@ -64,6 +64,7 @@
         "xhigh",
         "max",
         "ultra",
+        "persistent",
         null
       ]
     },

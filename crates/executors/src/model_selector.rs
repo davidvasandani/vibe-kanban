@@ -103,6 +103,8 @@ impl ReasoningOption {
             "high" => Some(3),
             "xhigh" => Some(4),
             "max" => Some(5),
+            "ultra" => Some(6),
+            "persistent" => Some(7),
             _ => None,
         };
 
@@ -134,5 +136,21 @@ fn reasoning_label(id: &str) -> String {
     match id {
         "xhigh" => "Extra High".to_string(),
         _ => id.to_case(Case::Title),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReasoningOption;
+
+    #[test]
+    fn efforts_above_max_keep_selector_order() {
+        let options =
+            ReasoningOption::from_names(["persistent", "ultra", "max", "low"].map(String::from));
+        let ids: Vec<_> = options.iter().map(|o| o.id.as_str()).collect();
+        let labels: Vec<_> = options.iter().map(|o| o.label.as_str()).collect();
+
+        assert_eq!(ids, ["low", "max", "ultra", "persistent"]);
+        assert_eq!(labels, ["Low", "Max", "Ultra", "Persistent"]);
     }
 }
