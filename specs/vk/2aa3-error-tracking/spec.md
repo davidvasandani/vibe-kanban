@@ -11,4 +11,4 @@ Operators need to find backend failures in the Vibe Kanban project on Rustrak, w
 
 ## Open questions
 
-[NEEDS CLARIFICATION: Which vault references identify the project DSN and dedicated Access client ID and secret?]
+Use op://Homelab/Vibe Kanban Rustrak/dsn and the client_id and client_secret fields of the Homelab item Cloudflare Access Service Token - errors.vasandani.dev.

@@ -1,0 +1,3 @@
+- [x] T001 [P] Implement authenticated backend transport and destination tests in crates/utils/src/sentry.rs and crates/utils/Cargo.toml. Update Cargo.lock.
+- [x] T002 [P] Prepare the runtime configuration for the coordinator in homelab/modules/vibe-kanban-rebuild.nix.
+- [x] T003 Verify backend tests, module evaluation and synthetic delivery. Verify baseline Sentry startup remains available.
