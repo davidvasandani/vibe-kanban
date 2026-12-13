@@ -17,7 +17,7 @@ Technical background: `vibe-kanban/specs/vk/3381-coordinator-sqli/technical-spec
 
 - Q: When a leaked transaction is detected, should the pool roll it back and reuse the connection, or close it? → A: Close it. Closing rolls back and releases locks. It does not depend on a ROLLBACK succeeding on a connection whose state is already unexpected, and a replacement connection is cheap.
 - Q: Which "open transaction" signal is authoritative? → A: The driver's transaction-depth counter. This is the counter behind the incident's `InvalidSavePointStatement`. Raw SQLite autocommit state would need unsafe FFI and is unnecessary, because FR-007 forbids raw transaction SQL.
-- Q: Should plain (non-immediate) `begin()` call sites also be made cancellation-safe? → A: No. Their only exposure is a narrow reply-delivery window, and FR-001/FR-003 cover it. FR-005/FR-006 target the immediate-transaction sites, which have the wider window and hold the write lock.
+- Q: Should plain (non-immediate) `begin()` call sites also be made cancellation-safe? → A: No. sqlx acknowledges BEGIN over a rendezvous channel, so a plain begin has no unguarded post-BEGIN await. FR-001/FR-003 remain the backstop. FR-005/FR-006 target the immediate-transaction sites, which have the wider window and hold the write lock.
 - Q: Which pools are covered? → A: Every coordinator pool built by `DBService`, including the migration pool. Ad-hoc pools in unit tests are excluded.
 - Q: Is the "no write committed for N minutes" alert in scope? → A: No. It is a follow-up. FR-004's error log is the detection signal for now.
 

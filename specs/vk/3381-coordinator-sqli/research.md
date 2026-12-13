@@ -12,9 +12,11 @@ begin statement arrives and `shared.transaction_depth > 0`.
 executed, depth += 1) it awaits `conn.lock_handle()` for custom statements.
 `sqlx_core::Transaction::begin` constructs the rollback-on-drop guard only after
 that future resolves. If it is cancelled in between, there is no guard and
-nothing rolls back. A second window: the worker's oneshot reply is delivered,
-then the receiver is dropped before it is polled. The worker rolls back only when
-its send fails.
+nothing rolls back. There is no second window at the acknowledgement: the
+reply goes over `rendezvous_oneshot`, so the worker blocks until the caller
+receives it, and rolls back if the send fails. This was confirmed
+deterministically by `begin_immediate_survives_caller_cancellation` (plain
+`begin_with` leaks in 6 of 6 runs).
 **Rejected**: an application-level missing commit. An audit of every
 `begin`/`begin_with` site found commit-or-`?` on all paths, and no raw
 transaction SQL outside one `lib.rs` test.
@@ -29,8 +31,12 @@ processes commands in order. Then check `is_in_transaction()` and return
 **Alternative rejected**: issuing ROLLBACK and reusing the connection. The
 connection's state is already unexpected, and closing is simpler and certain.
 
-## R4. Why spawn the begin?
-`tokio::spawn` detaches the begin from the caller's cancellation. If the
+## R4. Why spawn the begin, and why acquire first?
+`tokio::spawn` detaches the begin from the caller's cancellation. The connection
+is acquired in the caller (Codex review), so a caller abandoned while queued
+for the pool leaves the queue instead of later competing for the write lock.
+The handshake uses `Transaction::begin(conn, Some(..))`, which is `#[doc(hidden)] pub`
+in sqlx 0.8 and is what `Pool::begin_with` calls. If the
 `JoinHandle` is dropped, the task finishes and its `Transaction` output is
 dropped, which queues a rollback. The pool guard then confirms depth 0.
 `Pool::begin_with` returns `Transaction<'static, Sqlite>` (an owned

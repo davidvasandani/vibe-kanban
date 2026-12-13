@@ -523,51 +523,108 @@ mod tests {
         pool.close().await;
     }
 
+    /// True when another connection holds SQLite's write lock.
+    async fn write_lock_is_held(probe: &mut sqlx::SqliteConnection) -> bool {
+        match query("BEGIN IMMEDIATE").execute(&mut *probe).await {
+            Ok(_) => {
+                query("ROLLBACK").execute(&mut *probe).await.unwrap();
+                false
+            }
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("5") => true,
+            Err(e) => panic!("probe failed: {e}"),
+        }
+    }
+
+    /// Drops `begin` after SQLite has executed its `BEGIN IMMEDIATE` but before
+    /// the caller has received a `Transaction`.
+    ///
+    /// With `take_ack`, the caller is polled once more first. It takes the
+    /// worker's acknowledgement (depth is now 1) and moves on to sqlx 0.8's
+    /// `lock_handle()` await, where no rollback guard exists yet. That is the
+    /// window that leaked in production. Without `take_ack`, the worker is still
+    /// blocked on its rendezvous reply. Returns false when `begin` completed
+    /// before it could be dropped.
+    async fn cancel_after_begin_acknowledged<F>(
+        begin: F,
+        probe: &mut sqlx::SqliteConnection,
+        take_ack: bool,
+    ) -> bool
+    where
+        F: std::future::Future<
+                Output = Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error>,
+            >,
+    {
+        let mut begin = Box::pin(begin);
+        for _ in 0..2000 {
+            if futures::poll!(&mut begin).is_ready() {
+                return false;
+            }
+            // Leave the begin time to run before probing. The probe briefly takes
+            // the write lock itself, and probing back to back would starve the
+            // begin in SQLite's busy-handler backoff.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if write_lock_is_held(probe).await {
+                // BEGIN has run, and the worker is blocked handing over its
+                // acknowledgement. One more poll takes it and moves the caller
+                // on to `lock_handle()`. Drop the caller there.
+                if take_ack && futures::poll!(&mut begin).is_ready() {
+                    return false;
+                }
+                drop(begin);
+                return true;
+            }
+        }
+        panic!("BEGIN IMMEDIATE never reached SQLite");
+    }
+
     #[tokio::test]
     async fn begin_immediate_survives_caller_cancellation() {
         let db = TempDatabase::new("cancel-begin").await;
         // Deliberately unguarded, so this exercises `begin_immediate` alone.
+        // With `pool.begin_with("BEGIN IMMEDIATE")` in place of the helper, the
+        // connection comes back at transaction depth 1 holding the write lock.
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(db.options().busy_timeout(Duration::from_secs(10)))
+            .connect_with(db.options())
             .await
             .unwrap();
         query("CREATE TABLE items (value TEXT NOT NULL)")
             .execute(&pool)
             .await
             .unwrap();
+        let mut probe =
+            sqlx::SqliteConnection::connect_with(&db.options().busy_timeout(Duration::ZERO))
+                .await
+                .unwrap();
 
-        // An outside writer holds the write lock, so the pool's BEGIN IMMEDIATE
-        // is still waiting inside SQLite when the caller gives up.
-        let outside = SqlitePool::connect_with(db.options()).await.unwrap();
-        let mut blocker = outside.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        query("INSERT INTO items(value) VALUES ('outside')")
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-
-        let abandoned =
-            tokio::time::timeout(Duration::from_millis(300), begin_immediate(&pool)).await;
+        let mut hit = 0;
+        for attempt in 0..100 {
+            let take_ack = attempt % 2 == 1;
+            if cancel_after_begin_acknowledged(begin_immediate(&pool), &mut probe, take_ack).await {
+                hit += 1;
+            }
+            // max_connections(1): this waits until the begin hands its connection back.
+            let conn = tokio::time::timeout(Duration::from_secs(10), pool.acquire())
+                .await
+                .expect("cancelled begin returned its connection")
+                .unwrap();
+            assert!(
+                !conn.is_in_transaction(),
+                "cancelled begin leaked a transaction"
+            );
+            drop(conn);
+            assert!(!write_lock_is_held(&mut probe).await, "write lock leaked");
+        }
         assert!(
-            abandoned.is_err(),
-            "caller cancelled while BEGIN is in flight"
+            hit > 0,
+            "the post-BEGIN cancellation window was never reached"
         );
-        blocker.commit().await.unwrap();
 
-        // The detached handshake now completes and its Transaction is dropped with
-        // the task. max_connections(1) means this waits for that connection.
-        let mut conn = tokio::time::timeout(Duration::from_secs(10), pool.acquire())
-            .await
-            .expect("detached begin returned its connection")
-            .unwrap();
-        assert!(!conn.is_in_transaction());
         query("INSERT INTO items(value) VALUES ('after')")
-            .execute(&mut *conn)
+            .execute(&pool)
             .await
             .unwrap();
-        drop(conn);
         assert_eq!(count(&pool, "after").await, 1);
-        assert_eq!(count(&pool, "outside").await, 1);
 
         // A caller that is cancelled while waiting for a connection never starts
         // a transaction and leaves the pool queue.
@@ -578,7 +635,7 @@ mod tests {
         assert!(!conn.is_in_transaction());
         drop(conn);
 
-        outside.close().await;
+        probe.close().await.unwrap();
         pool.close().await;
     }
 }

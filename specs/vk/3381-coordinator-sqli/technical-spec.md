@@ -35,14 +35,19 @@ if is_custom_statement {
 whose `Drop` rolls back) **after** this future resolves. If the caller's future
 is dropped between the worker's `BEGIN` and that point, nothing rolls back:
 
-1. **Custom-statement window** (`begin_with("BEGIN IMMEDIATE")`): the
-   `lock_handle().await` is a real await. It sends `UnlockDb` to the worker
-   thread and waits on an async mutex. A cancelled future here leaks a
-   `BEGIN IMMEDIATE`, which holds SQLite's RESERVED (write) lock.
-2. **Ack window** (both `begin()` and `begin_with`): the worker's oneshot reply
-   is delivered successfully, then the receiving future is dropped before it is
-   polled. The worker only rolls back when the *send* fails, so this case also
-   leaks.
+- **Custom-statement window** (`begin_with("BEGIN IMMEDIATE")`): the
+  `lock_handle().await` is a real await. It sends `UnlockDb` to the worker
+  thread and waits on an async mutex. A future cancelled here leaks a
+  `BEGIN IMMEDIATE`, which holds SQLite's RESERVED (write) lock.
+- There is no second window at the acknowledgement. The worker replies to
+  `Begin` over a *rendezvous* channel: it blocks until the caller actually
+  receives the reply, and rolls back itself if the caller is gone first. A
+  plain `begin()` (no custom statement) therefore does not leak this way.
+
+**Reproduced (2026-12-13)**: `begin_immediate_survives_caller_cancellation`
+drops the caller right after it takes the acknowledgement. Against plain
+`pool.begin_with("BEGIN IMMEDIATE")`, it leaks a depth-1, write-locked
+connection in 6 of 6 runs. Against `db::begin_immediate` it passes in 8 of 8.
 
 The pool then gets the connection back (the `PoolConnection` is dropped).
 `return_to_pool` only pings it, which succeeds, so the connection rejoins the
@@ -96,8 +101,10 @@ request that leaked it. It no longer costs the whole coordinator.
 ### 2. Cancellation-safe `BEGIN IMMEDIATE` (removes the main window)
 
 Add `db::begin_immediate(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>, sqlx::Error>`.
-It runs `pool.begin_with("BEGIN IMMEDIATE")` on a spawned tokio task and awaits
-the `JoinHandle`. If the caller is cancelled, the task still runs to completion.
+It acquires the connection in the caller, which stays cancellable, so an
+abandoned caller leaves the pool queue. It then runs
+`Transaction::begin(conn, "BEGIN IMMEDIATE")` (what `Pool::begin_with` calls
+internally) on a spawned tokio task and awaits the `JoinHandle`. If the caller is cancelled, the task still runs to completion.
 Its output (`Transaction`) is dropped with the detached task, so `Drop` queues
 the rollback, and the hook above confirms depth 0 before reuse. A `JoinError`
 maps to `sqlx::Error::WorkerCrashed`.
@@ -106,8 +113,8 @@ Replace all 8 production `begin_with("BEGIN IMMEDIATE")` call sites with it:
 `workspace.rs` (×2), `pr_discovery.rs`, `wakeup.rs` (×2), `pull_request.rs` (×2),
 `server/src/routes/workspaces/create.rs`.
 
-Plain `pool.begin()` sites keep their current form. Their only exposure is the
-narrow ack window, which the pool hooks cover.
+Plain `pool.begin()` sites keep their current form. They have no post-`BEGIN`
+await, and the pool hooks remain as the backstop.
 
 ### Non-goals
 

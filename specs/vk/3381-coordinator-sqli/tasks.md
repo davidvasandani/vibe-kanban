@@ -34,7 +34,8 @@ All paths are relative to the `vibe-kanban` repository.
 - [x] T010 [P] [US2] Replace both call sites in `crates/db/src/models/wakeup.rs`. Depends on: T007.
 - [x] T011 [P] [US2] Replace both call sites in `crates/db/src/models/pull_request.rs`. Depends on: T007.
 - [x] T012 [P] [US2] Replace the call site in `crates/server/src/routes/workspaces/create.rs` with `db::begin_immediate`. Depends on: T007.
-- [x] T013 [US2] Test `begin_immediate_survives_caller_cancellation` in `crates/db/src/lib.rs`: drop the future after its first poll, many times. Afterwards every pooled connection is at depth 0 and writes succeed. Depends on: T007.
+- [x] T013 [US2] Test `begin_immediate_survives_caller_cancellation` in `crates/db/src/lib.rs`: drop the caller after SQLite has run BEGIN (probing the write lock from outside), alternating before and after it takes the worker's acknowledgement. Every returned connection is at depth 0 with no write lock held. Depends on: T007.
+  - Review follow-up: the connection is acquired in the caller and only the handshake is spawned. Plain `begin_with` fails this test in 6 of 6 runs; the helper passes in 8 of 8.
 
 ## Phase 5: User Story 3 – normal transactions keep their connections (P3)
 
