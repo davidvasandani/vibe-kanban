@@ -100,15 +100,19 @@ pub fn init_once(source: SentrySource) {
     let directory = std::env::var_os("VK_RUSTRAK_CREDENTIALS_DIRECTORY");
     let mut options = if let (SentrySource::Backend, Some(directory)) = (source, directory) {
         let directory = Path::new(&directory);
+        if directory != Path::new("/run/vk-rustrak/credentials") {
+            eprintln!(
+                "Rustrak error reporting unavailable: unexpected coordinator credential directory"
+            );
+            return;
+        }
         let options = rustrak_options(directory);
         // The coordinator consumes these one-shot files before launching agents.
-        if directory == Path::new("/run/vk-rustrak/credentials") {
-            for name in ["ready", "dsn", "client_id", "client_secret"] {
-                if let Err(error) = fs::remove_file(directory.join(name))
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("Could not clear a Rustrak runtime credential");
-                }
+        for name in ["ready", "dsn", "client_id", "client_secret"] {
+            if let Err(error) = fs::remove_file(directory.join(name))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("Could not clear a Rustrak runtime credential");
             }
         }
         match options {
