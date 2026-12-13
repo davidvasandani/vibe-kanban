@@ -439,3 +439,4 @@ contributed to it.
 - [readme-product-guide.md](readme-product-guide.md) — Product documentation evidence boundaries: source builds versus collaboration services, matching MCP binaries, Compose data lifetime, optional capabilities and deployment ownership (`vk/f960-update-readme`).
 
 - [session-composer-prompts.md](session-composer-prompts.md) — Empty-composer Continue, What’s left and Status actions; explicit prompt submission, draft guards, readable linked issue identity and responsive footer (`vk/bab2-button-prompts`).
+- [sqlite-transaction-hygiene.md](sqlite-transaction-hygiene.md) — Leaked SQLite transactions stop all coordinator writes: the `InvalidSavePointStatement` / `database is locked` signature, sqlx 0.8 post-BEGIN cancellation window, pool release/acquire guard, `db::begin_immediate`, and testing cancellation windows deterministically (`vk/3381-coordinator-sqli`).

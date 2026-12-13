@@ -889,7 +889,7 @@ impl Workspace {
         workspace_id: Uuid,
         allow_remote_intents: bool,
     ) -> Result<bool, sqlx::Error> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         let archived = sqlx::query(
             r#"
             UPDATE workspaces SET archived = TRUE, updated_at = datetime('now', 'subsec')
@@ -965,7 +965,7 @@ impl Workspace {
         let name_value = name.filter(|s| !s.is_empty());
         let name_provided = name.is_some();
 
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         if archived == Some(false) {
             sqlx::query("INSERT INTO workspace_archive_overrides VALUES (?, ?) ON CONFLICT(workspace_id) DO UPDATE SET unarchived_at = excluded.unarchived_at")
                 .bind(workspace_id).bind(Utc::now()).execute(&mut *tx).await?;

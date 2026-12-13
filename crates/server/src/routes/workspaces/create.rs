@@ -50,7 +50,7 @@ async fn create_workspace_record_with_id(
 
     // Reserve the generated name before another creation can observe it as
     // available. Worktrees may be provisioned much later on a worker.
-    let mut tx = deployment.db().pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = db::begin_immediate(&deployment.db().pool).await?;
     if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM workspaces WHERE branch = ?)")
         .bind(&git_branch_name)
         .fetch_one(&mut *tx)

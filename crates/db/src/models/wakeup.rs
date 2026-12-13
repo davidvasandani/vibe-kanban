@@ -52,7 +52,7 @@ impl Wakeup {
     /// Both limits and delivery intent are committed with the schedule. A write
     /// transaction serializes concurrent registrations before counting rows.
     pub async fn insert(&self, pool: &SqlitePool) -> Result<bool, sqlx::Error> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM wakeups WHERE session_id = ? AND capacity_retry_of IS NULL",
         )
@@ -92,7 +92,7 @@ impl Wakeup {
                 "A capacity retry must name the failed execution and its attempt".into(),
             ));
         }
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::begin_immediate(pool).await?;
         let eligible: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workspaces w JOIN sessions s ON s.workspace_id = w.id WHERE w.id = ? AND s.id = ? AND w.worktree_deleted = FALSE AND w.archived = FALSE)")
             .bind(self.workspace_id).bind(self.session_id).fetch_one(&mut *tx).await?;
         if !eligible || self.insert_rows(&mut tx, "INSERT OR IGNORE").await? == 0 {
