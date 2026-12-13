@@ -82,7 +82,11 @@ contributed to it.
   test exact ordered catalogs, and keep catalog refreshes separate from managed
   CLI upgrades. Codex's target is the current selector: the backend gates
   `model/list` and model acceptance by CLI `client_version`, so read the latest
-  CLI's list and smoke-test new IDs on the deployed CLI before shipping. Claude upgrades must align the npm launcher, catalog and
+  CLI's list and smoke-test new IDs on the deployed CLI before shipping. New
+  efforts (6.3 Astra's `persistent`) need a `ReasoningEffort` variant, a rank
+  and the model's default. `turn/start`'s collaboration mode replaces thread
+  settings, so it must repeat the resolved effort; until `vk/d069` every turn
+  ran at the model default. Claude upgrades must align the npm launcher, catalog and
   context mapping. Advertise versioned IDs only, and resolve legacy aliases
   through `model_aliases` read from the pinned binary. A CLI bump can move
   several aliases at once (2.1.322: `fable`/`sonnet`/`haiku` → Fable 5.2,
