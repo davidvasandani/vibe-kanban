@@ -188,17 +188,24 @@ async fn sync_issue_status_from_local_merge(
         return Ok(StatusCode::NO_CONTENT);
     };
 
-    let mut conn = state.pool().acquire().await.map_err(|error| {
-        tracing::error!(?error, "failed to acquire connection");
+    // A transaction, so the issue lock taken by the merge rule holds until
+    // the status write commits (a concurrent cancel cannot slip between).
+    let mut tx = state.pool().begin().await.map_err(|error| {
+        tracing::error!(?error, "failed to begin transaction");
         ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     })?;
 
-    IssueRepository::sync_status_from_local_workspace_merge(&mut conn, issue_id)
+    IssueRepository::sync_status_from_local_workspace_merge(&mut tx, issue_id)
         .await
         .map_err(|error| {
             tracing::error!(?error, issue_id = %issue_id, "failed to sync issue status");
             ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         })?;
+
+    tx.commit().await.map_err(|error| {
+        tracing::error!(?error, "failed to commit transaction");
+        ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    })?;
 
     Ok(StatusCode::NO_CONTENT)
 }

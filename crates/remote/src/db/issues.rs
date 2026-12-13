@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use super::{
     get_txid, issue_assignees::IssueAssigneeRepository, project_statuses::ProjectStatusRepository,
-    pull_requests::PullRequestRepository, workspaces::WorkspaceRepository,
+    pull_requests::PullRequestRepository, releases::ReleaseRepository,
+    workspaces::WorkspaceRepository,
 };
 
 #[derive(Debug, Error)]
@@ -26,6 +27,8 @@ pub enum IssueError {
     Workspace(#[from] super::workspaces::WorkspaceError),
     #[error("issue assignee error: {0}")]
     IssueAssignee(#[from] super::issue_assignees::IssueAssigneeError),
+    #[error("release error: {0}")]
+    Release(#[from] super::releases::ReleaseError),
 }
 
 pub struct IssueRepository;
@@ -99,6 +102,9 @@ mod low_disk_tests {
 enum IssueWorkflowSignal {
     ReviewStarted,
     WorkMerged,
+    /// Re-check of a held issue by the release task: the merge rule, except
+    /// that an issue with no PRs left is released from its hold, not Done.
+    Released,
 }
 
 impl IssueRepository {
@@ -675,26 +681,62 @@ impl IssueRepository {
 
     /// Syncs issue status based on a workflow signal.
     /// - `ReviewStarted` → move issue to "In review"
-    /// - `WorkMerged` → if all linked PRs are merged, move issue to "Done"
+    /// - `WorkMerged` → if all linked PRs are merged, and every PR in a
+    ///   release-tracked repository is contained in a live release, move
+    ///   issue to "Done". Merged-but-unreleased work keeps its status; the
+    ///   release-tracking task re-runs this when the release goes live.
     async fn sync_status_from_workflow_signal(
         conn: &mut PgConnection,
         issue_id: Uuid,
         signal: IssueWorkflowSignal,
     ) -> Result<(), IssueError> {
+        // PR merges, PR links and release completion can decide the same
+        // issue from concurrent transactions; each would read the other's
+        // uncommitted state unless they serialize on the issue first. Under
+        // READ COMMITTED the reads below then see whichever committed first.
+        Self::lock_for_update(&mut *conn, issue_id).await?;
         let Some(issue) = Self::find_by_id(&mut *conn, issue_id).await? else {
             return Ok(());
         };
 
         let target_status_name = match signal {
             IssueWorkflowSignal::ReviewStarted => "In review",
-            IssueWorkflowSignal::WorkMerged => {
+            IssueWorkflowSignal::WorkMerged | IssueWorkflowSignal::Released => {
+                // One read of the links decides everything below (the lock
+                // above does not stop an unlink from committing between two
+                // reads).
                 let prs = PullRequestRepository::list_by_issue(&mut *conn, issue_id).await?;
-                let all_merged = prs.iter().all(|pr| pr.status == PullRequestStatus::Merged);
-                if all_merged {
-                    "Done"
-                } else {
+                if signal == IssueWorkflowSignal::Released && prs.is_empty() {
+                    // Every PR was unlinked while held: nothing was released
+                    // for it. (An empty list means Done only for a local
+                    // merge without a PR.)
+                    ReleaseRepository::clear_issue_hold(&mut *conn, issue_id).await?;
                     return Ok(());
                 }
+                let all_merged = prs.iter().all(|pr| pr.status == PullRequestStatus::Merged);
+                if !all_merged {
+                    return Ok(());
+                }
+                let gate = ReleaseRepository::gate(&mut *conn, &prs).await?;
+                if !gate.all_released {
+                    // Only the release is missing: the release task
+                    // completes held issues once a live release contains
+                    // their PRs.
+                    ReleaseRepository::hold_issue(&mut *conn, issue_id).await?;
+                    return Ok(());
+                }
+                let was_held = ReleaseRepository::is_held(&mut *conn, issue_id).await?;
+                ReleaseRepository::clear_issue_hold(&mut *conn, issue_id).await?;
+                // Completion of release-gated work arrives late; a cancel
+                // made while it waited is the newer decision.
+                // A held issue was release-gated even if its tracked PR has
+                // since been unlinked.
+                let release_gated =
+                    gate.gated || was_held || signal == IssueWorkflowSignal::Released;
+                if release_gated && Self::is_cancelled(&mut *conn, issue.status_id).await? {
+                    return Ok(());
+                }
+                "Done"
             }
         };
 
@@ -729,7 +771,7 @@ impl IssueRepository {
         // When merged work moves the issue to "Done", archive its active
         // workspaces so completed issues don't leave workspaces lingering.
         // All linked PRs are merged in this path, so no warning is needed.
-        if signal == IssueWorkflowSignal::WorkMerged {
+        if signal != IssueWorkflowSignal::ReviewStarted {
             WorkspaceRepository::archive_active_by_issue_id(&mut *conn, issue_id).await?;
         }
 
@@ -750,6 +792,42 @@ impl IssueRepository {
             IssueWorkflowSignal::WorkMerged
         };
         Self::sync_status_from_workflow_signal(conn, issue_id, signal).await
+    }
+
+    /// Re-evaluates a held issue after a live release was found to contain
+    /// one of its PRs (or on the release task's periodic sweep). Issues
+    /// without a hold are left alone: their merge sync was never run or was
+    /// withheld by the PR monitor (`skip_issue_sync`), and completing them
+    /// here would bypass that decision.
+    pub async fn sync_status_after_release(
+        conn: &mut PgConnection,
+        issue_id: Uuid,
+    ) -> Result<(), IssueError> {
+        Self::lock_for_update(&mut *conn, issue_id).await?;
+        if !ReleaseRepository::is_held(&mut *conn, issue_id).await? {
+            return Ok(());
+        }
+        Self::sync_status_from_workflow_signal(conn, issue_id, IssueWorkflowSignal::Released).await
+    }
+
+    async fn is_cancelled(conn: &mut PgConnection, status_id: Uuid) -> Result<bool, IssueError> {
+        Ok(ProjectStatusRepository::find_by_id(&mut *conn, status_id)
+            .await?
+            .is_some_and(|status| {
+                let name = status.name.trim();
+                name.eq_ignore_ascii_case("cancelled") || name.eq_ignore_ascii_case("canceled")
+            }))
+    }
+
+    async fn lock_for_update(conn: &mut PgConnection, issue_id: Uuid) -> Result<(), IssueError> {
+        // NO KEY UPDATE: serializes status decisions (and conflicts with the
+        // Done UPDATE) without conflicting with the KEY SHARE locks that
+        // concurrent PR-link inserts take through their foreign keys.
+        sqlx::query("SELECT id FROM issues WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(issue_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(())
     }
 
     /// Syncs issue status when a workspace is merged locally without a PR.

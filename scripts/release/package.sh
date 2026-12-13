@@ -11,6 +11,9 @@
 #   BUILT_AT         RFC 3339 UTC build timestamp (also VK_BUILD_TIMESTAMP)
 #   TARGET           rust target triple the binaries were built for
 #   RUN_URL          URL of the workflow run that built this release
+#   GITHUB_REPOSITORY owner/repo the release is built from (set by Actions);
+#                    recorded as release.json "repository" so the remote
+#                    server knows which repository's PRs its release ships
 #
 # Output, one immutable set per commit:
 #   <name>-linux-x64.tar.gz   one per binary, holding just ./<name>
@@ -81,10 +84,13 @@ jq -n \
   --arg tag "$RELEASE_TAG" \
   --arg target "$TARGET" \
   --arg run_url "$RUN_URL" \
+  --arg repository "${GITHUB_REPOSITORY:-}" \
   --argjson binaries "$(printf '%s\n' "${BINARIES[@]}" | cut -d: -f2 | jq -R . | jq -s .)" \
   '{sha: $sha, build_id: $build_id, built_at: $built_at, tag: $tag,
     target: $target, platform: "linux-x64", binaries: $binaries,
-    run_url: $run_url}' > "$OUT_DIR/release.json"
+    run_url: $run_url}
+   + (if $repository == "" then {} else {repository: $repository} end)' \
+  > "$OUT_DIR/release.json"
 
 (cd "$OUT_DIR" && sha256sum -- *.tar.gz release.json > SHA256SUMS)
 echo "package: wrote $(wc -l < "$OUT_DIR/SHA256SUMS") assets + SHA256SUMS to $OUT_DIR"
