@@ -68,18 +68,38 @@ Enterprise); (4) batch loops that must re-check the floor between chunks.
   owner-token Settings write clears the whole budget (a replaced token is a fresh
   allowance); the first response relearns it.
 - Pass logs count PRs answered, not provider requests.
-- Archived PRs of a workspace can lag up to 6h behind a human merge.
+- Archived PRs outside App coverage can lag up to 6h behind a human merge.
 
 ## Verify after a deploy
 
 `journalctl -u vibe-kanban-dev | grep -ci "rate limit"` should stay ~0 over hours; the
-`PR status pass finished` info line reports open/due/skipped/requested/remaining per pass;
-a merged PR on an active workspace is recorded within one 60s tick.
+`PR status pass finished` info line reports tracked/webhook/due/skipped/requested/remaining per pass;
+an active uncovered PR is checked every 60 seconds under normal conditions.
 
-## Out of scope / follow-up
+## GitHub App notifications (VAS-1353)
 
-GitHub webhooks (push instead of poll) via the Cloudflare tunnel with a slow backup poll.
+The read-only receiver at POST /github/webhook authenticates raw bytes before
+parsing. It keeps the last 512 PR delivery IDs and URLs in a shared local JSON
+snapshot. Only the remote writes it, by atomic rename. The coordinator checks
+it every two seconds, matches github.com owner, repository and number against
+tracked unmerged rows, and verifies current state with the stored URL. Replays
+cannot overwrite a recorded merge. An unrelated delivery skips the sync sweep.
+
+The remote refreshes selected, active installations at boot, on installation
+events and every ten minutes. Fresh coverage moves even archived rows to an
+hourly safety pass and includes closed PRs to recover missed reopens. A failed
+scan or an observation older than twenty minutes restores faster activity
+tiers while retaining the last hourly safety set. A successful scan replaces
+the set. Check the safety poll warning for changes discovered without hints.
+
+Only a new matching hint invalidates a check stamp. Retain unresolved hints
+through budget and credential blocks. Prune retries on scheduled passes only.
+The optional SQLite base_only_version identifies a retarget with no workflow
+transition. A hold release changes the row version and still reevaluates the
+issue. A base-only PATCH uses /v1/pull_requests/base to avoid invoking an older
+remote's status handler.
 
 ## Contributed by
 
 - vk/f5f3-vas-1351-pr-moni
+- vk/af5a-detect-pr-state (VAS-1353)
