@@ -143,7 +143,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
     async fn start(&self) {
         info!(
-            "Starting PR monitoring service with interval {:?}",
+            "Starting PR monitoring service with interval {:?}; open PRs are checked by activity tier",
             self.poll_interval
         );
 
