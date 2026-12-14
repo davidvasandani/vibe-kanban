@@ -294,7 +294,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             }
         }
 
-        let (mut requested, mut skipped_budget, mut answered) = (0usize, 0usize, 0usize);
+        let (mut requested, mut skipped_budget) = (0usize, 0usize);
         let mut remaining_seen: Option<i64> = None;
         for (owner, prs) in &groups {
             let urls: Vec<String> = prs.iter().map(|pr| pr.pr_url.clone()).collect();
@@ -319,8 +319,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     continue;
                 }
             };
-            requested += urls.len();
             let outcome = git_host.get_pr_statuses(&urls).await;
+            // Only what was actually asked counts; the rest stays due.
+            requested += outcome.results.len();
+            skipped_budget += urls.len().saturating_sub(outcome.results.len());
             if let Some(rate) = outcome.rate_limit {
                 remaining_seen =
                     Some(remaining_seen.map_or(rate.remaining, |r| r.min(rate.remaining)));
@@ -332,7 +334,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 let Some(pr) = by_url.get(url.as_str()) else {
                     continue;
                 };
-                answered += 1;
                 let interval = tiers
                     .get(url.as_str())
                     .copied()
@@ -350,9 +351,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                         }
                     },
                     Err(e) => {
-                        let settled = self.note_pr_error(pr, e, generation, now_utc);
-                        if settled {
-                            Some(now)
+                        // A remembered rejection stays due: the negative cache
+                        // alone suppresses it, so a token fix is seen at once.
+                        if self.note_pr_error(pr, e, generation, now_utc) {
+                            None
                         } else {
                             pr_poll::retry_stamp(now, interval, FAILED_CHECK_RETRY)
                         }
@@ -385,7 +387,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             skipped_rejected = skipped_auth,
             skipped_budget,
             requested,
-            answered,
             remaining = remaining_seen,
             "PR status pass finished"
         );
@@ -410,7 +411,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     pr_poll::AUTH_BACKOFF.num_hours()
                 );
             }
-            // Remembered: the next passes skip it, so there is nothing to retry.
+            // Remembered: the next passes skip it until the credential changes.
             return true;
         }
         let error = PrMonitorError::GitHostError(error);
@@ -859,12 +860,22 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         }
         // Credentials follow the repository's owners, resolved per request; the
         // allowance is the credential's (see `pr_poll::credential_key`).
-        let credentials = github_credentials::resolve_for_repo(
-            &self.db.pool,
-            git,
-            std::path::Path::new(&repo.repo_path),
+        let Ok(credentials) = tokio::time::timeout(
+            DISCOVERY_LOOKUP_TIMEOUT,
+            github_credentials::resolve_for_repo(
+                &self.db.pool,
+                git,
+                std::path::Path::new(&repo.repo_path),
+            ),
         )
-        .await;
+        .await
+        else {
+            warn!(
+                workspace_id = %repo.workspace_id, repo_id = %repo.repo_id,
+                "PR discovery skipped: resolving credentials timed out"
+            );
+            return RepoLookup::Unknown;
+        };
         let budget_key = pr_poll::credential_key(&credentials, &target.lookup_url);
         if matches!(self.budget.admit(&budget_key, now), Admit::Wait(_)) {
             return RepoLookup::Unknown;
@@ -972,6 +983,11 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 }
 
 fn tier_of(pr: &OpenPullRequest, now: chrono::DateTime<Utc>) -> PollTier {
+    // Other providers keep their per-tick behaviour; the policy protects
+    // github.com's allowance.
+    if !pr_poll::is_github_com(&pr.pr_url) {
+        return PollTier::Active;
+    }
     pr_poll::tier_for(
         pr.workspace_archived.unwrap_or(false),
         pr_poll::activity_from_row(

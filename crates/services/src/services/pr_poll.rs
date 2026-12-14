@@ -307,8 +307,16 @@ pub fn credential_key(credentials: &GitHubCredentials, url: &str) -> String {
         Some(target) if credentials.select_owner(Some(&target.owner)).is_org_token() => {
             format!("github.com/{}", target.owner).to_ascii_lowercase()
         }
-        _ => "ambient".to_owned(),
+        Some(_) => "ambient".to_owned(),
+        // Another host or provider has an allowance of its own.
+        None => budget_key(url),
     }
+}
+
+/// Whether the URL is on github.com, whose allowance the policy here protects.
+/// Other providers (and Enterprise hosts) keep checking every tick, unthrottled.
+pub fn is_github_com(url: &str) -> bool {
+    utils::github_credentials::parse_github_repo(url).is_some()
 }
 
 /// Budget / negative-cache key for the owner of a github.com remote URL.
@@ -338,6 +346,13 @@ pub fn budget_key(pr_url: &str) -> String {
 pub fn auth_failure_key(pr_url: &str, error: &GitHostError) -> Option<String> {
     let (owner, repo) = auth_keys(pr_url)?;
     match error {
+        // A token that could not be read locally says nothing about GitHub's
+        // view of it, and may be readable a minute later.
+        GitHostError::AuthFailed(message)
+            if utils::github_credentials::is_unavailable_credential_message(message) =>
+        {
+            None
+        }
         GitHostError::AuthFailed(_) => Some(owner),
         GitHostError::InsufficientPermissions(_) | GitHostError::RepoNotFoundOrNoAccess(_) => {
             Some(repo)
@@ -611,10 +626,15 @@ mod tests {
             credential_key(&credentials, "https://github.com/b/r/pull/1"),
             "ambient"
         );
+        let azure = "https://dev.azure.com/org/p/_git/r/pullrequest/1";
         assert_eq!(
-            credential_key(&credentials, "https://dev.azure.com/x"),
-            "ambient"
+            credential_key(&credentials, azure),
+            format!("other/{azure}"),
+            "another provider never shares GitHub's allowance"
         );
+        assert!(is_github_com("https://github.com/a/r/pull/1"));
+        assert!(!is_github_com("https://ghe.example.com/a/r/pull/1"));
+        assert!(!is_github_com(azure));
     }
 
     #[test]
@@ -656,6 +676,15 @@ mod tests {
             Some("github.com/acme/repo")
         );
         assert_eq!(remote_owner_key("https://example.com/a/b"), None);
+    }
+
+    #[test]
+    fn an_unreadable_token_is_not_a_rejection() {
+        let url = "https://github.com/acme/r/pull/9";
+        let unavailable = GitHostError::AuthFailed(
+            "the acme org token is configured but unavailable (Settings): vault down".into(),
+        );
+        assert_eq!(auth_failure_key(url, &unavailable), None);
     }
 
     #[test]

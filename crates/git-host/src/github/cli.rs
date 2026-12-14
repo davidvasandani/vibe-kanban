@@ -425,10 +425,10 @@ impl GhCli {
     ) -> Result<String, GhCliError> {
         let request = super::batch::build_request(items);
         let mut args: Vec<OsString> = vec!["api".into(), "graphql".into()];
-        if !host.eq_ignore_ascii_case("github.com") {
-            args.push("--hostname".into());
-            args.push(host.into());
-        }
+        // Always name the host: unlike `gh pr view <URL>` nothing else says
+        // which one, and `GH_HOST` may point at an Enterprise instance.
+        args.push("--hostname".into());
+        args.push(host.into());
         args.push("-f".into());
         args.push(format!("query={}", request.query).into());
         for (name, value) in &request.variables {
