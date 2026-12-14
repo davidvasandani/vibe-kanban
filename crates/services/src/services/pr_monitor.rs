@@ -87,6 +87,11 @@ pub struct PrMonitorService<C: ContainerService> {
     budget: RateBudget,
     /// Owners and repositories whose credential never works until it changes.
     rejected: AuthNegativeCache,
+    /// The owner-token generation the budget was learned under.
+    budget_generation: std::sync::atomic::AtomicU64,
+    /// Repos whose lookup was skipped by policy (rejected credential, spent
+    /// allowance) rather than failed; they do not make a workspace "incomplete".
+    discovery_blocked: Mutex<HashSet<uuid::Uuid>>,
     /// Set for the rest of a discovery tick once GitHub refused a call.
     discovery_stopped: AtomicBool,
 }
@@ -111,6 +116,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             pr_checked: Mutex::new(HashMap::new()),
             budget: RateBudget::default(),
             rejected: AuthNegativeCache::default(),
+            budget_generation: std::sync::atomic::AtomicU64::new(github_credentials::generation()),
+            discovery_blocked: Mutex::new(HashSet::new()),
             discovery_stopped: AtomicBool::new(false),
         });
         // Discovery is a separate single-flight loop: a slow lookup delays only
@@ -237,6 +244,15 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         }
     }
 
+    /// Forget what was learned about the allowance when the owner tokens
+    /// changed: a replaced token is a fresh allowance.
+    fn sync_budget_generation(&self) {
+        let current = github_credentials::generation();
+        if self.budget_generation.swap(current, Ordering::SeqCst) != current {
+            self.budget.clear();
+        }
+    }
+
     /// Check the open PRs that are due.
     ///
     /// How often a PR is checked follows its workspace's activity (see
@@ -245,6 +261,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// known not to work are skipped, and nothing is asked while the allowance
     /// is below its floor. A rate-limit refusal ends the pass.
     async fn check_all_open_prs(&self) -> Result<(), PrMonitorError> {
+        self.sync_budget_generation();
         let open_prs = PullRequest::get_open_with_activity(&self.db.pool).await?;
 
         if open_prs.is_empty() {
@@ -296,7 +313,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
         let (mut requested, mut skipped_budget) = (0usize, 0usize);
         let mut remaining_seen: Option<i64> = None;
-        for (owner, prs) in &groups {
+        for (position, (owner, prs)) in groups.iter().enumerate() {
             let urls: Vec<String> = prs.iter().map(|pr| pr.pr_url.clone()).collect();
             let credentials = github_credentials::resolve_for_urls(
                 &self.db.pool,
@@ -376,6 +393,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     %message,
                     "GitHub rate limit hit; ending the PR status pass until the allowance returns"
                 );
+                skipped_budget += groups[position + 1..]
+                    .iter()
+                    .map(|(_, later)| later.len())
+                    .sum::<usize>();
                 break;
             }
         }
@@ -510,6 +531,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// to look up and is decided from what is recorded.
     async fn discover_external_prs(&self) -> Result<(), PrMonitorError> {
         self.discovery_stopped.store(false, Ordering::SeqCst);
+        self.sync_budget_generation();
         let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
         // Taken before the inactive workspaces are read for ownership.
         let owners_before = pr_discovery::branch_owners(&self.db.pool).await?;
@@ -779,9 +801,13 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         // A workspace with an incomplete lookup is due again on the next tick,
         // but queues behind the workspaces already waiting, so a persistent
         // failure cannot crowd the batch.
-        let complete = items
-            .iter()
-            .all(|item| !matches!(item.lookup, RepoLookup::Unknown));
+        // A repo skipped by policy is not a failure to retry every minute: a
+        // workspace waits its tier interval for its healthy siblings. (Held
+        // merges are due every tick through `held_workspaces` regardless.)
+        let blocked = self.discovery_blocked.lock().unwrap().clone();
+        let complete = items.iter().all(|item| {
+            !matches!(item.lookup, RepoLookup::Unknown) || blocked.contains(&item.repo_id)
+        });
         {
             let mut retry = self.discovery_retry.lock().unwrap();
             if complete {
@@ -855,7 +881,9 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             .into_iter()
             .flatten()
             .any(|key| self.rejected.is_blocked(key, generation, now));
+        self.discovery_blocked.lock().unwrap().remove(&repo.repo_id);
         if rejected {
+            self.discovery_blocked.lock().unwrap().insert(repo.repo_id);
             return RepoLookup::Unknown;
         }
         // Credentials follow the repository's owners, resolved per request; the
@@ -878,6 +906,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         };
         let budget_key = pr_poll::credential_key(&credentials, &target.lookup_url);
         if matches!(self.budget.admit(&budget_key, now), Admit::Wait(_)) {
+            self.discovery_blocked.lock().unwrap().insert(repo.repo_id);
             return RepoLookup::Unknown;
         }
         let lookup = tokio::time::timeout(

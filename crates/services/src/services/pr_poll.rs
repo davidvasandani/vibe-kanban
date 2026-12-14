@@ -205,6 +205,12 @@ impl RateBudget {
         state.backoff_until = Some(state.backoff_until.map_or(until, |old| old.max(until)));
     }
 
+    /// Forget everything known (the credentials changed, so what was learned
+    /// about the old ones says nothing about the new).
+    pub fn clear(&self) {
+        self.states.lock().unwrap().clear();
+    }
+
     pub fn admit(&self, key: &str, now: DateTime<Utc>) -> Admit {
         let mut states = self.states.lock().unwrap();
         let Some(state) = states.get_mut(key) else {
@@ -564,6 +570,15 @@ mod tests {
         assert_eq!(budget.admit("k", at(0)), Admit::Wait(at(1)));
         assert_eq!(budget.admit("k", at(1)), Admit::Go);
         assert_eq!(budget.admit("k", at(2)), Admit::Go);
+    }
+
+    #[test]
+    fn clearing_forgets_an_exhausted_credential() {
+        let budget = RateBudget::default();
+        budget.observe("k", rate(0, at(5)));
+        assert!(matches!(budget.admit("k", at(0)), Admit::Wait(_)));
+        budget.clear();
+        assert_eq!(budget.admit("k", at(0)), Admit::Go);
     }
 
     #[test]

@@ -113,8 +113,15 @@ pub(super) fn parse_response(raw: &str, items: &[BatchItem]) -> Result<ParsedBat
         .iter()
         .find(|e| e.r#type.as_deref() == Some("RATE_LIMITED") || is_rate_limit_message(&e.message))
     {
+        // The document may still say when the allowance returns.
+        let reset_at = doc
+            .get("data")
+            .and_then(|data| data.get("rateLimit"))
+            .cloned()
+            .and_then(|value| serde_json::from_value::<RawRateLimit>(value).ok())
+            .and_then(|raw| raw.reset_at);
         return Err(GitHostError::RateLimited {
-            reset_at: None,
+            reset_at,
             message: limited.message.clone(),
         });
     }
@@ -508,6 +515,20 @@ mod tests {
             parse_response(raw, &items),
             Err(GitHostError::RateLimited { .. })
         ));
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_reset_time_the_document_carries() {
+        let items = [item("a", "b", 1)];
+        let raw = format!(
+            "{{\"data\":{{{RL}}},\"errors\":[{{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded\"}}]}}"
+        );
+        match parse_response(&raw, &items) {
+            Err(GitHostError::RateLimited { reset_at, .. }) => {
+                assert_eq!(reset_at.unwrap().to_rfc3339(), "2026-12-14T21:00:00+00:00");
+            }
+            other => panic!("expected a rate limit, got {other:?}"),
+        }
     }
 
     #[test]
