@@ -1615,6 +1615,37 @@ mod sweep_tests {
     }
 
     #[tokio::test]
+    async fn relinking_a_pr_to_a_local_workspace_preserves_the_pending_base_patch() {
+        let pool = pool().await;
+        let url = "https://github.com/o/r/pull/1";
+        let pr = PullRequest::create(&pool, None, None, url, 1, "old")
+            .await
+            .unwrap();
+        PullRequest::mark_synced(&pool, &pr.id).await.unwrap();
+        PullRequest::update_base(&pool, url, "main").await.unwrap();
+        PullRequest::create(&pool, None, None, url, 1, "old")
+            .await
+            .unwrap();
+        let ws = Uuid::new_v4();
+        let linked = PullRequest::create_for_workspace(&pool, ws, Uuid::new_v4(), "old", 1, url)
+            .await
+            .unwrap();
+        assert_eq!(linked.workspace_id, Some(ws));
+        assert_eq!(linked.target_branch_name, "main");
+        let (url, log) =
+            fake_remote(|_, path| if path.contains("/exists") { 404 } else { 200 }).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        assert_eq!(pending(&pool).await, 0);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(
+            log[0].starts_with("PATCH ") && log[0].contains("/pull_requests/base"),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn webhook_retarget_only_suppresses_its_own_issue_evaluation() {
         let pool = pool().await;
         let ws = Uuid::new_v4();
@@ -1944,7 +1975,10 @@ mod sweep_tests {
         let pool = pool().await;
         let pr = row(&pool, Uuid::new_v4(), 22, MergeStatus::Closed).await;
         PullRequest::mark_synced(&pool, &pr.id).await.unwrap();
-        let closed = chrono::Utc::now();
+        // Keep both writes in one millisecond, ahead of the initial version.
+        let closed = "2099-01-01T00:00:00.000100Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
         let reopened = closed + chrono::Duration::microseconds(100);
         let set = |at: chrono::DateTime<chrono::Utc>, status: &'static str| {
             sqlx::query("UPDATE pull_requests SET updated_at = ?, pr_status = ? WHERE id = ?")
