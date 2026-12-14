@@ -266,6 +266,7 @@ contributed to it.
   board scroll/snap architecture: nested single-axis scrollers, the
   `overflow-y` → `overflow-x` promotion gotcha, gesture routing, history of
   fixes.
+- [rustrak-error-tracking.md](rustrak-error-tracking.md) — Coordinator socket, forwarder credential rotation, and delivery verification.
 - [self-hosted-deployment.md](self-hosted-deployment.md) — Versioned-release
   deploy contract (`VK_RELEASES_DIR`), why services must not run from the
   source checkout, deploy-loop invariants (reconciler over edge triggers,
