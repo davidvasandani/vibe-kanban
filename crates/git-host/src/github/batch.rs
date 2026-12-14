@@ -192,7 +192,9 @@ fn missing(item: &BatchItem, error: Option<&RawError>) -> GitHostError {
             }
         }
         // The repository resolved but the PR number does not exist.
-        None => GitHostError::RepoNotFoundOrNoAccess(format!("{what}: pull request not found")),
+        // Only this PR is unknown; the repository is fine, so this must not look
+        // like a credential or access problem for the rest of the repository.
+        None => GitHostError::PullRequest(format!("{what}: pull request not found")),
     }
 }
 
@@ -278,34 +280,12 @@ impl GhCli {
                 // access, transport): each of its PRs carries it.
                 Err(error) => {
                     for item in items {
-                        outcome.results.insert(item.url, Err(clone_error(&error)));
+                        outcome.results.insert(item.url, Err(error.clone()));
                     }
                 }
             }
         }
         outcome
-    }
-}
-
-fn clone_error(error: &GitHostError) -> GitHostError {
-    match error {
-        GitHostError::Repository(m) => GitHostError::Repository(m.clone()),
-        GitHostError::PullRequest(m) => GitHostError::PullRequest(m.clone()),
-        GitHostError::AuthFailed(m) => GitHostError::AuthFailed(m.clone()),
-        GitHostError::InsufficientPermissions(m) => {
-            GitHostError::InsufficientPermissions(m.clone())
-        }
-        GitHostError::RepoNotFoundOrNoAccess(m) => GitHostError::RepoNotFoundOrNoAccess(m.clone()),
-        GitHostError::CliNotInstalled { provider } => GitHostError::CliNotInstalled {
-            provider: *provider,
-        },
-        GitHostError::NotAGitRepository(m) => GitHostError::NotAGitRepository(m.clone()),
-        GitHostError::UnsupportedProvider => GitHostError::UnsupportedProvider,
-        GitHostError::UnexpectedOutput(m) => GitHostError::UnexpectedOutput(m.clone()),
-        GitHostError::RateLimited { reset_at, message } => GitHostError::RateLimited {
-            reset_at: *reset_at,
-            message: message.clone(),
-        },
     }
 }
 
@@ -429,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_pull_request_is_not_found() {
+    fn a_missing_pull_request_does_not_look_like_an_access_failure() {
         let items = [item("a", "b", 404)];
         let raw = format!("{{\"data\":{{\"p0\":{{\"pullRequest\":null}},{RL}}}}}");
         let parsed = parse_response(&raw, &items).unwrap();
         assert!(matches!(
             parsed.results[0].1,
-            Err(GitHostError::RepoNotFoundOrNoAccess(_))
+            Err(GitHostError::PullRequest(_))
         ));
     }
 

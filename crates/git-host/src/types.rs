@@ -33,7 +33,7 @@ pub struct CreatePrRequest {
     pub head_repo_url: Option<String>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum GitHostError {
     #[error("Repository error: {0}")]
     Repository(String),

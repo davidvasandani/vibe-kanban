@@ -61,6 +61,10 @@ impl PrMonitorError {
     }
 }
 
+/// How soon a PR whose check failed (transiently) is tried again, at the
+/// earliest; the slow tiers do not wait out their whole interval for it.
+const FAILED_CHECK_RETRY: Duration = Duration::from_secs(5 * 60);
+
 /// Service to monitor PRs and update task status when they are merged
 pub struct PrMonitorService<C: ContainerService> {
     db: DBService,
@@ -71,6 +75,10 @@ pub struct PrMonitorService<C: ContainerService> {
     sync_notify: Arc<Notify>,
     /// Last completed discovery per workspace (memory only; rebuilt after restart).
     discovery_checked: Mutex<HashMap<uuid::Uuid, Instant>>,
+    /// Workspaces whose last lookup was incomplete: due again after
+    /// `DISCOVERY_INTERVAL` whatever their tier, so a failed lookup is not
+    /// pushed out to a quiet workspace's longer interval.
+    discovery_retry: Mutex<HashSet<uuid::Uuid>>,
     /// Last status check per PR URL (memory only: a restart checks every PR
     /// once, in batches).
     pr_checked: Mutex<HashMap<String, Instant>>,
@@ -99,6 +107,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             remote_client,
             sync_notify,
             discovery_checked: Mutex::new(HashMap::new()),
+            discovery_retry: Mutex::new(HashSet::new()),
             pr_checked: Mutex::new(HashMap::new()),
             budget: RateBudget::default(),
             rejected: AuthNegativeCache::default(),
@@ -249,6 +258,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             .iter()
             .map(|pr| (pr.pr_url.clone(), tier_of(pr, now_utc)))
             .collect();
+        let tiers: HashMap<&str, PollTier> = candidates
+            .iter()
+            .map(|(url, tier)| (url.as_str(), *tier))
+            .collect();
         let due_urls: HashSet<String> = {
             let mut checked = self.pr_checked.lock().unwrap();
             let open: HashSet<&String> = candidates.iter().map(|(url, _)| url).collect();
@@ -317,16 +330,39 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     continue;
                 };
                 answered += 1;
-                // Answered, even if with an error: the PR waits for its tier
-                // interval rather than being retried on every tick.
-                self.pr_checked.lock().unwrap().insert(url.clone(), now);
-                match result {
-                    Ok(status) => {
-                        if let Err(e) = self.apply_pr_status(pr, &status).await {
+                let interval = tiers
+                    .get(url.as_str())
+                    .copied()
+                    .unwrap_or(PollTier::Active)
+                    .status_interval();
+                // Stamp only what was settled. A lookup that failed for a
+                // reason that may pass, or a status that could not be written,
+                // is retried soon rather than after a whole tier interval.
+                let stamp = match result {
+                    Ok(status) => match self.apply_pr_status(pr, &status).await {
+                        Ok(()) => Some(now),
+                        Err(e) => {
                             error!("Error checking PR #{}: {}", pr.pr_number, e);
+                            pr_poll::retry_stamp(now, interval, FAILED_CHECK_RETRY)
+                        }
+                    },
+                    Err(e) => {
+                        let settled = self.note_pr_error(pr, e, generation, now_utc);
+                        if settled {
+                            Some(now)
+                        } else {
+                            pr_poll::retry_stamp(now, interval, FAILED_CHECK_RETRY)
                         }
                     }
-                    Err(e) => self.note_pr_error(pr, e, generation, now_utc),
+                };
+                let mut checked = self.pr_checked.lock().unwrap();
+                match stamp {
+                    Some(at) => {
+                        checked.insert(url, at);
+                    }
+                    None => {
+                        checked.remove(&url);
+                    }
                 }
             }
             if let Some(GitHostError::RateLimited { reset_at, message }) = outcome.rate_limited {
@@ -365,7 +401,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         error: GitHostError,
         generation: u64,
         now: chrono::DateTime<Utc>,
-    ) {
+    ) -> bool {
         if let Some(key) = pr_poll::auth_failure_key(&pr.pr_url, &error) {
             if self.rejected.record(&key, generation, now) {
                 warn!(
@@ -375,7 +411,8 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     pr_poll::AUTH_BACKOFF.num_hours()
                 );
             }
-            return;
+            // Remembered: the next passes skip it, so there is nothing to retry.
+            return true;
         }
         let error = PrMonitorError::GitHostError(error);
         if error.is_environmental() {
@@ -386,6 +423,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         } else {
             error!("Error checking PR #{}: {}", pr.pr_number, error);
         }
+        false
     }
 
     /// Apply a looked-up status to a PR still recorded as open.
@@ -501,16 +539,22 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         {
             let mut checked = self.discovery_checked.lock().unwrap();
             checked.retain(|id, _| workspace_ids.contains(id));
+            let mut retry = self.discovery_retry.lock().unwrap();
+            retry.retain(|id| workspace_ids.contains(id));
             let now = Instant::now();
             let rest: Vec<uuid::Uuid> = workspace_ids
                 .iter()
                 .filter(|id| !due.contains(id))
                 .filter(|id| {
-                    let interval = tiers
-                        .get(id)
-                        .copied()
-                        .unwrap_or(PollTier::Active)
-                        .discovery_interval();
+                    let interval = if retry.contains(*id) {
+                        DISCOVERY_INTERVAL
+                    } else {
+                        tiers
+                            .get(id)
+                            .copied()
+                            .unwrap_or(PollTier::Active)
+                            .discovery_interval()
+                    };
                     checked
                         .get(id)
                         .is_none_or(|at| now.saturating_duration_since(*at) >= interval)
@@ -738,6 +782,14 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         let complete = items
             .iter()
             .all(|item| !matches!(item.lookup, RepoLookup::Unknown));
+        {
+            let mut retry = self.discovery_retry.lock().unwrap();
+            if complete {
+                retry.remove(&workspace_id);
+            } else {
+                retry.insert(workspace_id);
+            }
+        }
         let now = Instant::now();
         let checked_at = if complete {
             now

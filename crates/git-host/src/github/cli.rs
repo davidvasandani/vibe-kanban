@@ -416,7 +416,6 @@ impl GhCli {
         Self::parse_pr_view(&raw)
     }
 
-    /// List pull requests for a branch (includes closed/merged).
     /// One GraphQL request for a chunk of PRs of a single host and owner.
     pub(super) fn graphql_pr_statuses(
         &self,
@@ -444,6 +443,7 @@ impl GhCli {
         self.run_partial(target, args, None)
     }
 
+    /// List pull requests for a branch (includes closed/merged).
     pub fn list_prs_for_branch(
         &self,
         repo_info: &GitHubRepoInfo,

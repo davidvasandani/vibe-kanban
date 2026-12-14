@@ -118,6 +118,12 @@ pub fn tier_for(
     }
 }
 
+/// A check this much early still counts as due. The monitor ticks every 60s,
+/// the same as the Active interval, and each pass stamps its own `now` after
+/// its own query latency; without slack a few milliseconds of jitter would
+/// skip every other tick.
+pub const DUE_SLACK: Duration = Duration::from_secs(5);
+
 /// Keys whose last check is older than their tier's interval (or that were
 /// never checked), in input order.
 pub fn due<K: Hash + Eq + Clone>(
@@ -131,10 +137,20 @@ pub fn due<K: Hash + Eq + Clone>(
         .filter(|(key, tier)| {
             checked
                 .get(key)
-                .is_none_or(|at| now.saturating_duration_since(*at) >= interval(*tier))
+                .is_none_or(|at| now.saturating_duration_since(*at) + DUE_SLACK >= interval(*tier))
         })
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// A last-checked stamp that makes a PR due again after `delay` instead of a
+/// whole `interval`, for lookups that failed for a reason that may pass.
+/// `None` when the interval is no longer than the delay (just leave it due).
+pub fn retry_stamp(now: Instant, interval: Duration, delay: Duration) -> Option<Instant> {
+    interval
+        .checked_sub(delay)
+        .filter(|elapsed| !elapsed.is_zero())
+        .and_then(|elapsed| now.checked_sub(elapsed))
 }
 
 /// Below this share of the limit the monitor stops asking, so user-facing PR
@@ -179,11 +195,13 @@ impl RateBudget {
     /// GitHub refused a call for rate limit: back off until `reset_at`, or the
     /// default when it is unknown.
     pub fn rate_limited(&self, key: &str, reset_at: Option<DateTime<Utc>>, now: DateTime<Utc>) {
-        let until = reset_at
-            .filter(|at| *at > now)
-            .unwrap_or(now + DEFAULT_BACKOFF);
         let mut states = self.states.lock().unwrap();
         let state = states.entry(key.to_owned()).or_default();
+        // The refusal rarely says when; the last response did.
+        let until = reset_at
+            .filter(|at| *at > now)
+            .or(state.reset_at.filter(|at| *at > now))
+            .unwrap_or(now + DEFAULT_BACKOFF);
         state.backoff_until = Some(state.backoff_until.map_or(until, |old| old.max(until)));
     }
 
@@ -210,22 +228,6 @@ impl RateBudget {
             }
         }
         Admit::Go
-    }
-
-    /// The earliest moment any credential may be asked again, when every known
-    /// credential is waiting (used to log one line per back-off).
-    pub fn waiting_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let keys: Vec<String> = self.states.lock().unwrap().keys().cloned().collect();
-        let mut earliest: Option<DateTime<Utc>> = None;
-        for key in keys {
-            match self.admit(&key, now) {
-                Admit::Go => return None,
-                Admit::Wait(until) => {
-                    earliest = Some(earliest.map_or(until, |e| e.min(until)));
-                }
-            }
-        }
-        earliest
     }
 }
 
@@ -307,9 +309,11 @@ pub fn remote_repo_key(remote_url: &str) -> Option<String> {
 
 /// The credential/budget key for a PR URL: its host and owner.
 pub fn budget_key(pr_url: &str) -> String {
+    // A URL that is not a PR URL of a known shape (another provider) gets its
+    // own group: one provider and credential must never serve a different one.
     auth_keys(pr_url)
         .map(|(owner, _)| owner)
-        .unwrap_or_else(|| "unknown".to_owned())
+        .unwrap_or_else(|| format!("other/{pr_url}"))
 }
 
 /// The key to cache a failure under, if it is a permanent auth failure: a
@@ -438,6 +442,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tick_jitter_does_not_skip_an_active_check() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let candidates = vec![("a", PollTier::Active)];
+        let checked: HashMap<_, _> = [("a", now - Duration::from_millis(59_900))].into();
+        assert_eq!(
+            due(&candidates, &checked, now, PollTier::status_interval),
+            vec!["a"]
+        );
+        let checked: HashMap<_, _> = [("a", now - Duration::from_secs(30))].into();
+        assert!(due(&candidates, &checked, now, PollTier::status_interval).is_empty());
+    }
+
+    #[test]
+    fn retry_stamps_make_a_check_due_after_the_delay() {
+        let now = Instant::now() + Duration::from_secs(100_000);
+        let delay = Duration::from_secs(300);
+        // Long interval: stamped so that it is due after `delay`.
+        let stamp = retry_stamp(now, PollTier::Archived.status_interval(), delay).unwrap();
+        let candidates = vec![("a", PollTier::Archived)];
+        let checked: HashMap<_, _> = [("a", stamp)].into();
+        assert!(
+            due(
+                &candidates,
+                &checked,
+                now + delay - Duration::from_secs(20),
+                PollTier::status_interval
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            due(
+                &candidates,
+                &checked,
+                now + delay,
+                PollTier::status_interval
+            ),
+            vec!["a"]
+        );
+        // Interval no longer than the delay: nothing to remember, due next tick.
+        assert!(retry_stamp(now, PollTier::Active.status_interval(), delay).is_none());
+    }
+
     fn rate(remaining: i64, reset: DateTime<Utc>) -> RateLimit {
         RateLimit {
             limit: 5000,
@@ -491,6 +538,12 @@ mod tests {
         assert_eq!(budget.admit("k", at(0)), Admit::Wait(at(1)));
         assert_eq!(budget.admit("k", at(1)), Admit::Go);
 
+        // An earlier response already said when the allowance returns.
+        let known = RateBudget::default();
+        known.observe("k", rate(10, at(1)));
+        known.rate_limited("k", None, at(0));
+        assert_eq!(known.admit("k", at(0)), Admit::Wait(at(1)));
+
         budget.rate_limited("u", None, at(0));
         assert_eq!(
             budget.admit("u", at(0)),
@@ -502,15 +555,6 @@ mod tests {
             budget.admit("p", at(0)),
             Admit::Wait(at(0) + DEFAULT_BACKOFF)
         );
-    }
-
-    #[test]
-    fn waiting_until_needs_every_credential_to_wait() {
-        let budget = RateBudget::default();
-        budget.rate_limited("a", Some(at(2)), at(0));
-        assert_eq!(budget.waiting_until(at(0)), Some(at(2)));
-        budget.observe("b", rate(4000, at(3)));
-        assert_eq!(budget.waiting_until(at(0)), None);
     }
 
     #[test]
