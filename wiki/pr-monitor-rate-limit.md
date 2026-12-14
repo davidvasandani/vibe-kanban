@@ -99,6 +99,11 @@ transition. A hold release changes the row version and still reevaluates the
 issue. A base-only PATCH uses /v1/pull_requests/base to avoid invoking an older
 remote's status handler.
 
+SQLite can advance a PR's updated_at beyond wall time when changes arrive
+close together. A successful sync must acknowledge at least the version sent.
+Use PullRequest::NEXT_VERSION for subsequent status changes, including
+discovery, so an immediate close, reopen or merge still queues another send.
+
 ## Contributed by
 
 - vk/f5f3-vas-1351-pr-moni

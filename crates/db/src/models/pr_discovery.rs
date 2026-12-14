@@ -290,15 +290,15 @@ async fn refresh_closed(
 ) -> Result<bool, sqlx::Error> {
     let merged_at =
         matches!(pr.status, MergeStatus::Merged).then(|| pr.merged_at.unwrap_or_else(Utc::now));
-    let result = sqlx::query(
-        "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?, archive_hold = ?,
+    let result = sqlx::query(&format!(
+        "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = {}, archive_hold = ?,
              target_branch_name = coalesce(nullif(?, ''), target_branch_name)
          WHERE pr_url = ? AND workspace_id = ? AND repo_id = ? AND pr_status = 'closed'",
-    )
+        PullRequest::NEXT_VERSION,
+    ))
     .bind(status_str(&pr.status))
     .bind(merged_at)
     .bind(&pr.merge_commit_sha)
-    .bind(Utc::now())
     .bind(initial_hold(&pr.status))
     .bind(&pr.base_branch)
     .bind(&pr.url)

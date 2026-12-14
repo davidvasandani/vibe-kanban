@@ -79,21 +79,23 @@ impl PullRequest {
     ) -> Result<PullRequest, sqlx::Error> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
-        sqlx::query!(
+        // A local link does not change the outbound PR state. Preserve any
+        // pending URL-based PATCH even if the workspace exists only locally.
+        // Explicit registration uses reset_sync_for_workspace.
+        sqlx::query(
             "INSERT INTO pull_requests (id, workspace_id, repo_id, pr_url, pr_number, pr_status, target_branch_name, created_at)
             VALUES (?, ?, ?, ?, ?, 'open', ?, ?)
             ON CONFLICT(pr_url) DO UPDATE SET
                 workspace_id = COALESCE(pull_requests.workspace_id, excluded.workspace_id),
-                repo_id = COALESCE(pull_requests.repo_id, excluded.repo_id),
-                updated_at = CURRENT_TIMESTAMP",
-            id,
-            workspace_id,
-            repo_id,
-            pr_url,
-            pr_number,
-            target_branch_name,
-            now,
+                repo_id = COALESCE(pull_requests.repo_id, excluded.repo_id)",
         )
+        .bind(id)
+        .bind(workspace_id)
+        .bind(repo_id)
+        .bind(pr_url)
+        .bind(pr_number)
+        .bind(target_branch_name)
+        .bind(now)
         .execute(pool)
         .await?;
 
@@ -226,20 +228,19 @@ impl PullRequest {
             MergeStatus::Closed => "closed",
             MergeStatus::Unknown => "unknown",
         };
-        let now = Utc::now();
         // `synced_at` is left alone: a row is pending while `synced_at < updated_at`,
         // and a NULL `synced_at` still means "never registered on the remote",
         // which the sync sweep needs to pick the workspace-scoped first upsert.
         // Discovery can merge a closed PR while a reopen lookup is in flight.
         // Never roll back that terminal status or orphan its archive hold.
-        sqlx::query(
-            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?
+        sqlx::query(&format!(
+            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = {}
              WHERE pr_url = ? AND (pr_status <> 'merged' OR ? = 'merged')",
-        )
+            Self::NEXT_VERSION,
+        ))
         .bind(status_str)
         .bind(merged_at)
         .bind(merge_commit_sha)
-        .bind(now)
         .bind(pr_url)
         .bind(status_str)
         .execute(pool)
@@ -259,9 +260,9 @@ impl PullRequest {
         merge_commit_sha: Option<String>,
     ) -> Result<(), sqlx::Error> {
         let mut tx = crate::begin_immediate(pool).await?;
-        let recorded = sqlx::query(
+        let recorded = sqlx::query(&format!(
             "UPDATE pull_requests
-             SET pr_status = 'merged', merged_at = ?, merge_commit_sha = ?, updated_at = ?,
+             SET pr_status = 'merged', merged_at = ?, merge_commit_sha = ?, updated_at = {},
                  archive_hold = CASE
                      WHEN workspace_id IS NULL
                        OR EXISTS (SELECT 1 FROM pull_requests o
@@ -269,10 +270,10 @@ impl PullRequest {
                                     AND o.pr_status = 'open' AND o.id <> pull_requests.id)
                      THEN NULL ELSE 'pending' END
              WHERE pr_url = ? AND pr_status <> 'merged'",
-        )
+            Self::NEXT_VERSION,
+        ))
         .bind(merged_at)
         .bind(merge_commit_sha)
-        .bind(Utc::now())
         .bind(pr_url)
         .execute(&mut *tx)
         .await?
@@ -482,7 +483,7 @@ impl PullRequest {
         .await
     }
 
-    /// New row version for every row of a workspace, `synced_at` untouched:
+    /// New row version for status, base, or hold changes, `synced_at` untouched:
     /// whatever was read for sending earlier can no longer be acknowledged, and
     /// a synced row becomes pending again. `updated_at` always changes (by at
     /// least 2 ms).
@@ -493,7 +494,7 @@ impl PullRequest {
     /// before it and be lost. It is written in the `T…Z` shape chrono binds,
     /// since `synced_at < updated_at` is a text comparison and a
     /// space-separated stamp always sorts before a `T` one.
-    const NEXT_VERSION: &str = "strftime('%Y-%m-%dT%H:%M:%fZ',
+    pub(super) const NEXT_VERSION: &str = "strftime('%Y-%m-%dT%H:%M:%fZ',
         max(julianday('now'), julianday(updated_at) + 0.000000023,
             coalesce(julianday(synced_at), 0) + 0.000000023))";
 
@@ -533,14 +534,11 @@ impl PullRequest {
     }
 
     pub async fn mark_synced(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
-        let now = Utc::now();
-        sqlx::query!(
-            "UPDATE pull_requests SET synced_at = ? WHERE id = ?",
-            now,
-            id,
-        )
-        .execute(pool)
-        .await?;
+        sqlx::query("UPDATE pull_requests SET synced_at = max(updated_at, ?) WHERE id = ?")
+            .bind(Utc::now())
+            .bind(id)
+            .execute(pool)
+            .await?;
         Ok(())
     }
 
@@ -550,7 +548,9 @@ impl PullRequest {
     /// stays pending. The versions are compared at full precision (a coarser
     /// comparison would let the acknowledgement of a closed row consume a
     /// reopen written within the same millisecond), then marked
-    /// compare-and-set on the exact stored text.
+    /// compare-and-set on the exact stored text. A fast response can arrive
+    /// before the clock reaches NEXT_VERSION. Cover at least that version,
+    /// or the sweep will send the same update again.
     /// Dynamic SQL, so the offline query cache is unchanged.
     pub async fn mark_synced_by_url(
         pool: &SqlitePool,
@@ -568,7 +568,7 @@ impl PullRequest {
             && version == observed_updated_at
         {
             sqlx::query(
-                "UPDATE pull_requests SET synced_at = ?
+                "UPDATE pull_requests SET synced_at = max(updated_at, ?)
                  WHERE pr_url = ? AND CAST(updated_at AS TEXT) = ?",
             )
             .bind(Utc::now())
@@ -648,6 +648,57 @@ mod open_activity_tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fast_ack_settles_a_bumped_version_without_hiding_the_next_pr_status() {
+        let pool = pool().await;
+        open_pr(&pool, None, 1, "open").await;
+        let url = "https://github.com/o/r/pull/1";
+        // Reproduce a hold release or retarget that advanced the logical
+        // version past the clock without depending on request latency.
+        sqlx::query("UPDATE pull_requests SET synced_at = '2099-01-01T00:00:00.000Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        PullRequest::update_base(&pool, url, "release")
+            .await
+            .unwrap();
+        let edit = PullRequest::get_pending_sync(&pool)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(edit.base_only);
+        PullRequest::mark_synced_by_url(&pool, url, edit.updated_at)
+            .await
+            .unwrap();
+        assert!(
+            PullRequest::get_pending_sync(&pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        PullRequest::update_status(&pool, url, &MergeStatus::Closed, None, None)
+            .await
+            .unwrap();
+        let close = PullRequest::get_pending_sync(&pool)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(close.updated_at > edit.updated_at);
+        assert!(!close.base_only);
+        PullRequest::mark_synced_by_url(&pool, url, close.updated_at)
+            .await
+            .unwrap();
+        PullRequest::record_merge(&pool, url, Utc::now(), None)
+            .await
+            .unwrap();
+        let merge = PullRequest::get_pending_sync(&pool)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(merge.updated_at > close.updated_at);
     }
 
     async fn process(pool: &SqlitePool, workspace: Uuid, status: &str, created: &str) {
