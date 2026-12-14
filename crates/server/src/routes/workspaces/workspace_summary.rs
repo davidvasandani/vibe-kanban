@@ -13,7 +13,10 @@ use db::models::{
 use deployment::Deployment;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use services::services::workspace_diff_stats::{DiffStatsFreshness, WORKSPACE_DIFF_STATS};
+use services::services::{
+    pr_poll::{idle_after, last_workspace_activity},
+    workspace_diff_stats::{DiffStatsFreshness, WORKSPACE_DIFF_STATS},
+};
 use ts_rs::TS;
 use utils::response::ApiResponse;
 use uuid::Uuid;
@@ -41,7 +44,7 @@ fn remaining_budget(
 /// Skip bulk `git status` for workspaces whose last real activity is older than this.
 /// Filesystem mtime is not used: the worktree poller keeps those timestamps fresh.
 fn git_status_idle_after() -> Duration {
-    Duration::days(14)
+    idle_after()
 }
 
 /// Request for fetching workspace summaries
@@ -130,24 +133,6 @@ pub struct DiffStats {
     pub files_changed: usize,
     pub lines_added: usize,
     pub lines_removed: usize,
-}
-
-/// Last time someone actually used this workspace.
-///
-/// Prefer the latest execution-process completion time (`LatestProcessInfo.completed_at`
-/// from `ExecutionProcess::find_latest_for_workspaces`). A still-running process is
-/// treated as current activity. If there is no process, fall back to
-/// `workspace.updated_at` (touched on editor open / workspace access — not worktree mtime).
-fn last_workspace_activity(
-    workspace_updated_at: DateTime<Utc>,
-    latest: Option<&LatestProcessInfo>,
-    now: DateTime<Utc>,
-) -> DateTime<Utc> {
-    match latest {
-        Some(info) if info.status == ExecutionProcessStatus::Running => now,
-        Some(info) => info.completed_at.unwrap_or(workspace_updated_at),
-        None => workspace_updated_at,
-    }
 }
 
 /// Staleness bound for a workspace's bulk diff stats (see `DiffStatsFreshness`).

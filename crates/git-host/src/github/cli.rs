@@ -106,7 +106,7 @@ struct GhMergeCommit {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GhPrResponse {
+pub(super) struct GhPrResponse {
     number: i64,
     url: String,
     #[serde(default)]
@@ -155,6 +155,8 @@ pub enum GhCliError {
     AuthFailed(String),
     #[error("GitHub CLI returned unexpected output: {0}")]
     UnexpectedOutput(String),
+    #[error("GitHub rate limit exceeded: {0}")]
+    RateLimited(String),
 }
 
 /// The repository a `gh` invocation targets, which selects its credential.
@@ -228,6 +230,36 @@ impl GhCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_inner(target, args, dir, false)
+    }
+
+    /// `run`, except that a failing call whose stdout is a GraphQL document
+    /// with data (gh exits 1 on any `errors` entry) still returns it, so one
+    /// inaccessible repository does not hide the rest of a batch.
+    fn run_partial<I, S>(
+        &self,
+        target: Target,
+        args: I,
+        dir: Option<&Path>,
+    ) -> Result<String, GhCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_inner(target, args, dir, true)
+    }
+
+    fn run_inner<I, S>(
+        &self,
+        target: Target,
+        args: I,
+        dir: Option<&Path>,
+        accept_partial: bool,
+    ) -> Result<String, GhCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         self.ensure_available()?;
         let selection = self
             .credentials
@@ -255,7 +287,19 @@ impl GhCli {
             return Ok(String::from_utf8_lossy(&output.stdout).to_string());
         }
 
+        if accept_partial {
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            if super::batch::has_graphql_data(&stdout) {
+                return Ok(stdout);
+            }
+        }
+
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // A rate limit is neither an auth failure nor worth retrying; say so
+        // before the generic classification below.
+        if crate::types::is_rate_limit_message(&stderr) {
+            return Err(GhCliError::RateLimited(stderr));
+        }
         // Name the owner and credential source on auth failures. The original
         // text stays in the message, so classification below (and by callers,
         // e.g. a 403 meaning "no Checks permission") is unchanged.
@@ -373,6 +417,33 @@ impl GhCli {
     }
 
     /// List pull requests for a branch (includes closed/merged).
+    /// One GraphQL request for a chunk of PRs of a single host and owner.
+    pub(super) fn graphql_pr_statuses(
+        &self,
+        host: &str,
+        owner: &str,
+        items: &[super::batch::BatchItem],
+    ) -> Result<String, GhCliError> {
+        let request = super::batch::build_request(items);
+        let mut args: Vec<OsString> = vec!["api".into(), "graphql".into()];
+        if !host.eq_ignore_ascii_case("github.com") {
+            args.push("--hostname".into());
+            args.push(host.into());
+        }
+        args.push("-f".into());
+        args.push(format!("query={}", request.query).into());
+        for (name, value) in &request.variables {
+            args.push("-f".into());
+            args.push(format!("{name}={value}").into());
+        }
+        let target = if host.eq_ignore_ascii_case("github.com") {
+            Target::named(owner, items.first().map_or("", |item| item.repo.as_str()))
+        } else {
+            Target::default()
+        };
+        self.run_partial(target, args, None)
+    }
+
     pub fn list_prs_for_branch(
         &self,
         repo_info: &GitHubRepoInfo,
@@ -753,7 +824,7 @@ impl GhCli {
         Ok(prs.into_iter().map(Self::pr_response_to_detail).collect())
     }
 
-    fn pr_response_to_detail(pr: GhPrResponse) -> PullRequestDetail {
+    pub(super) fn pr_response_to_detail(pr: GhPrResponse) -> PullRequestDetail {
         let state = if pr.state.is_empty() {
             "OPEN"
         } else {

@@ -9,7 +9,10 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-use super::{merge::MergeStatus, pull_request::PullRequest, workspace::Workspace};
+use super::{
+    execution_process::ExecutionProcessStatus, merge::MergeStatus, pull_request::PullRequest,
+    workspace::Workspace,
+};
 
 /// A `(workspace, repo)` pair that discovery may look up.
 #[derive(Debug, Clone, FromRow)]
@@ -40,6 +43,48 @@ pub async fn eligible_repos(pool: &SqlitePool) -> Result<Vec<EligibleRepo>, sqlx
              AND w.container_ref IS NOT NULL
              AND w.creation_status = 'ready'
            ORDER BY w.created_at, wr.repo_id"#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Activity of an active workspace, to pace its PR discovery.
+#[derive(Debug, Clone, FromRow)]
+pub struct WorkspaceActivity {
+    pub workspace_id: Uuid,
+    pub updated_at: DateTime<Utc>,
+    pub latest_status: Option<ExecutionProcessStatus>,
+    pub latest_completed_at: Option<DateTime<Utc>>,
+}
+
+/// `updated_at` and the latest coding-agent process of every non-archived
+/// workspace, in one read.
+pub async fn workspace_activity(pool: &SqlitePool) -> Result<Vec<WorkspaceActivity>, sqlx::Error> {
+    sqlx::query_as::<_, WorkspaceActivity>(
+        r#"SELECT w.id AS workspace_id,
+                  w.updated_at AS updated_at,
+                  lp.status AS latest_status,
+                  lp.completed_at AS latest_completed_at
+           FROM workspaces w
+           LEFT JOIN (
+               SELECT workspace_id, status, completed_at FROM (
+                   SELECT s.workspace_id AS workspace_id,
+                          ep.status AS status,
+                          ep.completed_at AS completed_at,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY s.workspace_id
+                              ORDER BY ep.created_at DESC
+                          ) AS rn
+                   FROM execution_processes ep
+                   JOIN sessions s ON ep.session_id = s.id
+                   JOIN workspaces sw ON sw.id = s.workspace_id
+                   WHERE sw.archived = FALSE
+                     AND ep.run_reason IN ('codingagent', 'setupscript', 'cleanupscript')
+                     AND ep.dropped = FALSE
+               )
+               WHERE rn = 1
+           ) lp ON lp.workspace_id = w.id
+           WHERE w.archived = FALSE"#,
     )
     .fetch_all(pool)
     .await

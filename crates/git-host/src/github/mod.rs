@@ -1,5 +1,6 @@
 //! GitHub hosting service implementation.
 
+mod batch;
 mod cli;
 
 use std::{path::Path, time::Duration};
@@ -15,9 +16,9 @@ use utils::github_credentials::GitHubCredentials;
 use crate::{
     GitHostProvider,
     types::{
-        CreatePrRequest, GitHostError, MergeMethod, MergeOutcome, PrChecks, PrComment, PrDiscovery,
-        PrReviewComment, PrState, ProviderKind, PullRequestDetail, SourceRead, UnifiedPrComment,
-        UpdatePrFields, aggregate_checks,
+        BatchOutcome, CreatePrRequest, GitHostError, MergeMethod, MergeOutcome, PrChecks,
+        PrComment, PrDiscovery, PrReviewComment, PrState, ProviderKind, PullRequestDetail,
+        SourceRead, UnifiedPrComment, UpdatePrFields, aggregate_checks,
     },
 };
 
@@ -144,6 +145,10 @@ impl From<GhCliError> for GitHostError {
             GhCliError::NotAvailable => GitHostError::CliNotInstalled {
                 provider: ProviderKind::GitHub,
             },
+            GhCliError::RateLimited(msg) => GitHostError::RateLimited {
+                reset_at: None,
+                message: msg.clone(),
+            },
             GhCliError::CommandFailed(msg) => {
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("403")
@@ -263,6 +268,27 @@ impl GitHostProvider for GitHubProvider {
             );
         })
         .await
+    }
+
+    async fn get_pr_statuses(&self, pr_urls: &[String]) -> BatchOutcome {
+        let cli = self.gh_cli.clone();
+        let urls = pr_urls.to_vec();
+        // No retry: a rate-limit refusal must stop the pass, and a failed
+        // chunk is simply asked again at the next due time.
+        task::spawn_blocking(move || cli.batch_pr_statuses(&urls))
+            .await
+            .unwrap_or_else(|err| {
+                let mut outcome = BatchOutcome::default();
+                for url in pr_urls {
+                    outcome.results.insert(
+                        url.clone(),
+                        Err(GitHostError::PullRequest(format!(
+                            "Failed to execute GitHub CLI for batched PR lookup: {err}"
+                        ))),
+                    );
+                }
+                outcome
+            })
     }
 
     async fn discover_prs_for_branch(

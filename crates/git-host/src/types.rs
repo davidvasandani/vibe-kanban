@@ -53,6 +53,14 @@ pub enum GitHostError {
     UnsupportedProvider,
     #[error("CLI returned unexpected output: {0}")]
     UnexpectedOutput(String),
+    /// GitHub refused the call because the primary or a secondary rate limit
+    /// is used up. Never retried: retrying spends the allowance it lacks.
+    #[error("GitHub rate limit exceeded: {message}")]
+    RateLimited {
+        /// When the allowance returns, when GitHub said so.
+        reset_at: Option<DateTime<Utc>>,
+        message: String,
+    },
 }
 
 impl GitHostError {
@@ -65,8 +73,37 @@ impl GitHostError {
                 | GitHostError::CliNotInstalled { .. }
                 | GitHostError::NotAGitRepository(_)
                 | GitHostError::UnsupportedProvider
+                | GitHostError::RateLimited { .. }
         )
     }
+}
+
+/// Whether `message` is GitHub's own rate-limit refusal, for example
+/// `GraphQL: API rate limit already exceeded for user ID 1` or a secondary
+/// ("abuse") limit.
+pub fn is_rate_limit_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("rate limit") || lower.contains("abuse detection")
+}
+
+/// Remaining GitHub allowance, read from a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    pub limit: i64,
+    pub remaining: i64,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+/// The answers to one batched status lookup. `results` holds an entry for every
+/// requested URL that was looked up; URLs after a rate-limit stop are absent
+/// (they were not asked, so nothing is known about them).
+#[derive(Debug, Default)]
+pub struct BatchOutcome {
+    pub results: std::collections::HashMap<String, Result<PullRequestDetail, GitHostError>>,
+    /// The lowest allowance seen across the batch's responses.
+    pub rate_limit: Option<RateLimit>,
+    /// Set when a call was refused for rate limit; the rest were not attempted.
+    pub rate_limited: Option<GitHostError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

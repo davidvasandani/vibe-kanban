@@ -102,9 +102,19 @@ pub async fn resolve_for_repo(
     resolve_for_urls(pool, urls.iter().map(String::as_str)).await
 }
 
+/// Bumped whenever the owner tokens change (every Settings write), so anything
+/// remembered *about* a credential, such as a rejection, can tell it is stale.
+static OWNER_TOKEN_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The current owner-token generation (see [`invalidate_cache`]).
+pub fn generation() -> u64 {
+    OWNER_TOKEN_GENERATION.load(Ordering::SeqCst)
+}
+
 /// Forget resolved `op://` values. Called on every Settings create, update
 /// and delete, so a re-saved reference is read again on the next operation.
 pub fn invalidate_cache() {
+    OWNER_TOKEN_GENERATION.fetch_add(1, Ordering::SeqCst);
     OP_CACHE.invalidate();
     super::github_app::invalidate();
 }

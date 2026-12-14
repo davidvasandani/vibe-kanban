@@ -514,6 +514,7 @@ pub async fn create_pr(
                 GitHostError::PullRequest(_)
                 | GitHostError::InsufficientPermissions(_)
                 | GitHostError::RepoNotFoundOrNoAccess(_)
+                | GitHostError::RateLimited { .. }
                 | GitHostError::UnexpectedOutput(_) => Ok(ResponseJson(ApiResponse::error(
                     &format!("Failed to create the pull request: {e}"),
                 ))),

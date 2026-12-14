@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -11,7 +14,7 @@ use db::{
     models::{
         merge::MergeStatus,
         pr_discovery::{self, EligibleRepo, RepoDiscovery, RepoLookup},
-        pull_request::PullRequest,
+        pull_request::{OpenPullRequest, PullRequest},
         workspace::{Workspace, WorkspaceError},
     },
 };
@@ -32,6 +35,7 @@ use crate::services::{
         Historical, Resolution, ResolvedTarget, Selection, attachable, due_for_discovery,
         lookup_from_selection, resolve_target, select_candidate,
     },
+    pr_poll::{self, Admit, AuthNegativeCache, PollTier, RateBudget},
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
 };
@@ -67,6 +71,16 @@ pub struct PrMonitorService<C: ContainerService> {
     sync_notify: Arc<Notify>,
     /// Last completed discovery per workspace (memory only; rebuilt after restart).
     discovery_checked: Mutex<HashMap<uuid::Uuid, Instant>>,
+    /// Last status check per PR URL (memory only: a restart checks every PR
+    /// once, in batches).
+    pr_checked: Mutex<HashMap<String, Instant>>,
+    /// Remaining GitHub allowance, shared by the status pass and discovery so
+    /// neither spends the other's share.
+    budget: RateBudget,
+    /// Owners and repositories whose credential never works until it changes.
+    rejected: AuthNegativeCache,
+    /// Set for the rest of a discovery tick once GitHub refused a call.
+    discovery_stopped: AtomicBool,
 }
 
 impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
@@ -85,6 +99,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             remote_client,
             sync_notify,
             discovery_checked: Mutex::new(HashMap::new()),
+            pr_checked: Mutex::new(HashMap::new()),
+            budget: RateBudget::default(),
+            rejected: AuthNegativeCache::default(),
+            discovery_stopped: AtomicBool::new(false),
         });
         // Discovery is a separate single-flight loop: a slow lookup delays only
         // the next discovery, never tracked-PR polling or remote sync.
@@ -210,39 +228,172 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         }
     }
 
-    /// Check all open PRs for updates
+    /// Check the open PRs that are due.
+    ///
+    /// How often a PR is checked follows its workspace's activity (see
+    /// `pr_poll`), so a pass asks about the few active PRs, not all of them.
+    /// Due PRs are looked up in batches per owner, owners whose credential is
+    /// known not to work are skipped, and nothing is asked while the allowance
+    /// is below its floor. A rate-limit refusal ends the pass.
     async fn check_all_open_prs(&self) -> Result<(), PrMonitorError> {
-        let open_prs = PullRequest::get_open(&self.db.pool).await?;
+        let open_prs = PullRequest::get_open_with_activity(&self.db.pool).await?;
 
         if open_prs.is_empty() {
             debug!("No open PRs to check");
             return Ok(());
         }
 
-        info!("Checking {} open PRs", open_prs.len());
-        for pr in &open_prs {
-            if let Err(e) = self.check_open_pr(pr).await {
-                if e.is_environmental() {
-                    warn!(
-                        "Skipping PR #{} due to environmental error: {}",
-                        pr.pr_number, e
-                    );
-                } else {
-                    error!("Error checking PR #{}: {}", pr.pr_number, e);
-                }
+        let now_utc = Utc::now();
+        let now = Instant::now();
+        let candidates: Vec<(String, PollTier)> = open_prs
+            .iter()
+            .map(|pr| (pr.pr_url.clone(), tier_of(pr, now_utc)))
+            .collect();
+        let due_urls: HashSet<String> = {
+            let mut checked = self.pr_checked.lock().unwrap();
+            let open: HashSet<&String> = candidates.iter().map(|(url, _)| url).collect();
+            checked.retain(|url, _| open.contains(url));
+            pr_poll::due(&candidates, &checked, now, PollTier::status_interval)
+                .into_iter()
+                .collect()
+        };
+        if due_urls.is_empty() {
+            debug!(open = open_prs.len(), "No open PRs due for a status check");
+            return Ok(());
+        }
+
+        let generation = github_credentials::generation();
+        let mut skipped_auth = 0usize;
+        // Due PRs grouped by owner (one credential, one budget), in order.
+        let mut groups: Vec<(String, Vec<&OpenPullRequest>)> = Vec::new();
+        for pr in open_prs.iter().filter(|pr| due_urls.contains(&pr.pr_url)) {
+            if let Some((owner, repo)) = pr_poll::auth_keys(&pr.pr_url)
+                && (self.rejected.is_blocked(&owner, generation, now_utc)
+                    || self.rejected.is_blocked(&repo, generation, now_utc))
+            {
+                skipped_auth += 1;
+                continue;
+            }
+            let key = pr_poll::budget_key(&pr.pr_url);
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, prs)) => prs.push(pr),
+                None => groups.push((key, vec![pr])),
             }
         }
 
+        let all_keys: Vec<String> = groups.iter().map(|(key, _)| key.clone()).collect();
+        let (mut requested, mut skipped_budget, mut answered) = (0usize, 0usize, 0usize);
+        let mut remaining_seen: Option<i64> = None;
+        for (key, prs) in &groups {
+            if let Admit::Wait(until) = self.budget.admit(key, now_utc) {
+                debug!(%key, %until, "GitHub allowance low; not checking PRs");
+                skipped_budget += prs.len();
+                continue;
+            }
+            let urls: Vec<String> = prs.iter().map(|pr| pr.pr_url.clone()).collect();
+            let credentials = github_credentials::resolve_for_urls(
+                &self.db.pool,
+                urls.iter().map(String::as_str),
+            )
+            .await;
+            let git_host = match GitHostService::from_url_with_credentials(&urls[0], credentials) {
+                Ok(host) => host,
+                Err(e) => {
+                    warn!(%key, "Cannot check PRs: {e}");
+                    continue;
+                }
+            };
+            requested += urls.len();
+            let outcome = git_host.get_pr_statuses(&urls).await;
+            if let Some(rate) = outcome.rate_limit {
+                remaining_seen =
+                    Some(remaining_seen.map_or(rate.remaining, |r| r.min(rate.remaining)));
+                self.budget.observe(key, rate);
+            }
+            let by_url: HashMap<&str, &OpenPullRequest> =
+                prs.iter().map(|pr| (pr.pr_url.as_str(), *pr)).collect();
+            for (url, result) in outcome.results {
+                let Some(pr) = by_url.get(url.as_str()) else {
+                    continue;
+                };
+                answered += 1;
+                // Answered, even if with an error: the PR waits for its tier
+                // interval rather than being retried on every tick.
+                self.pr_checked.lock().unwrap().insert(url.clone(), now);
+                match result {
+                    Ok(status) => {
+                        if let Err(e) = self.apply_pr_status(pr, &status).await {
+                            error!("Error checking PR #{}: {}", pr.pr_number, e);
+                        }
+                    }
+                    Err(e) => self.note_pr_error(pr, e, generation, now_utc),
+                }
+            }
+            if let Some(GitHostError::RateLimited { reset_at, message }) = outcome.rate_limited {
+                // The allowance may be shared by several owners (the server's
+                // own login), so every owner of this pass backs off with it.
+                for key in &all_keys {
+                    self.budget.rate_limited(key, reset_at, now_utc);
+                }
+                warn!(
+                    %message,
+                    "GitHub rate limit hit; ending the PR status pass until the allowance returns"
+                );
+                break;
+            }
+        }
+
+        info!(
+            open = open_prs.len(),
+            due = due_urls.len(),
+            not_due = open_prs.len() - due_urls.len(),
+            skipped_rejected = skipped_auth,
+            skipped_budget,
+            requested,
+            answered,
+            remaining = remaining_seen,
+            "PR status pass finished"
+        );
         Ok(())
     }
 
-    /// Check the status of a single open PR and handle state changes.
-    async fn check_open_pr(&self, pr: &PullRequest) -> Result<(), PrMonitorError> {
-        let credentials =
-            github_credentials::resolve_for_urls(&self.db.pool, [pr.pr_url.as_str()]).await;
-        let git_host = GitHostService::from_url_with_credentials(&pr.pr_url, credentials)?;
-        let status = git_host.get_pr_status(&pr.pr_url).await?;
+    /// Record or log a failed lookup. A rejected credential or missing access
+    /// is remembered (and logged once) so the next passes skip it.
+    fn note_pr_error(
+        &self,
+        pr: &OpenPullRequest,
+        error: GitHostError,
+        generation: u64,
+        now: chrono::DateTime<Utc>,
+    ) {
+        if let Some(key) = pr_poll::auth_failure_key(&pr.pr_url, &error) {
+            if self.rejected.record(&key, generation, now) {
+                warn!(
+                    %key,
+                    "GitHub rejected the credential or access for {key}: {error}. Not checking \
+                     its PRs again until the owner token changes in Settings or {} hours pass",
+                    pr_poll::AUTH_BACKOFF.num_hours()
+                );
+            }
+            return;
+        }
+        let error = PrMonitorError::GitHostError(error);
+        if error.is_environmental() {
+            warn!(
+                "Skipping PR #{} due to environmental error: {}",
+                pr.pr_number, error
+            );
+        } else {
+            error!("Error checking PR #{}: {}", pr.pr_number, error);
+        }
+    }
 
+    /// Apply a looked-up status to a PR still recorded as open.
+    async fn apply_pr_status(
+        &self,
+        pr: &OpenPullRequest,
+        status: &git_host::PullRequestDetail,
+    ) -> Result<(), PrMonitorError> {
         debug!(
             "PR #{} status: {:?} (was open)",
             pr.pr_number, status.status
@@ -320,6 +471,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// workspace discovery cannot cover (archived, no worktree) has nothing
     /// to look up and is decided from what is recorded.
     async fn discover_external_prs(&self) -> Result<(), PrMonitorError> {
+        self.discovery_stopped.store(false, Ordering::SeqCst);
         let eligible = pr_discovery::eligible_repos(&self.db.pool).await?;
         // Taken before the inactive workspaces are read for ownership.
         let owners_before = pr_discovery::branch_owners(&self.db.pool).await?;
@@ -340,12 +492,29 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             .filter(|id| workspace_ids.contains(id))
             .copied()
             .collect();
+        // Quiet workspaces are looked up less often than active ones.
+        let tiers = if workspace_ids.iter().any(|id| !due.contains(id)) {
+            self.discovery_tiers().await
+        } else {
+            HashMap::new()
+        };
         {
             let mut checked = self.discovery_checked.lock().unwrap();
             checked.retain(|id, _| workspace_ids.contains(id));
+            let now = Instant::now();
             let rest: Vec<uuid::Uuid> = workspace_ids
                 .iter()
                 .filter(|id| !due.contains(id))
+                .filter(|id| {
+                    let interval = tiers
+                        .get(id)
+                        .copied()
+                        .unwrap_or(PollTier::Active)
+                        .discovery_interval();
+                    checked
+                        .get(id)
+                        .is_none_or(|at| now.saturating_duration_since(*at) >= interval)
+                })
                 .copied()
                 .collect();
             due.extend(due_for_discovery(
@@ -362,6 +531,10 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
         let (resolved, usable) = self.resolve_all(&eligible).await;
         for workspace_id in due {
+            // GitHub refused a call: the rest of the tick would be refused too.
+            if self.discovery_stopped.load(Ordering::SeqCst) {
+                break;
+            }
             if let Err(e) = self
                 .discover_workspace(workspace_id, &eligible, &resolved, &usable, &owners_before)
                 .await
@@ -374,6 +547,29 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             }
         }
         Ok(())
+    }
+
+    /// Pace of each active workspace's discovery, from its activity.
+    async fn discovery_tiers(&self) -> HashMap<uuid::Uuid, PollTier> {
+        let now = Utc::now();
+        match pr_discovery::workspace_activity(&self.db.pool).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    let activity = pr_poll::activity_from_row(
+                        Some(row.updated_at),
+                        row.latest_status,
+                        row.latest_completed_at,
+                        now,
+                    );
+                    (row.workspace_id, pr_poll::tier_for(false, activity, now))
+                })
+                .collect(),
+            Err(e) => {
+                warn!("Reading workspace activity for discovery pacing failed: {e}");
+                HashMap::new()
+            }
+        }
     }
 
     /// Remote identity of every eligible repo, plus the indices that may
@@ -594,6 +790,25 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         target: &ResolvedTarget,
         may_attach: bool,
     ) -> RepoLookup {
+        if self.discovery_stopped.load(Ordering::SeqCst) {
+            return RepoLookup::Unknown;
+        }
+        let now = Utc::now();
+        let generation = github_credentials::generation();
+        let owner_key = pr_poll::remote_owner_key(&target.lookup_url);
+        let repo_key = pr_poll::remote_repo_key(&target.lookup_url);
+        // A rejected credential or a spent allowance: nothing to ask, and no
+        // log line either (the first one was already written).
+        let rejected = [&owner_key, &repo_key]
+            .into_iter()
+            .flatten()
+            .any(|key| self.rejected.is_blocked(key, generation, now));
+        let waiting = owner_key
+            .as_deref()
+            .is_some_and(|key| matches!(self.budget.admit(key, now), Admit::Wait(_)));
+        if rejected || waiting {
+            return RepoLookup::Unknown;
+        }
         let lookup = tokio::time::timeout(
             DISCOVERY_LOOKUP_TIMEOUT,
             self.lookup_repo(git, repo, target, may_attach),
@@ -608,6 +823,38 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             Ok(lookup) => lookup,
             Err(PrMonitorError::GitHostError(GitHostError::UnsupportedProvider)) => {
                 RepoLookup::Unsupported
+            }
+            Err(PrMonitorError::GitHostError(GitHostError::RateLimited { reset_at, message })) => {
+                if let Some(key) = &owner_key {
+                    self.budget.rate_limited(key, reset_at, now);
+                }
+                if !self.discovery_stopped.swap(true, Ordering::SeqCst) {
+                    warn!(%message, "GitHub rate limit hit; ending PR discovery for this tick");
+                }
+                RepoLookup::Unknown
+            }
+            Err(PrMonitorError::GitHostError(
+                e @ (GitHostError::AuthFailed(_)
+                | GitHostError::InsufficientPermissions(_)
+                | GitHostError::RepoNotFoundOrNoAccess(_)),
+            )) if owner_key.is_some() => {
+                let key = if matches!(e, GitHostError::AuthFailed(_)) {
+                    owner_key
+                } else {
+                    repo_key
+                };
+                if let Some(key) = key
+                    && self.rejected.record(&key, generation, now)
+                {
+                    warn!(
+                        %key,
+                        workspace_id = %repo.workspace_id,
+                        "GitHub rejected the credential or access for {key}: {e}. Not looking up \
+                         its PRs again until the owner token changes in Settings or {} hours pass",
+                        pr_poll::AUTH_BACKOFF.num_hours()
+                    );
+                }
+                RepoLookup::Unknown
             }
             Err(e) => {
                 warn!(
@@ -666,6 +913,19 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             sync_pending_rows(&self.db.pool, client).await;
         }
     }
+}
+
+fn tier_of(pr: &OpenPullRequest, now: chrono::DateTime<Utc>) -> PollTier {
+    pr_poll::tier_for(
+        pr.workspace_archived.unwrap_or(false),
+        pr_poll::activity_from_row(
+            pr.workspace_updated_at,
+            pr.latest_status.clone(),
+            pr.latest_completed_at,
+            now,
+        ),
+        now,
+    )
 }
 
 /// Registers pending rows on the remote. Open and closed rows go before merged
