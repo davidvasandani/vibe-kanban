@@ -57,6 +57,16 @@ impl PrMonitorError {
     }
 }
 
+/// How often every tracked open PR is re-checked with the provider.
+///
+/// Each check is one provider call per PR, made one at a time, so a pass over
+/// ~125 PRs took longer than the old 60s tick and the loop never rested: about
+/// 7,500 GitHub GraphQL calls an hour against a 5,000/hour per-user budget,
+/// which starved agents and user-facing PR actions sharing that budget.
+/// Stopgap until checks are tiered by workspace activity and batched (VAS-1351).
+/// Discovery keeps its own, faster tick (`poll_interval`).
+const OPEN_PR_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 /// Service to monitor PRs and update task status when they are merged
 pub struct PrMonitorService<C: ContainerService> {
     db: DBService,
@@ -109,11 +119,11 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
     async fn start(&self) {
         info!(
-            "Starting PR monitoring service with interval {:?}",
-            self.poll_interval
+            "Starting PR monitoring service: open PR checks every {:?}, discovery every {:?}",
+            OPEN_PR_CHECK_INTERVAL, self.poll_interval
         );
 
-        let mut interval = interval(self.poll_interval);
+        let mut interval = interval(OPEN_PR_CHECK_INTERVAL);
 
         loop {
             tokio::select! {
