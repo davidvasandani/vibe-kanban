@@ -371,12 +371,13 @@ impl CredentialSelection {
     }
 
     fn unavailable_message(&self) -> String {
+        const MARKER: &str = UNAVAILABLE_MARKER;
         let reason = match &self.kind {
             SelectionKind::Unavailable(reason) => reason.as_str(),
             _ => "",
         };
         format!(
-            "the {} org token is configured but unavailable ({SETTINGS_PATH}): {reason}",
+            "the {} {MARKER} ({SETTINGS_PATH}): {reason}",
             self.owner.as_deref().unwrap_or("GitHub")
         )
     }
@@ -435,6 +436,16 @@ pub fn looks_like_git_auth_failure(message: &str) -> bool {
 }
 
 /// Whether gh stderr reports an authentication or permission failure.
+/// Text every "configured token could not be read" error carries.
+const UNAVAILABLE_MARKER: &str = "org token is configured but unavailable";
+
+/// Whether `message` says a configured token could not be resolved locally
+/// (unreadable store, failed 1Password lookup, App token refresh), as opposed
+/// to GitHub rejecting a credential. The former may pass on its own.
+pub fn is_unavailable_credential_message(message: &str) -> bool {
+    message.contains(UNAVAILABLE_MARKER)
+}
+
 pub fn looks_like_gh_auth_failure(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [

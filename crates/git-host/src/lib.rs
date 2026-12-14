@@ -10,11 +10,12 @@ use async_trait::async_trait;
 use detection::detect_provider_from_url;
 use enum_dispatch::enum_dispatch;
 pub use types::{
-    CheckSource, ChecksOverall, CreatePrRequest, GitHostError, MergeGate, MergeMethod,
-    MergeOutcome, MergeRefusal, PrCheck, PrChecks, PrComment, PrCommentAuthor, PrDiscovery,
-    PrDiscoveryCandidate, PrReference, PrReviewComment, PrState, ProviderKind, PullRequestDetail,
-    ReviewCommentUser, SourceCoverage, SourceRead, SourceState, UnifiedPrComment, UpdatePrFields,
-    aggregate_checks, merge_gate, parse_pr_reference, same_repo,
+    BatchOutcome, CheckSource, ChecksOverall, CreatePrRequest, GitHostError, MergeGate,
+    MergeMethod, MergeOutcome, MergeRefusal, PrCheck, PrChecks, PrComment, PrCommentAuthor,
+    PrDiscovery, PrDiscoveryCandidate, PrReference, PrReviewComment, PrState, ProviderKind,
+    PullRequestDetail, RATE_FLOOR_PERCENT, RateLimit, ReviewCommentUser, SourceCoverage,
+    SourceRead, SourceState, UnifiedPrComment, UpdatePrFields, aggregate_checks,
+    is_rate_limit_message, merge_gate, parse_pr_reference, same_repo,
 };
 pub use utils::github_credentials::GitHubCredentials;
 
@@ -31,6 +32,24 @@ pub trait GitHostProvider: Send + Sync {
     ) -> Result<PullRequestDetail, GitHostError>;
 
     async fn get_pr_status(&self, pr_url: &str) -> Result<PullRequestDetail, GitHostError>;
+
+    /// Statuses of many PRs at once, keyed by the URLs as given. Providers
+    /// without a batch API look them up one by one, stopping at a rate limit.
+    async fn get_pr_statuses(&self, pr_urls: &[String]) -> BatchOutcome {
+        let mut outcome = BatchOutcome::default();
+        for url in pr_urls {
+            match self.get_pr_status(url).await {
+                Err(error @ GitHostError::RateLimited { .. }) => {
+                    outcome.rate_limited = Some(error);
+                    break;
+                }
+                result => {
+                    outcome.results.insert(url.clone(), result);
+                }
+            }
+        }
+        outcome
+    }
 
     async fn list_prs_for_branch(
         &self,

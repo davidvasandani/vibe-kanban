@@ -4,7 +4,10 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-use super::merge::{Merge, MergeStatus, PrMerge, PullRequestInfo};
+use super::{
+    execution_process::ExecutionProcessStatus,
+    merge::{Merge, MergeStatus, PrMerge, PullRequestInfo},
+};
 
 #[derive(Debug, Clone, FromRow)]
 pub struct PullRequest {
@@ -20,6 +23,20 @@ pub struct PullRequest {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub synced_at: Option<DateTime<Utc>>,
+}
+
+/// An open PR with its workspace's activity (see `get_open_with_activity`).
+/// The workspace fields are `None` for a PR whose workspace is gone.
+#[derive(Debug, Clone, FromRow)]
+pub struct OpenPullRequest {
+    pub id: String,
+    pub workspace_id: Option<Uuid>,
+    pub pr_url: String,
+    pub pr_number: i64,
+    pub workspace_archived: Option<bool>,
+    pub workspace_updated_at: Option<DateTime<Utc>>,
+    pub latest_status: Option<ExecutionProcessStatus>,
+    pub latest_completed_at: Option<DateTime<Utc>>,
 }
 
 /// A row due for the remote, with whether the remote must record its state
@@ -120,6 +137,52 @@ impl PullRequest {
                 synced_at AS "synced_at: DateTime<Utc>"
             FROM pull_requests
             WHERE pr_status = 'open'"#,
+        )
+        .fetch_all(pool)
+        .await
+    }
+
+    /// Open PRs with what the monitor needs to decide how often to check each:
+    /// whether its workspace is archived, when it was last touched and the state
+    /// of its latest coding-agent process. One query, no per-PR reads.
+    pub async fn get_open_with_activity(
+        pool: &SqlitePool,
+    ) -> Result<Vec<OpenPullRequest>, sqlx::Error> {
+        // Runtime query: the process status is decoded by its own `Type`.
+        sqlx::query_as::<_, OpenPullRequest>(
+            r#"SELECT
+                pr.id AS id,
+                pr.workspace_id AS workspace_id,
+                pr.pr_url AS pr_url,
+                pr.pr_number AS pr_number,
+                w.archived AS workspace_archived,
+                w.updated_at AS workspace_updated_at,
+                lp.status AS latest_status,
+                lp.completed_at AS latest_completed_at
+            FROM pull_requests pr
+            LEFT JOIN workspaces w ON w.id = pr.workspace_id
+            LEFT JOIN (
+                SELECT workspace_id, status, completed_at FROM (
+                    SELECT
+                        s.workspace_id AS workspace_id,
+                        ep.status AS status,
+                        ep.completed_at AS completed_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY s.workspace_id
+                            ORDER BY ep.created_at DESC
+                        ) AS rn
+                    FROM execution_processes ep
+                    JOIN sessions s ON ep.session_id = s.id
+                    WHERE ep.run_reason IN ('codingagent', 'setupscript', 'cleanupscript')
+                      AND ep.dropped = FALSE
+                      AND s.workspace_id IN (
+                          SELECT workspace_id FROM pull_requests
+                          WHERE pr_status = 'open' AND workspace_id IS NOT NULL
+                      )
+                )
+                WHERE rn = 1
+            ) lp ON lp.workspace_id = pr.workspace_id
+            WHERE pr.pr_status = 'open'"#,
         )
         .fetch_all(pool)
         .await
@@ -515,5 +578,108 @@ impl PullRequest {
 
     pub fn to_merge(&self) -> Merge {
         Merge::Pr(self.to_pr_merge())
+    }
+}
+
+#[cfg(test)]
+mod open_activity_tests {
+    use super::*;
+
+    async fn pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    async fn workspace(pool: &SqlitePool, archived: bool) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO workspaces (id, branch, archived) VALUES (?, 'b', ?)")
+            .bind(id)
+            .bind(archived)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn open_pr(pool: &SqlitePool, workspace: Option<Uuid>, n: i64, status: &str) {
+        sqlx::query(
+            "INSERT INTO pull_requests (id, workspace_id, pr_url, pr_number, pr_status, target_branch_name)
+             VALUES (?, ?, ?, ?, ?, 'main')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(workspace)
+        .bind(format!("https://github.com/o/r/pull/{n}"))
+        .bind(n)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn process(pool: &SqlitePool, workspace: Uuid, status: &str, created: &str) {
+        let session = Uuid::new_v4();
+        sqlx::query("INSERT INTO sessions (id, workspace_id) VALUES (?, ?)")
+            .bind(session)
+            .bind(workspace)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO execution_processes (id, session_id, run_reason, status, created_at, completed_at)
+             VALUES (?, ?, 'codingagent', ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(session)
+        .bind(status)
+        .bind(created)
+        .bind((status != "running").then_some("2026-12-01 10:00:00"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_prs_come_with_their_workspace_activity() {
+        let pool = pool().await;
+        let running = workspace(&pool, false).await;
+        process(&pool, running, "completed", "2026-12-01 09:00:00").await;
+        process(&pool, running, "running", "2026-12-02 09:00:00").await;
+        let finished = workspace(&pool, false).await;
+        process(&pool, finished, "completed", "2026-12-01 09:00:00").await;
+        let archived = workspace(&pool, true).await;
+        let quiet = workspace(&pool, false).await;
+        open_pr(&pool, Some(running), 1, "open").await;
+        open_pr(&pool, Some(finished), 2, "open").await;
+        open_pr(&pool, Some(archived), 3, "open").await;
+        open_pr(&pool, Some(quiet), 4, "open").await;
+        open_pr(&pool, None, 5, "open").await;
+        open_pr(&pool, Some(quiet), 6, "merged").await;
+
+        let rows = PullRequest::get_open_with_activity(&pool).await.unwrap();
+        assert_eq!(rows.len(), 5, "only open PRs");
+        let by_number = |n: i64| rows.iter().find(|r| r.pr_number == n).unwrap();
+
+        // The latest process decides, not an earlier finished one.
+        assert_eq!(
+            by_number(1).latest_status,
+            Some(ExecutionProcessStatus::Running)
+        );
+        assert_eq!(
+            by_number(2).latest_status,
+            Some(ExecutionProcessStatus::Completed)
+        );
+        assert!(by_number(2).latest_completed_at.is_some());
+        assert_eq!(by_number(3).workspace_archived, Some(true));
+        assert_eq!(by_number(4).workspace_archived, Some(false));
+        assert!(by_number(4).latest_status.is_none());
+        assert!(by_number(4).workspace_updated_at.is_some());
+        // A PR whose workspace is gone.
+        assert!(by_number(5).workspace_archived.is_none());
+        assert!(by_number(5).workspace_updated_at.is_none());
     }
 }

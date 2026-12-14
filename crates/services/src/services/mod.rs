@@ -33,6 +33,7 @@ pub mod pipeline_stage;
 pub mod pipelines;
 pub mod pr_discovery;
 pub mod pr_monitor;
+pub mod pr_poll;
 
 #[cfg(feature = "qa-mode")]
 pub mod qa_repos;
