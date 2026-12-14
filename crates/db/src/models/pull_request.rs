@@ -25,10 +25,12 @@ pub struct PullRequest {
     pub synced_at: Option<DateTime<Utc>>,
 }
 
-/// An open PR with its workspace's activity (see `get_open_with_activity`).
+/// A monitor candidate with workspace activity for open PRs.
 /// The workspace fields are `None` for a PR whose workspace is gone.
 #[derive(Debug, Clone, FromRow)]
-pub struct OpenPullRequest {
+pub struct MonitoredPullRequest {
+    pub closed: bool,
+    pub target_branch_name: String,
     pub id: String,
     pub workspace_id: Option<Uuid>,
     pub pr_url: String,
@@ -56,6 +58,7 @@ pub struct PendingPr {
     #[sqlx(flatten)]
     pub pr: PullRequest,
     pub skip_issue_sync: bool,
+    pub base_only: bool,
 }
 
 impl std::ops::Deref for PendingPr {
@@ -142,16 +145,19 @@ impl PullRequest {
         .await
     }
 
-    /// Open PRs with what the monitor needs to decide how often to check each:
+    /// Unmerged PRs with what the monitor needs to decide how often to check each:
     /// whether its workspace is archived, when it was last touched and the state
     /// of its latest coding-agent process. One query, no per-PR reads.
-    pub async fn get_open_with_activity(
+    pub async fn monitor_candidates(
         pool: &SqlitePool,
-    ) -> Result<Vec<OpenPullRequest>, sqlx::Error> {
+        include_closed: bool,
+    ) -> Result<Vec<MonitoredPullRequest>, sqlx::Error> {
         // Runtime query: the process status is decoded by its own `Type`.
-        sqlx::query_as::<_, OpenPullRequest>(
+        sqlx::query_as::<_, MonitoredPullRequest>(
             r#"SELECT
                 pr.id AS id,
+                pr.pr_status = 'closed' AS closed,
+                pr.target_branch_name,
                 pr.workspace_id AS workspace_id,
                 pr.pr_url AS pr_url,
                 pr.pr_number AS pr_number,
@@ -182,10 +188,29 @@ impl PullRequest {
                 )
                 WHERE rn = 1
             ) lp ON lp.workspace_id = pr.workspace_id
-            WHERE pr.pr_status = 'open'"#,
+            WHERE pr.pr_status = 'open' OR (? AND pr.pr_status = 'closed')"#,
         )
+        .bind(include_closed)
         .fetch_all(pool)
         .await
+    }
+
+    pub async fn update_base(pool: &SqlitePool, url: &str, base: &str) -> Result<(), sqlx::Error> {
+        // A base edit can combine with a pending status change. Suppress issue
+        // evaluation only when this edit (or an earlier edit) is all we owe.
+        sqlx::query(&format!(
+            "UPDATE pull_requests SET target_branch_name = ?, updated_at = {version},
+                 base_only_version = CASE WHEN synced_at >= updated_at OR base_only_version = updated_at
+                                          THEN {version} END
+             WHERE pr_url = ? AND target_branch_name <> ? AND pr_status <> 'merged'",
+            version = Self::NEXT_VERSION,
+        ))
+        .bind(base)
+        .bind(url)
+        .bind(base)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn update_status(
@@ -205,15 +230,18 @@ impl PullRequest {
         // `synced_at` is left alone: a row is pending while `synced_at < updated_at`,
         // and a NULL `synced_at` still means "never registered on the remote",
         // which the sync sweep needs to pick the workspace-scoped first upsert.
-        // Dynamic SQL, so no offline query cache entry.
+        // Discovery can merge a closed PR while a reopen lookup is in flight.
+        // Never roll back that terminal status or orphan its archive hold.
         sqlx::query(
-            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ? WHERE pr_url = ?",
+            "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?
+             WHERE pr_url = ? AND (pr_status <> 'merged' OR ? = 'merged')",
         )
         .bind(status_str)
         .bind(merged_at)
         .bind(merge_commit_sha)
         .bind(now)
         .bind(pr_url)
+        .bind(status_str)
         .execute(pool)
         .await?;
         Ok(())
@@ -436,6 +464,7 @@ impl PullRequest {
     pub async fn get_pending_sync(pool: &SqlitePool) -> Result<Vec<PendingPr>, sqlx::Error> {
         sqlx::query_as::<_, PendingPr>(
             "SELECT p.*,
+                 coalesce(p.base_only_version = p.updated_at, 0) AS base_only,
                  (EXISTS (SELECT 1 FROM pull_requests h
                       WHERE h.workspace_id = p.workspace_id AND h.archive_hold = 'open_sibling'
                         AND (p.pr_status <> 'merged' OR p.archive_hold IS NOT NULL
@@ -660,7 +689,23 @@ mod open_activity_tests {
         open_pr(&pool, None, 5, "open").await;
         open_pr(&pool, Some(quiet), 6, "merged").await;
 
-        let rows = PullRequest::get_open_with_activity(&pool).await.unwrap();
+        open_pr(&pool, None, 7, "closed").await;
+        let all = PullRequest::monitor_candidates(&pool, true).await.unwrap();
+        assert_eq!(all.len(), 6);
+        let closed = all.iter().find(|r| r.closed).unwrap();
+        assert_eq!(closed.pr_number, 7);
+        PullRequest::update_base(&pool, &closed.pr_url, "next")
+            .await
+            .unwrap();
+        assert_eq!(
+            PullRequest::find_by_url(&pool, &closed.pr_url)
+                .await
+                .unwrap()
+                .unwrap()
+                .target_branch_name,
+            "next"
+        );
+        let rows = PullRequest::monitor_candidates(&pool, false).await.unwrap();
         assert_eq!(rows.len(), 5, "only open PRs");
         let by_number = |n: i64| rows.iter().find(|r| r.pr_number == n).unwrap();
 

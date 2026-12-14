@@ -14,7 +14,7 @@ use db::{
     models::{
         merge::MergeStatus,
         pr_discovery::{self, EligibleRepo, RepoDiscovery, RepoLookup},
-        pull_request::{OpenPullRequest, PullRequest},
+        pull_request::{MonitoredPullRequest, PullRequest},
         workspace::{Workspace, WorkspaceError},
     },
 };
@@ -25,6 +25,7 @@ use sqlx::error::Error as SqlxError;
 use thiserror::Error;
 use tokio::{sync::Notify, time::interval};
 use tracing::{debug, error, info, warn};
+use utils::pr_webhook::{Feed, feed_path};
 
 use crate::services::{
     analytics::AnalyticsContext,
@@ -147,17 +148,38 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             self.poll_interval
         );
 
-        let mut interval = interval(self.poll_interval);
+        let mut poll = interval(self.poll_interval);
+        let mut watch = interval(Duration::from_secs(2));
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let path = feed_path();
+        let mut inbox = Inbox::default();
+        let mut pending = HashSet::new();
 
         loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    if let Err(e) = self.check_all_open_prs().await {
-                        error!("Error checking open PRs: {}", e);
-                    }
+            let check = tokio::select! {
+                _ = poll.tick() => Some(true),
+                _ = watch.tick(), if path.is_some() => Some(false),
+                _ = self.sync_notify.notified() => None,
+            };
+            if let Some(scheduled) = check {
+                let hints = if let Some(path) = &path {
+                    inbox.read(path).await
+                } else {
+                    HashSet::new()
+                };
+                if !scheduled && hints.is_empty() {
+                    continue;
                 }
-                _ = self.sync_notify.notified() => {
-                    debug!("PR sync triggered externally");
+                pending.extend(hints.iter().cloned());
+                let changed = self
+                    .check_prs(scheduled, &inbox.feed, &hints, &mut pending)
+                    .await
+                    .unwrap_or_else(|e| {
+                        error!("Error checking PRs: {e}");
+                        false
+                    });
+                if !scheduled && !changed {
+                    continue;
                 }
             }
             self.sync_pending_to_remote().await;
@@ -253,50 +275,69 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         }
     }
 
-    /// Check the open PRs that are due.
+    /// Check due PRs on a regular pass, or only the notified PRs between ticks.
     ///
     /// How often a PR is checked follows its workspace's activity (see
     /// `pr_poll`), so a pass asks about the few active PRs, not all of them.
     /// Due PRs are looked up in batches per owner, owners whose credential is
     /// known not to work are skipped, and nothing is asked while the allowance
     /// is below its floor. A rate-limit refusal ends the pass.
-    async fn check_all_open_prs(&self) -> Result<(), PrMonitorError> {
+    async fn check_prs(
+        &self,
+        scheduled: bool,
+        feed: &Feed,
+        hints: &HashSet<(String, i64)>,
+        pending: &mut HashSet<(String, i64)>,
+    ) -> Result<bool, PrMonitorError> {
         self.sync_budget_generation();
-        let open_prs = PullRequest::get_open_with_activity(&self.db.pool).await?;
-
-        if open_prs.is_empty() {
-            debug!("No open PRs to check");
-            return Ok(());
+        // A new delivery overrides a prior check. Pending retries keep the
+        // backoff stamp written by the failed pass.
+        if !hints.is_empty() {
+            self.pr_checked
+                .lock()
+                .unwrap()
+                .retain(|url, _| !pr_poll::github_pr(url).is_some_and(|key| hints.contains(&key)));
         }
-
+        let rows = PullRequest::monitor_candidates(
+            &self.db.pool,
+            !feed.repositories.is_empty() || !pending.is_empty(),
+        )
+        .await?;
+        // Retain only tracked hints. A skipped, failed or partial check stays
+        // pending for the minute tick, including closed PRs during an outage.
+        if !pending.is_empty() {
+            let tracked: HashSet<_> = rows
+                .iter()
+                .filter_map(|pr| pr_poll::github_pr(&pr.pr_url))
+                .collect();
+            pending.retain(|key| tracked.contains(key));
+        }
         let now_utc = Utc::now();
         let now = Instant::now();
-        let candidates: Vec<(String, PollTier)> = open_prs
-            .iter()
-            .map(|pr| (pr.pr_url.clone(), tier_of(pr, now_utc)))
-            .collect();
-        let tiers: HashMap<&str, PollTier> = candidates
-            .iter()
-            .map(|(url, tier)| (url.as_str(), *tier))
-            .collect();
-        let due_urls: HashSet<String> = {
-            let mut checked = self.pr_checked.lock().unwrap();
-            let open: HashSet<&String> = candidates.iter().map(|(url, _)| url).collect();
-            checked.retain(|url, _| open.contains(url));
-            pr_poll::due(&candidates, &checked, now, PollTier::status_interval)
-                .into_iter()
-                .collect()
-        };
+        let StatusPass {
+            tiers,
+            due_urls,
+            signaled,
+        } = status_pass(
+            &rows,
+            scheduled,
+            feed,
+            if scheduled { pending } else { hints },
+            &mut self.pr_checked.lock().unwrap(),
+            now_utc,
+            now,
+        );
         if due_urls.is_empty() {
-            debug!(open = open_prs.len(), "No open PRs due for a status check");
-            return Ok(());
+            debug!(tracked = tiers.len(), "No PRs due for a status check");
+            return Ok(false);
         }
 
+        let mut any_changed = false;
         let generation = github_credentials::generation();
         let mut skipped_auth = 0usize;
         // Due PRs grouped by owner (one credential, one budget), in order.
-        let mut groups: Vec<(String, Vec<&OpenPullRequest>)> = Vec::new();
-        for pr in open_prs.iter().filter(|pr| due_urls.contains(&pr.pr_url)) {
+        let mut groups: Vec<(String, Vec<&MonitoredPullRequest>)> = Vec::new();
+        for pr in rows.iter().filter(|pr| due_urls.contains(&pr.pr_url)) {
             if let Some((owner, repo)) = pr_poll::auth_keys(&pr.pr_url)
                 && (self.rejected.is_blocked(&owner, generation, now_utc)
                     || self.rejected.is_blocked(&repo, generation, now_utc))
@@ -352,7 +393,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                     Some(remaining_seen.map_or(rate.remaining, |r| r.min(rate.remaining)));
                 self.budget.observe(key, rate);
             }
-            let by_url: HashMap<&str, &OpenPullRequest> =
+            let by_url: HashMap<&str, &MonitoredPullRequest> =
                 prs.iter().map(|pr| (pr.pr_url.as_str(), *pr)).collect();
             for (url, result) in outcome.results {
                 let Some(pr) = by_url.get(url.as_str()) else {
@@ -367,8 +408,24 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 // reason that may pass, or a status that could not be written,
                 // is retried soon rather than after a whole tier interval.
                 let stamp = match result {
-                    Ok(status) => match self.apply_pr_status(pr, &status).await {
-                        Ok(()) => Some(now),
+                    Ok(status) => match apply_pr_status(&self.db.pool, pr, &status).await {
+                        Ok(changed) => {
+                            any_changed |= changed;
+                            if let Some(key) = pr_poll::github_pr(&url) {
+                                pending.remove(&key);
+                            }
+                            if changed
+                                && tiers.get(url.as_str()) == Some(&PollTier::Webhook)
+                                && !signaled.contains(&url)
+                            {
+                                warn!(
+                                    pr_number = pr.pr_number,
+                                    repository = ?pr_poll::github_pr(&url).map(|(repo,_)|repo),
+                                    "Safety poll discovered PR change without a webhook"
+                                );
+                            }
+                            Some(now)
+                        }
                         Err(e) => {
                             error!("Error checking PR #{}: {}", pr.pr_number, e);
                             pr_poll::retry_stamp(now, interval, FAILED_CHECK_RETRY)
@@ -407,23 +464,24 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         }
 
         info!(
-            open = open_prs.len(),
+            tracked = tiers.len(),
+            webhook = signaled.len(),
             due = due_urls.len(),
-            not_due = open_prs.len() - due_urls.len(),
+            not_due = tiers.len() - due_urls.len(),
             skipped_rejected = skipped_auth,
             skipped_budget,
             requested,
             remaining = remaining_seen,
             "PR status pass finished"
         );
-        Ok(())
+        Ok(any_changed)
     }
 
     /// Record or log a failed lookup. A rejected credential or missing access
     /// is remembered (and logged once) so the next passes skip it.
     fn note_pr_error(
         &self,
-        pr: &OpenPullRequest,
+        pr: &MonitoredPullRequest,
         error: GitHostError,
         generation: u64,
         now: chrono::DateTime<Utc>,
@@ -450,54 +508,6 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             error!("Error checking PR #{}: {}", pr.pr_number, error);
         }
         false
-    }
-
-    /// Apply a looked-up status to a PR still recorded as open.
-    async fn apply_pr_status(
-        &self,
-        pr: &OpenPullRequest,
-        status: &git_host::PullRequestDetail,
-    ) -> Result<(), PrMonitorError> {
-        debug!(
-            "PR #{} status: {:?} (was open)",
-            pr.pr_number, status.status
-        );
-
-        if matches!(&status.status, MergeStatus::Open) {
-            return Ok(());
-        }
-
-        let merged_at = if matches!(&status.status, MergeStatus::Merged) {
-            Some(status.merged_at.unwrap_or_else(Utc::now))
-        } else {
-            None
-        };
-
-        // A merge is recorded together with its archive hold, in one
-        // statement. The discovery worker decides it later; nothing here waits
-        // on a provider.
-        if let Some(merged_at) = merged_at {
-            PullRequest::record_merge(
-                &self.db.pool,
-                &pr.pr_url,
-                merged_at,
-                status.merge_commit_sha.clone(),
-            )
-            .await?;
-        } else {
-            PullRequest::update_status(
-                &self.db.pool,
-                &pr.pr_url,
-                &status.status,
-                None,
-                status.merge_commit_sha.clone(),
-            )
-            .await?;
-        }
-
-        info!("PR #{} status changed to {:?}", pr.pr_number, status.status);
-
-        Ok(())
     }
 
     /// Shared tail once a merge intent is durable: archive and report.
@@ -1014,7 +1024,151 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     }
 }
 
-fn tier_of(pr: &OpenPullRequest, now: chrono::DateTime<Utc>) -> PollTier {
+struct StatusPass {
+    tiers: HashMap<String, PollTier>,
+    due_urls: HashSet<String>,
+    signaled: HashSet<String>,
+}
+
+fn status_pass(
+    rows: &[MonitoredPullRequest],
+    scheduled: bool,
+    feed: &Feed,
+    hints: &HashSet<(String, i64)>,
+    checked: &mut HashMap<String, Instant>,
+    now_utc: chrono::DateTime<Utc>,
+    now: Instant,
+) -> StatusPass {
+    let mut signaled = HashSet::new();
+    let candidates: Vec<_> = rows
+        .iter()
+        .filter_map(|pr| {
+            let identity = pr_poll::github_pr(&pr.pr_url);
+            let notified = identity.as_ref().is_some_and(|key| hints.contains(key));
+            if notified {
+                signaled.insert(pr.pr_url.clone());
+            }
+            let covered = identity.is_some_and(|(repo, _)| feed.repositories.contains(&repo));
+            if pr.closed && !covered && !notified {
+                return None;
+            }
+            // A pending notification always uses the same retry-stamp interval
+            // even if the installation inventory vanishes or recovers. Fresh
+            // notifications already invalidated their last successful check.
+            let tier = if notified || (covered && feed.fresh(now_utc)) {
+                PollTier::Webhook
+            } else if pr.closed {
+                PollTier::Idle
+            } else {
+                let tier = tier_of(pr, now_utc);
+                // Even during an inventory outage keep the hourly safety bound.
+                if covered && tier == PollTier::Archived {
+                    PollTier::Idle
+                } else {
+                    tier
+                }
+            };
+            Some((pr.pr_url.clone(), tier))
+        })
+        .collect();
+
+    let due_urls: HashSet<String> = {
+        if scheduled {
+            // Only a scheduled pass includes every pending notification.
+            // An unrelated delivery must never prune another PR's retry stamp.
+            let tracked: HashSet<&String> = candidates.iter().map(|(url, _)| url).collect();
+            checked.retain(|url, _| tracked.contains(url));
+            pr_poll::due(&candidates, checked, now, PollTier::status_interval)
+                .into_iter()
+                .collect()
+        } else {
+            signaled.clone()
+        }
+    };
+
+    StatusPass {
+        tiers: candidates.into_iter().collect(),
+        due_urls,
+        signaled,
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    feed: Feed,
+    failed: bool,
+}
+
+impl Inbox {
+    async fn read(&mut self, path: &std::path::Path) -> HashSet<(String, i64)> {
+        let next = tokio::fs::read(path)
+            .await
+            .and_then(|bytes| Ok(serde_json::from_slice::<Feed>(&bytes)?));
+        let next = match next {
+            Ok(feed) => feed,
+            Err(error) => {
+                if !self.failed {
+                    warn!(%error, "PR webhook feed unavailable, using tiered polling");
+                }
+                self.failed = true;
+                self.feed.refreshed_at = None;
+                return HashSet::new();
+            }
+        };
+        self.failed = false;
+        let seen: HashSet<_> = self.feed.deliveries.iter().map(|(id, _)| *id).collect();
+        let hints = next
+            .deliveries
+            .iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .filter_map(|(_, url)| pr_poll::github_pr(url))
+            .collect();
+        self.feed = next;
+        hints
+    }
+}
+
+async fn apply_pr_status(
+    pool: &sqlx::SqlitePool,
+    pr: &MonitoredPullRequest,
+    status: &git_host::PullRequestDetail,
+) -> Result<bool, SqlxError> {
+    let base_changed = !status.base_branch.is_empty()
+        && pr.target_branch_name != status.base_branch
+        && pr_poll::is_github_com(&pr.pr_url);
+    if base_changed {
+        PullRequest::update_base(pool, &pr.pr_url, &status.base_branch).await?;
+    }
+    match status.status {
+        MergeStatus::Open if !pr.closed => return Ok(base_changed),
+        MergeStatus::Closed if pr.closed => return Ok(base_changed),
+        MergeStatus::Unknown => return Ok(base_changed),
+        MergeStatus::Merged => {
+            // Discovery decides the archive hold separately from this status pass.
+            PullRequest::record_merge(
+                pool,
+                &pr.pr_url,
+                status.merged_at.unwrap_or_else(Utc::now),
+                status.merge_commit_sha.clone(),
+            )
+            .await?;
+        }
+        _ => {
+            PullRequest::update_status(
+                pool,
+                &pr.pr_url,
+                &status.status,
+                None,
+                status.merge_commit_sha.clone(),
+            )
+            .await?;
+        }
+    }
+    info!("PR #{} status changed to {:?}", pr.pr_number, status.status);
+    Ok(true)
+}
+
+fn tier_of(pr: &MonitoredPullRequest, now: chrono::DateTime<Utc>) -> PollTier {
     // Other providers keep their per-tick behaviour; the policy protects
     // github.com's allowance.
     if !pr_poll::is_github_com(&pr.pr_url) {
@@ -1090,11 +1244,12 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
 
         let skip = pr.skip_issue_sync;
         let request = UpdatePullRequestApiRequest {
+            target_branch_name: Some(pr.target_branch_name.clone()),
             url: pr.pr_url.clone(),
-            status: Some(pr_api_status),
+            status: (!pr.base_only).then_some(pr_api_status),
             merged_at: pr.merged_at.map(Some),
             merge_commit_sha: pr.merge_commit_sha.clone().map(Some),
-            skip_issue_sync: skip,
+            skip_issue_sync: !pr.base_only && skip,
         };
 
         let upsert = |pr: &PullRequest, workspace_id: uuid::Uuid| UpsertPullRequestRequest {
@@ -1125,8 +1280,16 @@ async fn sync_pending_rows(pool: &sqlx::SqlitePool, client: &RemoteClient) {
             }
         } else {
             match client.update_pull_request(request).await {
+                Ok(updated) if updated.target_branch_name != pr.target_branch_name => {
+                    warn!(
+                        number = pr.pr_number,
+                        "Remote has not applied the PR base change"
+                    );
+                }
                 Ok(_) => settled = true,
-                Err(RemoteClientError::Http { status: 404, .. }) => {
+                Err(RemoteClientError::Http { status, .. })
+                    if (pr.base_only && status == 410) || (!pr.base_only && status == 404) =>
+                {
                     if let Some(workspace_id) = pr.workspace_id {
                         match remote_sync::try_sync_pr_to_remote(client, upsert(pr, workspace_id))
                             .await
@@ -1305,6 +1468,216 @@ mod sweep_tests {
             .await
             .unwrap();
         pr
+    }
+
+    #[tokio::test]
+    async fn webhook_targets_one_pr_and_the_hourly_pass_recovers_missed_changes() {
+        use std::{
+            collections::{HashMap, HashSet},
+            time::{Duration, Instant},
+        };
+
+        use super::{Feed, PollTier, status_pass};
+
+        let pool = pool().await;
+        let pr = row(&pool, Uuid::new_v4(), 1, MergeStatus::Open).await;
+        let closed = row(&pool, Uuid::new_v4(), 2, MergeStatus::Closed).await;
+        let rows = PullRequest::monitor_candidates(&pool, true).await.unwrap();
+        let now = Instant::now();
+        let utc = chrono::Utc::now();
+        let mut feed = Feed {
+            refreshed_at: Some(utc),
+            repositories: HashSet::from(["o/r".into()]),
+            ..Default::default()
+        };
+        let hints = HashSet::from([("o/r".into(), 2), ("o/r".into(), 999)]);
+        let mut checked = HashMap::new();
+        let pass = status_pass(&rows, false, &feed, &hints, &mut checked, utc, now);
+        assert_eq!(pass.due_urls, HashSet::from([closed.pr_url.clone()]));
+        assert_eq!(pass.tiers[&pr.pr_url], PollTier::Webhook);
+        checked.insert(pr.pr_url.clone(), now);
+        checked.insert(closed.pr_url.clone(), now);
+        let empty = HashSet::new();
+        assert!(
+            status_pass(
+                &rows,
+                true,
+                &feed,
+                &empty,
+                &mut checked,
+                utc,
+                now + Duration::from_secs(60)
+            )
+            .due_urls
+            .is_empty()
+        );
+        assert_eq!(
+            status_pass(
+                &rows,
+                true,
+                &feed,
+                &empty,
+                &mut checked,
+                utc,
+                now + Duration::from_secs(3600)
+            )
+            .due_urls
+            .len(),
+            2
+        );
+        feed.repositories.clear();
+        let pass = status_pass(&rows, true, &feed, &empty, &mut checked, utc, now);
+        assert!(!pass.tiers.contains_key(&closed.pr_url));
+        assert_ne!(pass.tiers[&pr.pr_url], PollTier::Webhook);
+        // A rate-limited reopen remains eligible on the next scheduled pass
+        // even without a fresh inventory or another notification.
+        let retry = status_pass(&rows, true, &feed, &hints, &mut checked, utc, now);
+        assert!(retry.due_urls.contains(&closed.pr_url));
+        let stamp =
+            super::pr_poll::retry_stamp(now, Duration::from_secs(3600), super::FAILED_CHECK_RETRY)
+                .unwrap();
+        checked.insert(closed.pr_url.clone(), stamp);
+        let other = HashSet::from([("o/r".into(), 1)]);
+        let triggered = status_pass(&rows, false, &feed, &other, &mut checked, utc, now);
+        assert_eq!(triggered.due_urls, HashSet::from([pr.pr_url.clone()]));
+        assert_eq!(checked.get(&closed.pr_url), Some(&stamp));
+        let retry = status_pass(
+            &rows,
+            true,
+            &feed,
+            &hints,
+            &mut checked,
+            utc,
+            now + Duration::from_secs(60),
+        );
+        assert!(!retry.due_urls.contains(&closed.pr_url));
+        feed.repositories.insert("o/r".into());
+        let recovered = status_pass(
+            &rows,
+            true,
+            &feed,
+            &hints,
+            &mut checked,
+            utc,
+            now + super::FAILED_CHECK_RETRY,
+        );
+        assert!(recovered.due_urls.contains(&closed.pr_url));
+    }
+
+    #[tokio::test]
+    async fn webhook_reopens_retargets_and_records_a_merge_with_its_hold() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let pr = row(&pool, ws, 7, MergeStatus::Closed).await;
+        let mut detail = git_host::PullRequestDetail {
+            number: 7,
+            url: pr.pr_url.clone(),
+            status: MergeStatus::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            title: String::new(),
+            base_branch: "next".into(),
+            head_branch: "head".into(),
+        };
+        let candidates = PullRequest::monitor_candidates(&pool, true).await.unwrap();
+        assert!(
+            super::apply_pr_status(&pool, &candidates[0], &detail)
+                .await
+                .unwrap()
+        );
+        let open = PullRequest::monitor_candidates(&pool, false).await.unwrap();
+        assert_eq!(open[0].target_branch_name, "next");
+        assert!(
+            !super::apply_pr_status(&pool, &open[0], &detail)
+                .await
+                .unwrap()
+        );
+        detail.status = MergeStatus::Merged;
+        detail.merge_commit_sha = Some("a".repeat(40));
+        super::apply_pr_status(&pool, &open[0], &detail)
+            .await
+            .unwrap();
+        // A stale response for the original closed row must not undo a merge
+        // already observed by the concurrent discovery worker.
+        detail.status = MergeStatus::Open;
+        super::apply_pr_status(&pool, &candidates[0], &detail)
+            .await
+            .unwrap();
+        assert!(
+            PullRequest::monitor_candidates(&pool, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let pending = PullRequest::get_pending_sync(&pool).await.unwrap();
+        assert!(pending[0].skip_issue_sync);
+        assert_eq!(pending[0].merge_commit_sha, detail.merge_commit_sha);
+    }
+
+    #[tokio::test]
+    async fn webhook_retarget_only_suppresses_its_own_issue_evaluation() {
+        let pool = pool().await;
+        let ws = Uuid::new_v4();
+        let pr = row(&pool, ws, 1, MergeStatus::Open).await;
+        PullRequest::mark_synced(&pool, &pr.id).await.unwrap();
+        PullRequest::update_base(&pool, &pr.pr_url, "next")
+            .await
+            .unwrap();
+        PullRequest::update_base(&pool, &pr.pr_url, "release")
+            .await
+            .unwrap();
+        assert!(PullRequest::get_pending_sync(&pool).await.unwrap()[0].base_only);
+        let (url, log) = fake_remote(|_, _| 200).await;
+        let (client, _dir) = client(&url);
+        sync_pending_rows(&pool, &client).await;
+        let first = log.lock().unwrap()[0].clone();
+        assert!(first.contains("release"));
+        assert!(!first.contains("status"));
+        assert!(first.contains("/pull_requests/base"));
+        // The fake remote still reports main. Do not acknowledge the edit.
+        assert_eq!(pending(&pool).await, 1);
+        let mut conn = pool.acquire().await.unwrap();
+        PullRequest::bump_version_for_workspace(&mut conn, ws)
+            .await
+            .unwrap();
+        drop(conn);
+        PullRequest::update_base(&pool, &pr.pr_url, "release2")
+            .await
+            .unwrap();
+        assert!(!PullRequest::get_pending_sync(&pool).await.unwrap()[0].base_only);
+        sync_pending_rows(&pool, &client).await;
+        assert!(log.lock().unwrap()[1].contains("status"));
+        assert_eq!(
+            pending(&pool).await,
+            1,
+            "combined status and retarget still pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_feed_deduplicates_and_expires_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed");
+        let mut feed = super::Feed {
+            refreshed_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        };
+        for url in [
+            "https://github.com/SweetGreen/R/pull/7",
+            "https://github.com/sweetgreen/r/pull/7",
+            "https://git.example/o/r/pull/7",
+        ] {
+            feed.record(Uuid::new_v4(), url.into());
+        }
+        std::fs::write(&path, serde_json::to_vec(&feed).unwrap()).unwrap();
+        let mut inbox = super::Inbox::default();
+        let hints = inbox.read(&path).await;
+        assert_eq!(hints.len(), 1);
+        assert!(hints.contains(&("sweetgreen/r".into(), 7)));
+        assert!(inbox.read(&path).await.is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert!(inbox.read(&path).await.is_empty());
+        assert!(!inbox.feed.fresh(chrono::Utc::now()));
     }
 
     /// A row the remote already knows (registered once), then changed again.

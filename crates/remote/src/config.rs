@@ -161,6 +161,10 @@ impl GitHubAppConfig {
         let webhook_secret = env::var("GITHUB_APP_WEBHOOK_SECRET")
             .map_err(|_| ConfigError::MissingVar("GITHUB_APP_WEBHOOK_SECRET"))?;
 
+        if webhook_secret.trim().is_empty() {
+            return Err(ConfigError::InvalidVar("GITHUB_APP_WEBHOOK_SECRET"));
+        }
+
         let app_slug =
             env::var("GITHUB_APP_SLUG").map_err(|_| ConfigError::MissingVar("GITHUB_APP_SLUG"))?;
 

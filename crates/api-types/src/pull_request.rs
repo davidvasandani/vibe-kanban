@@ -71,6 +71,8 @@ pub struct CreatePullRequestIssueRequest {
 /// Request to update a PR status on the remote server.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct UpdatePullRequestApiRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_branch_name: Option<String>,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<PullRequestStatus>,

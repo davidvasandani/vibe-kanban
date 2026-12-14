@@ -25,6 +25,7 @@ pub struct AppState {
     oauth_token_validator: Arc<OAuthTokenValidator>,
     r2: Option<R2Service>,
     blob_storage: Option<Arc<dyn BlobStorage>>,
+    monitor: Option<Arc<crate::github_app::monitor::Monitor>>,
     github_app: Option<Arc<GitHubAppService>>,
     billing: BillingService,
     analytics: Option<AnalyticsService>,
@@ -49,7 +50,13 @@ impl AppState {
         analytics: Option<AnalyticsService>,
         single_user_mode: bool,
     ) -> Self {
+        let monitor = utils::pr_webhook::feed_path().and_then(|path| {
+            github_app
+                .as_ref()
+                .map(|app| crate::github_app::monitor::Monitor::start(path, app.clone()))
+        });
         Self {
+            monitor,
             pool,
             config,
             jwt,
@@ -100,7 +107,14 @@ impl AppState {
     }
 
     pub fn github_app(&self) -> Option<&GitHubAppService> {
-        self.github_app.as_deref()
+        // Monitor credentials must never enter review or installation management.
+        self.github_app
+            .as_deref()
+            .filter(|_| self.monitor.is_none())
+    }
+
+    pub(crate) fn pr_monitor(&self) -> Option<&crate::github_app::monitor::Monitor> {
+        self.monitor.as_deref()
     }
 
     pub fn billing(&self) -> &BillingService {

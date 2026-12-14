@@ -157,6 +157,10 @@ pub fn router(state: AppState) -> Router {
         ServeDir::new(static_dir).fallback(ServeFile::new(format!("{static_dir}/index.html")));
 
     Router::<AppState>::new()
+        .route(
+            "/github/webhook",
+            axum::routing::post(github_app::monitor_webhook),
+        )
         .nest("/v1", v1_public)
         .nest("/v1", v1_protected)
         .fallback_service(spa)
