@@ -45,6 +45,15 @@ also broke user-facing PR actions (VAS-1351). The policy now lives in
 - The held-merge workspaces in discovery stay due every tick (correctness), but are still
   subject to the budget and the negative cache.
 
+## Review lessons
+
+Codex review needed four rounds. Recurring themes worth checking up front for any
+"poll less / back off" change: (1) a failure scoped too wide (one missing PR must not
+poison a repo; an unreadable local token is not a GitHub rejection); (2) state that
+suppresses work must have a release path (token change, expiry, "stay due" instead of
+"stamp as checked"); (3) a policy meant for one provider leaking onto others (Azure,
+Enterprise); (4) batch loops that must re-check the floor between chunks.
+
 ## Known limits (accepted, not fixed)
 
 - The budget is keyed by credential *owner* (or one shared `ambient` key). Two owners
