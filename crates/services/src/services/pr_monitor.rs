@@ -313,8 +313,15 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
         let (mut requested, mut skipped_budget) = (0usize, 0usize);
         let mut remaining_seen: Option<i64> = None;
-        for (position, (owner, prs)) in groups.iter().enumerate() {
+        let mut github_stopped = false;
+        for (owner, prs) in &groups {
             let urls: Vec<String> = prs.iter().map(|pr| pr.pr_url.clone()).collect();
+            // A GitHub refusal ends GitHub's part of the pass; other
+            // providers have allowances of their own and carry on.
+            if github_stopped && pr_poll::is_github_com(&urls[0]) {
+                skipped_budget += urls.len();
+                continue;
+            }
             let credentials = github_credentials::resolve_for_urls(
                 &self.db.pool,
                 urls.iter().map(String::as_str),
@@ -391,13 +398,11 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 self.budget.rate_limited(key, reset_at, now_utc);
                 warn!(
                     %message,
-                    "GitHub rate limit hit; ending the PR status pass until the allowance returns"
+                    "GitHub rate limit hit; ending the PR status pass for GitHub until the allowance returns"
                 );
-                skipped_budget += groups[position + 1..]
-                    .iter()
-                    .map(|(_, later)| later.len())
-                    .sum::<usize>();
-                break;
+                if pr_poll::is_github_com(&urls[0]) {
+                    github_stopped = true;
+                }
             }
         }
 

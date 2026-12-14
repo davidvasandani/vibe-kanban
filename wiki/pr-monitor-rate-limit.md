@@ -54,6 +54,11 @@ also broke user-facing PR actions (VAS-1351). The policy now lives in
   allowance) is stamped as checked, so after the token is fixed it waits up to its
   discovery tier interval (2h when idle) unless it has a held merge. Tracked-PR status
   checks recover at once (rejected PRs stay due; only the cache suppresses them).
+- Budget observations are published when a batch call returns, not between its chunks,
+  so a concurrent discovery refusal is not seen mid-batch (at most 2-3 chunks). Any
+  owner-token Settings write clears the whole budget (a replaced token is a fresh
+  allowance); the first response relearns it.
+- Pass logs count PRs answered, not provider requests.
 - Archived PRs of a workspace can lag up to 6h behind a human merge.
 
 ## Verify after a deploy
