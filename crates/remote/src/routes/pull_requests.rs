@@ -45,6 +45,7 @@ struct CreatePullRequestRequest {
 
 #[derive(Debug, Deserialize)]
 struct UpdatePullRequestRequest {
+    pub target_branch_name: Option<String>,
     pub url: String,
     pub status: Option<PullRequestStatus>,
     pub merged_at: Option<Option<DateTime<Utc>>>,
@@ -53,14 +54,37 @@ struct UpdatePullRequestRequest {
     pub skip_issue_sync: bool,
 }
 
+// Called after access checks, in the same transaction as the status update.
+async fn update_base(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    base: &str,
+) -> Result<(), ErrorResponse> {
+    sqlx::query("UPDATE pull_requests SET target_branch_name = $1 WHERE id = $2")
+        .bind(base)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, %id, "failed to update PR base");
+            ErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+    Ok(())
+}
+
 pub(super) fn router() -> Router<AppState> {
-    Router::new().route(
-        "/pull_requests",
-        get(list_pull_requests)
-            .post(create_pull_request)
-            .patch(update_pull_request)
-            .put(upsert_pull_request),
-    )
+    Router::new()
+        .route(
+            "/pull_requests/base",
+            axum::routing::patch(update_pull_request),
+        )
+        .route(
+            "/pull_requests",
+            get(list_pull_requests)
+                .post(create_pull_request)
+                .patch(update_pull_request)
+                .put(upsert_pull_request),
+        )
 }
 
 #[instrument(
@@ -193,9 +217,16 @@ async fn update_pull_request(
                 )
             })?;
 
+    let base_only = payload.status.is_none() && payload.target_branch_name.is_some();
     if pull_requests.is_empty() {
+        // A 404 on the base route can mean an older remote without the
+        // endpoint. Only a confirmed missing row should trigger registration.
         return Err(ErrorResponse::new(
-            StatusCode::NOT_FOUND,
+            if base_only {
+                StatusCode::GONE
+            } else {
+                StatusCode::NOT_FOUND
+            },
             "pull request not found",
         ));
     }
@@ -207,6 +238,11 @@ async fn update_pull_request(
 
     let mut last_pr = None;
     for pull_request in &pull_requests {
+        if let Some(base) = &payload.target_branch_name
+            && base != &pull_request.target_branch_name
+        {
+            update_base(&mut tx, pull_request.id, base).await?;
+        }
         let updated = PullRequestRepository::update(
             &mut *tx,
             pull_request.id,
@@ -241,7 +277,9 @@ async fn update_pull_request(
             })?;
     }
 
-    if !payload.skip_issue_sync {
+    // A base-only PATCH omits status. A same-status replay with a status
+    // supplied must still evaluate issues when a discovery hold is released.
+    if !payload.skip_issue_sync && !base_only {
         // Sync each affected issue once, in id order: the merge rule locks
         // the issue row, and a consistent order keeps concurrent updates of
         // PRs sharing issues from deadlocking.
@@ -336,6 +374,9 @@ async fn upsert_pull_request(
             })?;
 
     let pr = if let Some(existing) = existing_pr {
+        if payload.target_branch_name != existing.target_branch_name {
+            update_base(&mut tx, existing.id, &payload.target_branch_name).await?;
+        }
         PullRequestRepository::update(
             &mut *tx,
             existing.id,

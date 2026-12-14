@@ -1102,8 +1102,14 @@ impl RemoteClient {
         &self,
         request: UpdatePullRequestApiRequest,
     ) -> Result<PullRequest, RemoteClientError> {
-        let response: MutationResponse<PullRequest> =
-            self.patch_authed("/v1/pull_requests", &request).await?;
+        // Older remotes ignore a new field on the status route and would
+        // re-evaluate the issue. A distinct path fails safely during upgrades.
+        let path = if request.status.is_none() && request.target_branch_name.is_some() {
+            "/v1/pull_requests/base"
+        } else {
+            "/v1/pull_requests"
+        };
+        let response: MutationResponse<PullRequest> = self.patch_authed(path, &request).await?;
         Ok(response.data)
     }
 

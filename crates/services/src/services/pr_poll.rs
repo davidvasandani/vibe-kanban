@@ -68,6 +68,8 @@ pub enum PollTier {
     Recent,
     /// Quiet for more than 14 days, or a PR without a workspace.
     Idle,
+    /// Active GitHub App installation. Only affects tracked status checks.
+    Webhook,
     /// The workspace is archived.
     Archived,
 }
@@ -78,7 +80,7 @@ impl PollTier {
         match self {
             PollTier::Active => Duration::from_secs(60),
             PollTier::Recent => Duration::from_secs(10 * 60),
-            PollTier::Idle => Duration::from_secs(60 * 60),
+            PollTier::Idle | PollTier::Webhook => Duration::from_secs(60 * 60),
             PollTier::Archived => Duration::from_secs(6 * 60 * 60),
         }
     }
@@ -90,7 +92,9 @@ impl PollTier {
         match self {
             PollTier::Active => Duration::from_secs(5 * 60),
             PollTier::Recent => Duration::from_secs(30 * 60),
-            PollTier::Idle | PollTier::Archived => Duration::from_secs(2 * 60 * 60),
+            PollTier::Idle | PollTier::Webhook | PollTier::Archived => {
+                Duration::from_secs(2 * 60 * 60)
+            }
         }
     }
 }
@@ -337,6 +341,21 @@ pub fn is_github_com(url: &str) -> bool {
     utils::github_credentials::parse_github_repo(url).is_some()
 }
 
+/// Match by GitHub identity. Only the original stored URL ever reaches a provider.
+pub fn github_pr(url: &str) -> Option<(String, i64)> {
+    let PrReference::Url {
+        host,
+        owner,
+        repo,
+        number,
+    } = parse_pr_reference(url).ok()?
+    else {
+        return None;
+    };
+    host.eq_ignore_ascii_case("github.com")
+        .then(|| (format!("{owner}/{repo}").to_ascii_lowercase(), number))
+}
+
 /// Budget / negative-cache key for the owner of a github.com remote URL.
 pub fn remote_owner_key(remote_url: &str) -> Option<String> {
     let target = utils::github_credentials::parse_github_repo(remote_url)?;
@@ -397,6 +416,33 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn webhook_safety_pass_only_once_per_hour() {
+        let start = Instant::now();
+        let candidates = [("covered", PollTier::Webhook), ("active", PollTier::Active)];
+        let checked = HashMap::from([("covered", start), ("active", start)]);
+        for minute in 1..60 {
+            assert_eq!(
+                due(
+                    &candidates,
+                    &checked,
+                    start + Duration::from_secs(minute * 60),
+                    PollTier::status_interval
+                ),
+                ["active"]
+            );
+        }
+        assert_eq!(
+            due(
+                &candidates,
+                &checked,
+                start + Duration::from_secs(3600),
+                PollTier::status_interval
+            ),
+            ["covered", "active"]
+        );
+    }
 
     fn at(h: i64) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap() + ChronoDuration::hours(h)

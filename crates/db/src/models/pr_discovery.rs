@@ -291,7 +291,8 @@ async fn refresh_closed(
     let merged_at =
         matches!(pr.status, MergeStatus::Merged).then(|| pr.merged_at.unwrap_or_else(Utc::now));
     let result = sqlx::query(
-        "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?, archive_hold = ?
+        "UPDATE pull_requests SET pr_status = ?, merged_at = ?, merge_commit_sha = ?, updated_at = ?, archive_hold = ?,
+             target_branch_name = coalesce(nullif(?, ''), target_branch_name)
          WHERE pr_url = ? AND workspace_id = ? AND repo_id = ? AND pr_status = 'closed'",
     )
     .bind(status_str(&pr.status))
@@ -299,6 +300,7 @@ async fn refresh_closed(
     .bind(&pr.merge_commit_sha)
     .bind(Utc::now())
     .bind(initial_hold(&pr.status))
+    .bind(&pr.base_branch)
     .bind(&pr.url)
     .bind(workspace_id)
     .bind(repo_id)
@@ -712,7 +714,9 @@ mod tests {
         apply(&pool, ws, &[attach(repos[0], pr(11, MergeStatus::Closed))])
             .await
             .unwrap();
-        let items = [tracked(repos[0], pr(11, MergeStatus::Merged))];
+        let mut merged = pr(11, MergeStatus::Merged);
+        merged.base_branch = "release".into();
+        let items = [tracked(repos[0], merged)];
         let first = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(first.refreshed, 1);
         assert_eq!(first.merge_intents.len(), 1);
@@ -722,6 +726,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(row.merged_at.is_some());
+        assert_eq!(row.target_branch_name, "release");
         let second = apply(&pool, ws, &items).await.unwrap();
         assert_eq!(second.refreshed, 0);
         assert!(second.merge_intents.is_empty());

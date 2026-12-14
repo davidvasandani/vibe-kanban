@@ -243,6 +243,7 @@ pub async fn try_sync_pr_to_remote(
     // rules for every issue linked to the PR (manual links included).
     let follow_up = (request.status != api_types::PullRequestStatus::Open).then(|| {
         api_types::UpdatePullRequestApiRequest {
+            target_branch_name: Some(request.target_branch_name.clone()),
             url: request.url.clone(),
             status: Some(request.status),
             merged_at: request.merged_at.map(Some),
@@ -250,9 +251,11 @@ pub async fn try_sync_pr_to_remote(
             skip_issue_sync: request.skip_issue_sync,
         }
     });
+    let base = request.target_branch_name.clone();
     let outcome = upsert_pr_on_remote(client, request).await;
     match (outcome, follow_up) {
         (SyncOutcome::Synced, Some(update)) => match client.update_pull_request(update).await {
+            Ok(pr) if pr.target_branch_name != base => SyncOutcome::Retry,
             Ok(_) | Err(RemoteClientError::Http { status: 404, .. }) => SyncOutcome::Synced,
             Err(RemoteClientError::Auth) => SyncOutcome::AuthRequired,
             Err(e) => {

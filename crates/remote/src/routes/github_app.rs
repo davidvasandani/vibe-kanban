@@ -604,8 +604,18 @@ async fn handle_callback(
     Redirect::temporary(&url).into_response()
 }
 
-/// POST /v1/github/webhook
-/// Handles webhook events from GitHub
+/// POST /github/webhook for the monitor-only App.
+pub(super) async fn monitor_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(monitor) = state.pr_monitor() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    monitor.receive(&headers, &body).await
+}
+
 async fn handle_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -153,6 +153,37 @@ impl GitHubAppService {
         Ok(token_response.token)
     }
 
+    /// Monitor coverage is independent of review setup and its VK organization callback.
+    pub(super) async fn covered_repositories(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, GitHubAppError> {
+        let mut repositories = std::collections::HashSet::new();
+        for page in 1u32.. {
+            let installations: Vec<super::monitor::Installation> = self
+                .client
+                .get(format!("{GITHUB_API_BASE}/app/installations"))
+                .bearer_auth(self.jwt_generator.generate()?)
+                .query(&[("per_page", 100), ("page", page)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            for installation in installations
+                .iter()
+                .filter(|i| i.allowed_owner() && i.covers_prs())
+            {
+                for repo in self.list_installation_repos(installation.id).await? {
+                    repositories.insert(repo.full_name.to_ascii_lowercase());
+                }
+            }
+            if installations.len() < 100 {
+                break;
+            }
+        }
+        Ok(repositories)
+    }
+
     /// Get details about a specific installation
     pub async fn get_installation(
         &self,
