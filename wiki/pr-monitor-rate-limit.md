@@ -45,6 +45,17 @@ also broke user-facing PR actions (VAS-1351). The policy now lives in
 - The held-merge workspaces in discovery stay due every tick (correctness), but are still
   subject to the budget and the negative cache.
 
+## Known limits (accepted, not fixed)
+
+- The budget is keyed by credential *owner* (or one shared `ambient` key). Two owners
+  configured with the **same** PAT count separately; fine-grained PATs are per-owner, so
+  this needs a deliberate duplicate configuration.
+- A workspace whose only repo was skipped by policy (rejected credential, spent
+  allowance) is stamped as checked, so after the token is fixed it waits up to its
+  discovery tier interval (2h when idle) unless it has a held merge. Tracked-PR status
+  checks recover at once (rejected PRs stay due; only the cache suppresses them).
+- Archived PRs of a workspace can lag up to 6h behind a human merge.
+
 ## Verify after a deploy
 
 `journalctl -u vibe-kanban-dev | grep -ci "rate limit"` should stay ~0 over hours; the

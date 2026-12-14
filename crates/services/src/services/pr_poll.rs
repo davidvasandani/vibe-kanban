@@ -197,10 +197,22 @@ impl RateBudget {
     pub fn rate_limited(&self, key: &str, reset_at: Option<DateTime<Utc>>, now: DateTime<Utc>) {
         let mut states = self.states.lock().unwrap();
         let state = states.entry(key.to_owned()).or_default();
-        // The refusal rarely says when; the last response did.
+        // The refusal rarely says when. The last response's reset is the
+        // answer only if that response showed the allowance nearly spent; a
+        // refusal with plenty left is a secondary limit, which that reset
+        // says nothing about.
+        let spent = match (state.remaining, state.limit) {
+            (Some(remaining), Some(limit)) => RateLimit {
+                limit,
+                remaining,
+                reset_at: state.reset_at,
+            }
+            .below_floor(),
+            _ => false,
+        };
         let until = reset_at
             .filter(|at| *at > now)
-            .or(state.reset_at.filter(|at| *at > now))
+            .or(state.reset_at.filter(|at| spent && *at > now))
             .unwrap_or(now + DEFAULT_BACKOFF);
         state.backoff_until = Some(state.backoff_until.map_or(until, |old| old.max(until)));
     }
@@ -601,6 +613,14 @@ mod tests {
         known.observe("k", rate(10, at(1)));
         known.rate_limited("k", None, at(0));
         assert_eq!(known.admit("k", at(0)), Admit::Wait(at(1)));
+        // A refusal with plenty left is a secondary limit: the five-minute default.
+        let secondary = RateBudget::default();
+        secondary.observe("k", rate(4000, at(1)));
+        secondary.rate_limited("k", None, at(0));
+        assert_eq!(
+            secondary.admit("k", at(0)),
+            Admit::Wait(at(0) + DEFAULT_BACKOFF)
+        );
 
         budget.rate_limited("u", None, at(0));
         assert_eq!(

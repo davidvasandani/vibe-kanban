@@ -309,8 +309,14 @@ impl GhCli {
                 // The whole chunk failed for one reason (bad credential, no
                 // access, transport): each of its PRs carries it.
                 Err(error) => {
+                    // A rejected credential fails every later chunk the same
+                    // way; leave those PRs due instead of asking again.
+                    let rejected = matches!(error, GitHostError::AuthFailed(_));
                     for item in items {
                         outcome.results.insert(item.url, Err(error.clone()));
+                    }
+                    if rejected {
+                        break;
                     }
                 }
             }
