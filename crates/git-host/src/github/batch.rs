@@ -157,8 +157,12 @@ pub(super) fn parse_response(raw: &str, items: &[BatchItem]) -> Result<ParsedBat
         let pr = alias
             .and_then(|repo| repo.get("pullRequest"))
             .filter(|pr| pr.is_object());
-        let result = match pr {
-            Some(pr) => serde_json::from_value::<GhPrResponse>(pr.clone())
+        // An error on this alias outranks whatever data came with it: a PR
+        // object with a field-level error may be missing the merge commit, and
+        // recording that would close the PR's polling for good.
+        let result = match (by_alias.get(&i), pr) {
+            (Some(error), _) => Err(missing(item, Some(error))),
+            (None, Some(pr)) => serde_json::from_value::<GhPrResponse>(pr.clone())
                 .map(GhCli::pr_response_to_detail)
                 .map_err(|err| {
                     GitHostError::UnexpectedOutput(format!(
@@ -166,7 +170,7 @@ pub(super) fn parse_response(raw: &str, items: &[BatchItem]) -> Result<ParsedBat
                         item.owner, item.repo, item.number
                     ))
                 }),
-            None => Err(missing(item, by_alias.get(&i).copied())),
+            (None, None) => Err(missing(item, None)),
         };
         results.push((item.url.clone(), result));
     }
@@ -184,7 +188,9 @@ fn missing(item: &BatchItem, error: Option<&RawError>) -> GitHostError {
             let message = format!("{what}: {}", error.message);
             // `path: ["p0", "pullRequest"]`: the repository resolved and only
             // this PR number is unknown.
-            if error.path.iter().any(|p| p.as_str() == Some("pullRequest")) {
+            if error.r#type.as_deref() == Some("NOT_FOUND")
+                && error.path.iter().any(|p| p.as_str() == Some("pullRequest"))
+            {
                 return GitHostError::PullRequest(message);
             }
             match error.r#type.as_deref() {
@@ -222,7 +228,14 @@ pub(super) fn plan(pr_urls: &[String]) -> Plan {
                 repo,
                 number,
             }) => {
-                let key = (host.to_ascii_lowercase(), owner.to_ascii_lowercase());
+                // `www.github.com` is github.com: same credential, same API.
+                let host = host.to_ascii_lowercase();
+                let host = if host == "www.github.com" {
+                    "github.com".to_owned()
+                } else {
+                    host
+                };
+                let key = (host, owner.to_ascii_lowercase());
                 let item = BatchItem {
                     url: url.clone(),
                     owner,
@@ -438,6 +451,42 @@ mod tests {
             parsed.results[0].1,
             Err(GitHostError::PullRequest(_))
         ));
+    }
+
+    #[test]
+    fn a_pr_with_a_field_error_is_not_trusted() {
+        let items = [item("a", "b", 3)];
+        let raw = format!(
+            "{{\"data\":{{\"p0\":{{\"pullRequest\":{}}},{RL}}},\"errors\":[{{\"type\":\"SERVICE_UNAVAILABLE\",\"path\":[\"p0\",\"pullRequest\",\"mergeCommit\"],\"message\":\"timeout\"}}]}}",
+            pr(3, "MERGED", None)
+        );
+        let parsed = parse_response(&raw, &items).unwrap();
+        assert!(
+            parsed.results[0].1.is_err(),
+            "a merge without its commit is not recorded"
+        );
+    }
+
+    #[test]
+    fn forbidden_on_the_pull_request_field_stays_a_permission_error() {
+        let items = [item("a", "b", 3)];
+        let raw = "{\"data\":{\"p0\":{\"pullRequest\":null}},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"p0\",\"pullRequest\"],\"message\":\"Resource not accessible\"}]}";
+        let parsed = parse_response(raw, &items).unwrap();
+        assert!(matches!(
+            parsed.results[0].1,
+            Err(GitHostError::InsufficientPermissions(_))
+        ));
+    }
+
+    #[test]
+    fn www_github_com_plans_as_github_com() {
+        let plan = plan(&[
+            "https://www.github.com/acme/r/pull/1".to_string(),
+            "https://github.com/acme/r/pull/2".to_string(),
+        ]);
+        assert_eq!(plan.chunks.len(), 1);
+        assert_eq!(plan.chunks[0].0, "github.com");
+        assert_eq!(plan.chunks[0].2.len(), 2);
     }
 
     #[test]

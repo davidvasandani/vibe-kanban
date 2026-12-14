@@ -340,6 +340,18 @@ pub fn budget_key(pr_url: &str) -> String {
         .unwrap_or_else(|| format!("other/{pr_url}"))
 }
 
+/// Whether the failure comes from GitHub refusing the credential or access (as
+/// opposed to a token that could not be read locally, which may pass).
+pub fn is_permanent_auth_failure(error: &GitHostError) -> bool {
+    match error {
+        GitHostError::AuthFailed(message) => {
+            !utils::github_credentials::is_unavailable_credential_message(message)
+        }
+        GitHostError::InsufficientPermissions(_) | GitHostError::RepoNotFoundOrNoAccess(_) => true,
+        _ => false,
+    }
+}
+
 /// The key to cache a failure under, if it is a permanent auth failure: a
 /// rejected credential is the owner's; no access / not found is the
 /// repository's (a deleted repo must not block its owner's others).

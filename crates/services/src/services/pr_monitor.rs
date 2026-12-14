@@ -902,11 +902,9 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 }
                 RepoLookup::Unknown
             }
-            Err(PrMonitorError::GitHostError(
-                e @ (GitHostError::AuthFailed(_)
-                | GitHostError::InsufficientPermissions(_)
-                | GitHostError::RepoNotFoundOrNoAccess(_)),
-            )) if owner_key.is_some() => {
+            Err(PrMonitorError::GitHostError(e))
+                if owner_key.is_some() && pr_poll::is_permanent_auth_failure(&e) =>
+            {
                 let key = if matches!(e, GitHostError::AuthFailed(_)) {
                     owner_key
                 } else {
