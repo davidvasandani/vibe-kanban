@@ -294,25 +294,28 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             }
         }
 
-        let all_keys: Vec<String> = groups.iter().map(|(key, _)| key.clone()).collect();
         let (mut requested, mut skipped_budget, mut answered) = (0usize, 0usize, 0usize);
         let mut remaining_seen: Option<i64> = None;
-        for (key, prs) in &groups {
-            if let Admit::Wait(until) = self.budget.admit(key, now_utc) {
-                debug!(%key, %until, "GitHub allowance low; not checking PRs");
-                skipped_budget += prs.len();
-                continue;
-            }
+        for (owner, prs) in &groups {
             let urls: Vec<String> = prs.iter().map(|pr| pr.pr_url.clone()).collect();
             let credentials = github_credentials::resolve_for_urls(
                 &self.db.pool,
                 urls.iter().map(String::as_str),
             )
             .await;
+            // The allowance belongs to the credential, not the owner: owners
+            // without their own token all spend the server login's.
+            let key = pr_poll::credential_key(&credentials, &urls[0]);
+            let key = &key;
+            if let Admit::Wait(until) = self.budget.admit(key, now_utc) {
+                debug!(%key, %owner, %until, "GitHub allowance low; not checking PRs");
+                skipped_budget += prs.len();
+                continue;
+            }
             let git_host = match GitHostService::from_url_with_credentials(&urls[0], credentials) {
                 Ok(host) => host,
                 Err(e) => {
-                    warn!(%key, "Cannot check PRs: {e}");
+                    warn!(%owner, "Cannot check PRs: {e}");
                     continue;
                 }
             };
@@ -366,11 +369,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 }
             }
             if let Some(GitHostError::RateLimited { reset_at, message }) = outcome.rate_limited {
-                // The allowance may be shared by several owners (the server's
-                // own login), so every owner of this pass backs off with it.
-                for key in &all_keys {
-                    self.budget.rate_limited(key, reset_at, now_utc);
-                }
+                self.budget.rate_limited(key, reset_at, now_utc);
                 warn!(
                     %message,
                     "GitHub rate limit hit; ending the PR status pass until the allowance returns"
@@ -855,15 +854,24 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             .into_iter()
             .flatten()
             .any(|key| self.rejected.is_blocked(key, generation, now));
-        let waiting = owner_key
-            .as_deref()
-            .is_some_and(|key| matches!(self.budget.admit(key, now), Admit::Wait(_)));
-        if rejected || waiting {
+        if rejected {
+            return RepoLookup::Unknown;
+        }
+        // Credentials follow the repository's owners, resolved per request; the
+        // allowance is the credential's (see `pr_poll::credential_key`).
+        let credentials = github_credentials::resolve_for_repo(
+            &self.db.pool,
+            git,
+            std::path::Path::new(&repo.repo_path),
+        )
+        .await;
+        let budget_key = pr_poll::credential_key(&credentials, &target.lookup_url);
+        if matches!(self.budget.admit(&budget_key, now), Admit::Wait(_)) {
             return RepoLookup::Unknown;
         }
         let lookup = tokio::time::timeout(
             DISCOVERY_LOOKUP_TIMEOUT,
-            self.lookup_repo(git, repo, target, may_attach),
+            self.lookup_repo(repo, target, credentials, may_attach),
         )
         .await
         .unwrap_or_else(|_| {
@@ -877,9 +885,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
                 RepoLookup::Unsupported
             }
             Err(PrMonitorError::GitHostError(GitHostError::RateLimited { reset_at, message })) => {
-                if let Some(key) = &owner_key {
-                    self.budget.rate_limited(key, reset_at, now);
-                }
+                self.budget.rate_limited(&budget_key, reset_at, now);
                 if !self.discovery_stopped.swap(true, Ordering::SeqCst) {
                     warn!(%message, "GitHub rate limit hit; ending PR discovery for this tick");
                 }
@@ -921,14 +927,12 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
 
     async fn lookup_repo(
         &self,
-        git: &git::GitService,
         repo: &EligibleRepo,
         target: &ResolvedTarget,
+        credentials: git_host::GitHubCredentials,
         may_attach: bool,
     ) -> Result<RepoLookup, PrMonitorError> {
         let repo_path = std::path::Path::new(&repo.repo_path);
-        // Credentials follow the repository's owners, resolved per request.
-        let credentials = github_credentials::resolve_for_repo(&self.db.pool, git, repo_path).await;
         let git_host = GitHostService::from_url_with_credentials(&target.lookup_url, credentials)?;
         let discovery = git_host
             .discover_prs_for_branch(repo_path, &target.lookup_url, &repo.workspace_branch)

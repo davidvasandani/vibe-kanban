@@ -156,7 +156,10 @@ impl From<GhCliError> for GitHostError {
                     || lower.contains("resource not accessible")
                 {
                     GitHostError::InsufficientPermissions(msg.clone())
-                } else if lower.contains("404") || lower.contains("not found") {
+                } else if lower.contains("404")
+                    || lower.contains("not found")
+                    || lower.contains("could not resolve to a repository")
+                {
                     GitHostError::RepoNotFoundOrNoAccess(msg.clone())
                 } else if lower.contains("not a git repository") {
                     GitHostError::NotAGitRepository(msg.clone())

@@ -182,6 +182,11 @@ fn missing(item: &BatchItem, error: Option<&RawError>) -> GitHostError {
         Some(error) => {
             let lower = error.message.to_ascii_lowercase();
             let message = format!("{what}: {}", error.message);
+            // `path: ["p0", "pullRequest"]`: the repository resolved and only
+            // this PR number is unknown.
+            if error.path.iter().any(|p| p.as_str() == Some("pullRequest")) {
+                return GitHostError::PullRequest(message);
+            }
             match error.r#type.as_deref() {
                 Some("FORBIDDEN") => GitHostError::InsufficientPermissions(message),
                 Some("NOT_FOUND") => GitHostError::RepoNotFoundOrNoAccess(message),
@@ -271,6 +276,11 @@ impl GhCli {
                 Ok(parsed) => {
                     outcome.rate_limit = tighter(outcome.rate_limit, parsed.rate_limit);
                     outcome.results.extend(parsed.results);
+                    // Do not spend the rest of a large pass below the floor:
+                    // the PRs not yet asked stay due for after the reset.
+                    if parsed.rate_limit.is_some_and(|rate| rate.below_floor()) {
+                        break;
+                    }
                 }
                 Err(error @ GitHostError::RateLimited { .. }) => {
                     outcome.rate_limited = Some(error);
@@ -420,6 +430,17 @@ mod tests {
     }
 
     #[test]
+    fn a_not_found_on_the_pull_request_path_is_not_a_repository_failure() {
+        let items = [item("a", "b", 999)];
+        let raw = "{\"data\":{\"p0\":{\"pullRequest\":null}},\"errors\":[{\"type\":\"NOT_FOUND\",\"path\":[\"p0\",\"pullRequest\"],\"message\":\"Could not resolve to a PullRequest with the number of 999.\"}]}";
+        let parsed = parse_response(raw, &items).unwrap();
+        assert!(matches!(
+            parsed.results[0].1,
+            Err(GitHostError::PullRequest(_))
+        ));
+    }
+
+    #[test]
     fn forbidden_is_a_permission_error() {
         let items = [item("a", "b", 1)];
         let raw = "{\"data\":{\"p0\":null},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"p0\"],\"message\":\"Resource not accessible by personal access token\"}]}";
@@ -473,6 +494,17 @@ mod tests {
             ]
         );
         assert_eq!(plan.invalid.len(), 1);
+    }
+
+    #[test]
+    fn floor_is_a_fifth_of_the_limit() {
+        let rate = |remaining| RateLimit {
+            limit: 5000,
+            remaining,
+            reset_at: None,
+        };
+        assert!(!rate(1000).below_floor());
+        assert!(rate(999).below_floor());
     }
 
     #[test]

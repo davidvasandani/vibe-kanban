@@ -13,9 +13,9 @@ pub use types::{
     BatchOutcome, CheckSource, ChecksOverall, CreatePrRequest, GitHostError, MergeGate,
     MergeMethod, MergeOutcome, MergeRefusal, PrCheck, PrChecks, PrComment, PrCommentAuthor,
     PrDiscovery, PrDiscoveryCandidate, PrReference, PrReviewComment, PrState, ProviderKind,
-    PullRequestDetail, RateLimit, ReviewCommentUser, SourceCoverage, SourceRead, SourceState,
-    UnifiedPrComment, UpdatePrFields, aggregate_checks, is_rate_limit_message, merge_gate,
-    parse_pr_reference, same_repo,
+    PullRequestDetail, RATE_FLOOR_PERCENT, RateLimit, ReviewCommentUser, SourceCoverage,
+    SourceRead, SourceState, UnifiedPrComment, UpdatePrFields, aggregate_checks,
+    is_rate_limit_message, merge_gate, parse_pr_reference, same_repo,
 };
 pub use utils::github_credentials::GitHubCredentials;
 

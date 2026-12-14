@@ -86,12 +86,23 @@ pub fn is_rate_limit_message(message: &str) -> bool {
     lower.contains("rate limit") || lower.contains("abuse detection")
 }
 
+/// Below this share of the allowance (percent) background polling stops, so
+/// user-facing PR actions and agents keep the rest.
+pub const RATE_FLOOR_PERCENT: i64 = 20;
+
 /// Remaining GitHub allowance, read from a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimit {
     pub limit: i64,
     pub remaining: i64,
     pub reset_at: Option<DateTime<Utc>>,
+}
+
+impl RateLimit {
+    /// Whether less than [`RATE_FLOOR_PERCENT`] of the allowance is left.
+    pub fn below_floor(&self) -> bool {
+        self.remaining * 100 < self.limit.max(1) * RATE_FLOOR_PERCENT
+    }
 }
 
 /// The answers to one batched status lookup. `results` holds an entry for every

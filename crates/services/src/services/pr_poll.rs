@@ -17,7 +17,7 @@ use std::{
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use db::models::execution_process::{ExecutionProcessStatus, LatestProcessInfo};
-use git_host::{GitHostError, PrReference, RateLimit, parse_pr_reference};
+use git_host::{GitHostError, GitHubCredentials, PrReference, RateLimit, parse_pr_reference};
 
 /// Activity within this window keeps a workspace's PR on the fast cadence.
 pub const ACTIVE_WINDOW: ChronoDuration = ChronoDuration::hours(48);
@@ -155,7 +155,7 @@ pub fn retry_stamp(now: Instant, interval: Duration, delay: Duration) -> Option<
 
 /// Below this share of the limit the monitor stops asking, so user-facing PR
 /// actions and agents keep the rest.
-pub const BUDGET_FLOOR_PERCENT: i64 = 20;
+pub const BUDGET_FLOOR_PERCENT: i64 = git_host::RATE_FLOOR_PERCENT;
 /// Back-off when GitHub refuses a call without saying when it resets.
 pub const DEFAULT_BACKOFF: ChronoDuration = ChronoDuration::minutes(5);
 /// Limit assumed when a response did not report one.
@@ -222,8 +222,12 @@ impl RateBudget {
             return Admit::Go;
         }
         if let (Some(remaining), Some(reset)) = (state.remaining, state.reset_at) {
-            let limit = state.limit.unwrap_or(DEFAULT_LIMIT).max(1);
-            if remaining * 100 < limit * BUDGET_FLOOR_PERCENT {
+            let known = RateLimit {
+                limit: state.limit.unwrap_or(DEFAULT_LIMIT),
+                remaining,
+                reset_at: Some(reset),
+            };
+            if known.below_floor() {
                 return Admit::Wait(reset);
             }
         }
@@ -292,6 +296,18 @@ pub fn auth_keys(pr_url: &str) -> Option<(String, String)> {
             Some((owner_key, repo_key))
         }
         _ => None,
+    }
+}
+
+/// The allowance a call spends, by the credential that will make it: an owner
+/// with its own org token or App installation has its own; every other owner
+/// shares the server's ambient login, so they share one budget.
+pub fn credential_key(credentials: &GitHubCredentials, url: &str) -> String {
+    match utils::github_credentials::parse_github_repo(url) {
+        Some(target) if credentials.select_owner(Some(&target.owner)).is_org_token() => {
+            format!("github.com/{}", target.owner).to_ascii_lowercase()
+        }
+        _ => "ambient".to_owned(),
     }
 }
 
@@ -582,6 +598,23 @@ mod tests {
         assert!(cache.is_blocked("k", 1, at(5)));
         assert!(!cache.is_blocked("k", 1, at(6)));
         assert!(cache.record("k", 1, at(6)), "a fresh rejection logs again");
+    }
+
+    #[test]
+    fn owners_without_their_own_token_share_the_ambient_budget() {
+        let credentials = GitHubCredentials::default();
+        assert_eq!(
+            credential_key(&credentials, "https://github.com/a/r/pull/1"),
+            "ambient"
+        );
+        assert_eq!(
+            credential_key(&credentials, "https://github.com/b/r/pull/1"),
+            "ambient"
+        );
+        assert_eq!(
+            credential_key(&credentials, "https://dev.azure.com/x"),
+            "ambient"
+        );
     }
 
     #[test]
