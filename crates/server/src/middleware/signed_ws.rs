@@ -270,7 +270,14 @@ impl MaybeSignedWebSocket {
                     self.last_sent = tokio::time::Instant::now();
                     self.ping_write_deadline = Some(self.last_sent + KEEPALIVE_SEND_TIMEOUT);
                     let ping = Message::Ping(KEEPALIVE_PAYLOAD.to_vec().into());
-                    SinkExt::feed(&mut *self, ping).await?;
+                    let deadline = self.last_sent + KEEPALIVE_SEND_TIMEOUT;
+                    match tokio::time::timeout_at(deadline, SinkExt::feed(&mut *self, ping)).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            self.broken = true;
+                            continue;
+                        }
+                    }
                 }
             }
         }
