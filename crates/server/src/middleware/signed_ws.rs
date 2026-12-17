@@ -25,6 +25,8 @@ use crate::{DeploymentImpl, middleware::RelayRequestSignatureContext};
 const DEFAULT_KEEPALIVE_SECS: u64 = 30;
 /// Env override for the keepalive interval in seconds; `0` disables keepalive.
 const KEEPALIVE_ENV: &str = "VK_WS_KEEPALIVE_SECS";
+/// Upper bound for the env override.
+const MAX_KEEPALIVE_SECS: u64 = 86_400;
 /// A keepalive send must not park a stream task on a half-open peer.
 const KEEPALIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Distinct payload so the matching Pong is not confused with a handler's own
@@ -36,7 +38,8 @@ fn keepalive_interval_from_env() -> Option<Duration> {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_KEEPALIVE_SECS);
-    (secs > 0).then(|| Duration::from_secs(secs))
+    // Cap so `Instant + interval` can never overflow.
+    (secs > 0).then(|| Duration::from_secs(secs.min(MAX_KEEPALIVE_SECS)))
 }
 
 struct RelaySigningContext {
@@ -192,7 +195,19 @@ impl MaybeSignedWebSocket {
         if self.broken {
             return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
         }
-        let result = self.send_raw(message).await;
+        let result = match self.ping_write_deadline {
+            // A buffered keepalive Ping shares this transport, so the same
+            // deadline bounds this write.
+            Some(deadline) => match tokio::time::timeout_at(deadline, self.send_raw(message)).await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.broken = true;
+                    Err(anyhow::anyhow!("websocket keepalive ping send stalled"))
+                }
+            },
+            None => self.send_raw(message).await,
+        };
         self.last_sent = tokio::time::Instant::now();
         result
     }
@@ -246,9 +261,7 @@ impl MaybeSignedWebSocket {
                     self.last_sent = tokio::time::Instant::now();
                     self.ping_write_deadline = Some(self.last_sent + KEEPALIVE_SEND_TIMEOUT);
                     let ping = Message::Ping(KEEPALIVE_PAYLOAD.to_vec().into());
-                    if let Err(error) = SinkExt::feed(&mut *self, ping).await {
-                        return Err(error);
-                    }
+                    SinkExt::feed(&mut *self, ping).await?;
                 }
             }
         }
