@@ -1378,6 +1378,9 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     sleep 0.1
     n=$((n + 1))
   done
+  # Gone before the tool runs: a hung tool is killed with SIGKILL, which no
+  # trap sees, and the runtime dir may be a persistent /tmp fallback.
+  rm -f "$ready"
   "$0" "$@"
 ' "$BIN" x "$PW" "$@"
 "#,
@@ -2284,7 +2287,8 @@ mod tests {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("VK_ENTRA_DBUS_RUN_SESSION", root.join("dbus-run-session"))
             .env("VK_ENTRA_KEYRING_DAEMON", root.join("gnome-keyring-daemon"))
-            .env("VK_ENTRA_LIBSECRET_LIB", root.join("lib"));
+            .env("VK_ENTRA_LIBSECRET_LIB", root.join("lib"))
+            .env("TMPDIR", &root);
         let read_pid = |name: &str| std::fs::read_to_string(root.join(name)).ok();
         let mut out = None;
         // Retry only ETXTBSY from a concurrent test's fork (see run_graph_cli_wrapper).
@@ -2334,6 +2338,16 @@ mod tests {
             !left,
             "keyring {keyring} or tool {tool} outlived the cancelled wrapper"
         );
+        // The private runtime dir (under TMPDIR) holds no readiness file, even
+        // though the wrapper was SIGKILLed and no trap ran.
+        let leftover: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("vk-runtime-"))
+            .flat_map(|runtime| std::fs::read_dir(runtime.path()).unwrap().flatten())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftover.is_empty(), "left behind: {leftover:?}");
     }
 
     #[cfg(unix)]
@@ -2351,8 +2365,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let line = probe_version(&script, &[]).await;
         // The service's own bus if it has one, otherwise disabled -- never unset.
-        let expected =
-            utils::process::session_bus_address(std::env::var_os(NO_SESSION_BUS_VAR).as_deref());
+        let expected = utils::process::service_session_bus_address();
         assert_eq!(line.as_deref(), expected.to_str());
     }
 

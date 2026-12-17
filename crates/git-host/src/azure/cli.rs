@@ -148,10 +148,9 @@ impl AzCli {
         // Keep a real session bus (keyring credentials from `az devops login`
         // stay reachable), but never leave it unset: libsecret would
         // otherwise autolaunch a dbus-daemon per call that never exits.
-        let bus = std::env::var_os(utils::agent_tools::NO_SESSION_BUS_VAR);
         cmd.env(
             utils::agent_tools::NO_SESSION_BUS_VAR,
-            utils::process::session_bus_address(bus.as_deref()),
+            utils::process::service_session_bus_address(),
         );
 
         if let Some(d) = dir {

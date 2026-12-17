@@ -345,9 +345,8 @@ async fn run(
         .env(
             NO_SESSION_BUS_VAR,
             crate::process::session_bus_address(
-                env.iter()
-                    .find(|(k, _)| k == NO_SESSION_BUS_VAR)
-                    .map(|(_, v)| v.as_os_str()),
+                lookup(env, NO_SESSION_BUS_VAR),
+                lookup(env, "XDG_RUNTIME_DIR"),
             ),
         )
         .stdin(Stdio::null())
@@ -370,6 +369,12 @@ async fn run(
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         },
     }
+}
+
+fn lookup<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a std::ffi::OsStr> {
+    env.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_os_str())
 }
 
 /// The runtime-dependency message from a generated wrapper's stderr, if the
