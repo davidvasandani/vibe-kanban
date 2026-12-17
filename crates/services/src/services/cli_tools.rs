@@ -1471,18 +1471,23 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   trap "exit 143" HUP INT TERM
   trap "orphan=1; exit 143" USR1
   fail() {{
-    echo "{prefix} VK_ENTRA_KEYRING_DAEMON ($1)" >&2
+    echo "{prefix} $1 ($2)" >&2
     exit {exit}
   }}
+  # Startup, bounded by elapsed time: each query may itself wait a second.
+  deadline=$(( $(date +%s) + 10 ))
   # The bus pid, known before anything can go wrong, so an orphaned session
-  # can stop its own bus.
-  bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
-  bus=${{bus##*uint32 }}
-  case "$bus" in ""|*[!0-9]*) bus= ;; esac
-  if [ -n "$bus" ]; then
-    ident "$bus"
-    bus_id=$id
-  fi
+  # can always stop its own bus; without it we do not start.
+  until [ -n "$bus" ]; do
+    bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
+    bus=${{bus##*uint32 }}
+    case "$bus" in ""|*[!0-9]*) bus= ;; esac
+    [ -z "$bus" ] || break
+    [ "$(date +%s)" -lt "$deadline" ] || fail VK_ENTRA_DBUS_RUN_SESSION "bus did not report its pid"
+    sleep 0.1
+  done
+  ident "$bus"
+  bus_id=$id
   # Watchdog: notices the launcher dying while the tool runs.
   (
     inherited=$!
@@ -1505,9 +1510,14 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   # (on a desktop, the user keyring). Ours live under a parent only we use,
   # named host-pid-starttime; one left by a killed run is swept once that
   # process is verifiably gone, never anything else.
+  # A unix socket path is capped at 108 bytes: keep the parent short and the
+  # entry name bounded (host as a checksum), so .../<entry>/control fits.
   keyrings="$XDG_RUNTIME_DIR/vk-keyrings"
-  mkdir -p "$keyrings" && chmod 700 "$keyrings" || fail "no private control directory"
-  host=$(uname -n 2>/dev/null) || host=localhost
+  [ "${{#keyrings}}" -le 60 ] || keyrings="/tmp/vk-keyrings-$(id -u)"
+  mkdir -p "$keyrings" && [ -O "$keyrings" ] && chmod 700 "$keyrings" ||
+    fail VK_ENTRA_KEYRING_DAEMON "no private control directory"
+  host=$(uname -n 2>/dev/null | cksum)
+  host=${{host%% *}}
   if [ -r /proc/self/stat ]; then
     for stale in "$keyrings/$host"-*; do
       [ -d "$stale" ] && [ -O "$stale" ] || continue
@@ -1522,7 +1532,7 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   ident "$me"
   ctl="$keyrings/$host-$me-$id"
   rm -rf "$ctl"
-  mkdir -m 700 "$ctl" || fail "no private control directory"
+  mkdir -m 700 "$ctl" || fail VK_ENTRA_KEYRING_DAEMON "no private control directory"
   hold
   printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets --control-directory="$ctl" >/dev/null 2>&1 &
   kr=$!
@@ -1532,11 +1542,9 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   shift 2
   # Ready means the secret service is on the bus, not merely that the daemon
   # has started.
-  # Bounded by elapsed time: each query may itself wait up to a second.
-  deadline=$(( $(date +%s) + 10 ))
   until case "$(ask NameHasOwner org.freedesktop.secrets)" in *"boolean true"*) true ;; *) false ;; esac; do
-    running "$kr" "$kr_id" || fail "exited during startup"
-    [ "$(date +%s)" -lt "$deadline" ] || fail "did not start within 10s"
+    running "$kr" "$kr_id" || fail VK_ENTRA_KEYRING_DAEMON "exited during startup"
+    [ "$(date +%s)" -lt "$deadline" ] || fail VK_ENTRA_KEYRING_DAEMON "did not start within 10s"
     sleep 0.1
   done
   # In the background so a signal reaches our traps instead of waiting for the
@@ -2249,12 +2257,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
-        // Stand-ins: dbus-run-session drops its `--` and execs the rest; the
+        // Stand-ins: dbus-run-session, like the real one, runs a bus and the
+        // session as children and stops the bus when the session ends; the
         // keyring daemon swallows the password; the tool echoes its args and
         // exits with a distinctive status.
         exe(
             "dbus-run-session",
-            "touch \"$(dirname \"$0\")/dbus-ran\"\nshift\nexec \"$@\"",
+            "d=$(dirname \"$0\")\ntouch \"$d/dbus-ran\"\nsleep 60 </dev/null >/dev/null 2>&1 &\nbus=$!\necho $bus > \"$d/bus-pid\"\nshift\n\"$@\" &\nchild=$!\nwait $child\nrc=$?\nkill $bus\nexit $rc",
         );
         // Stand-in keyring: records its pid, announces itself like the real
         // one, then lingers like a daemon would until it is killed.
@@ -2263,8 +2272,8 @@ mod tests {
             "echo \"$*\" > \"$(dirname \"$0\")/keyring-args\"\necho $$ > \"$(dirname \"$0\")/keyring-pid\"\necho GNOME_KEYRING_CONTROL=x\ncat >/dev/null\nexec sleep 60",
         );
         // Answers the two questions the session shell asks: the keyring owns
-        // the secret service once it has started, and the bus pid is whatever
-        // a test's stand-in bus recorded (none by default).
+        // the secret service once it has started, and the bus pid is the one
+        // the stand-in launcher recorded.
         exe(
             "dbus-send",
             "d=$(dirname \"$0\")\ncase \"$*\" in\n  *NameHasOwner*) [ -s \"$d/keyring-pid\" ] && echo '   boolean true' || echo '   boolean false' ;;\n  *GetConnectionUnixProcessID*) [ -s \"$d/bus-pid\" ] && echo \"   uint32 $(cat \"$d/bus-pid\")\" ;;\nesac\nexit 0",
@@ -2518,6 +2527,73 @@ mod tests {
             Some("runtime dependency unavailable: VK_ENTRA_KEYRING_DAEMON (exited during startup)")
         );
         assert!(!stderr.contains(&*root.to_string_lossy()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_runtime_dir_still_gets_a_control_socket_path_that_fits() {
+        let (_dir, root, _, wrapper) = graph_cli_wrapper_fixture();
+        let long = root.join("x".repeat(80));
+        std::fs::create_dir_all(&long).unwrap();
+        let out = run_graph_cli_wrapper(
+            &wrapper,
+            &[
+                ("VK_ENTRA_DBUS_RUN_SESSION", &root.join("dbus-run-session")),
+                (
+                    "VK_ENTRA_KEYRING_DAEMON",
+                    &root.join("gnome-keyring-daemon"),
+                ),
+                ("VK_ENTRA_LIBSECRET_LIB", &root.join("lib")),
+                ("XDG_RUNTIME_DIR", &long),
+            ],
+            false,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args = std::fs::read_to_string(root.join("keyring-args")).unwrap();
+        let ctl = args
+            .split_whitespace()
+            .find_map(|a| a.strip_prefix("--control-directory="))
+            .unwrap()
+            .to_string();
+        // Linux's sun_path holds 108 bytes, terminator included.
+        assert!(format!("{ctl}/control").len() < 108, "{ctl}");
+        assert!(ctl.starts_with("/tmp/vk-keyrings-"), "{ctl}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bus_that_never_reports_its_pid_fails_before_the_tool_runs() {
+        let (_dir, root, _, wrapper) = graph_cli_wrapper_fixture();
+        std::fs::write(
+            root.join("dbus-send"),
+            "#!/bin/sh\ncase \"$*\" in *NameHasOwner*) echo '   boolean true' ;; esac\nexit 0\n",
+        )
+        .unwrap();
+        let out = run_graph_cli_wrapper(
+            &wrapper,
+            &[
+                ("VK_ENTRA_DBUS_RUN_SESSION", &root.join("dbus-run-session")),
+                (
+                    "VK_ENTRA_KEYRING_DAEMON",
+                    &root.join("gnome-keyring-daemon"),
+                ),
+                ("VK_ENTRA_LIBSECRET_LIB", &root.join("lib")),
+            ],
+            false,
+        );
+        assert_eq!(out.status.code(), Some(RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT));
+        assert!(out.stdout.is_empty(), "the tool ran");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("VK_ENTRA_DBUS_RUN_SESSION (bus did not report its pid)")
+        );
+        // The keyring was never started.
+        assert!(!root.join("keyring-pid").exists());
     }
 
     #[cfg(unix)]
