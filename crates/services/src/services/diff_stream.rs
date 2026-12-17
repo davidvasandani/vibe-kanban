@@ -2,10 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -78,14 +75,12 @@ pub async fn compute_diff_stats_outcome(
 
     for repo_with_branch in workspace_repos {
         let worktree_path = PathBuf::from(container_ref).join(&repo_with_branch.repo.name);
-        let repo_path = repo_with_branch.repo.path.clone();
 
         let base_commit_result = tokio::task::spawn_blocking({
             let git = git.clone();
-            let repo_path = repo_path.clone();
-            let workspace_branch = workspace.branch.clone();
+            let worktree = worktree_path.clone();
             let target_branch = repo_with_branch.target_branch.clone();
-            move || git.get_base_commit(&repo_path, &workspace_branch, &target_branch)
+            move || git.get_diff_base_commit(&worktree, &target_branch)
         })
         .await;
 
@@ -118,8 +113,45 @@ pub async fn compute_diff_stats_outcome(
     Some(DiffStatsOutcome { stats, complete })
 }
 
-/// Maximum cumulative diff bytes to stream before omitting content (200MB)
-pub const MAX_CUMULATIVE_DIFF_BYTES: usize = 200 * 1024 * 1024;
+/// Maximum cumulative inline diff content per stream before further entries
+/// are sent with `content_omitted` and stats only (8MB).
+pub const MAX_CUMULATIVE_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of files per stream that may carry inline content.
+pub const MAX_INLINE_DIFF_FILES: usize = 500;
+
+/// Inline content currently held by one diff stream, tracked per path so a
+/// file that is re-sent after an edit replaces its earlier share of the budget.
+#[derive(Debug, Default)]
+pub struct DiffBudget {
+    inline: std::sync::Mutex<HashMap<String, usize>>,
+}
+
+impl DiffBudget {
+    pub fn reset(&self) {
+        self.inline.lock().unwrap().clear();
+    }
+
+    /// Reserve `size` bytes for `key`; false if it would exceed either cap.
+    fn try_reserve(&self, key: &str, size: usize) -> bool {
+        let mut map = self.inline.lock().unwrap();
+        let prev = map.get(key).copied();
+        let total: usize = map.values().sum::<usize>() - prev.unwrap_or(0);
+        let files = map.len() - usize::from(prev.is_some());
+        if total.saturating_add(size) > MAX_CUMULATIVE_DIFF_BYTES || files >= MAX_INLINE_DIFF_FILES
+        {
+            map.remove(key);
+            return false;
+        }
+        map.insert(key.to_string(), size);
+        true
+    }
+
+    /// The file's content is no longer inline (omitted or removed).
+    fn release(&self, key: &str) {
+        self.inline.lock().unwrap().remove(key);
+    }
+}
 
 const DIFF_STREAM_CHANNEL_CAPACITY: usize = 1000;
 
@@ -196,7 +228,7 @@ pub struct DiffStreamArgs {
 struct DiffStreamManager {
     args: DiffStreamArgs,
     tx: mpsc::Sender<Result<LogMsg, io::Error>>,
-    cumulative: Arc<AtomicUsize>,
+    cumulative: Arc<DiffBudget>,
     known_paths: Arc<std::sync::RwLock<HashSet<String>>>,
     sent_file_stats: SentFileStats,
     current_base_commit: Commit,
@@ -241,7 +273,7 @@ impl DiffStreamManager {
             current_target_branch: args.target_branch.clone(),
             args,
             tx,
-            cumulative: Arc::new(AtomicUsize::new(0)),
+            cumulative: Arc::new(DiffBudget::default()),
             known_paths: Arc::new(std::sync::RwLock::new(HashSet::new())),
             sent_file_stats: Arc::new(std::sync::RwLock::new(HashMap::new())),
             last_head_commit: None,
@@ -345,7 +377,7 @@ impl DiffStreamManager {
     async fn reset_stream(&mut self) -> Result<(), DiffStreamError> {
         self.needs_post_reset_discovery = true;
         self.pending_reset_since = None;
-        self.cumulative.store(0, Ordering::Relaxed);
+        self.cumulative.reset();
         self.sent_file_stats.write().unwrap().clear();
         self.known_paths.write().unwrap().clear();
 
@@ -602,6 +634,7 @@ impl DiffStreamManager {
                 ops.extend(patch.0);
                 self.known_paths.write().unwrap().remove(path);
                 self.sent_file_stats.write().unwrap().remove(path);
+                self.cumulative.release(path);
             }
             self.send_patch(Patch(ops)).await?;
         }
@@ -657,11 +690,10 @@ impl DiffStreamManager {
 
     async fn recompute_base_commit(&self, target_branch: &str) -> Option<Commit> {
         let git = self.args.git_service.clone();
-        let repo_path = self.args.repo_path.clone();
-        let branch = self.args.branch.clone();
+        let worktree = self.args.worktree_path.clone();
         let target = target_branch.to_string();
 
-        tokio::task::spawn_blocking(move || git.get_base_commit(&repo_path, &branch, &target).ok())
+        tokio::task::spawn_blocking(move || git.get_diff_base_commit(&worktree, &target).ok())
             .await
             .ok()
             .flatten()
@@ -691,7 +723,7 @@ fn prefix_path(path: String, prefix: Option<&str>) -> String {
     }
 }
 
-pub fn apply_stream_omit_policy(diff: &mut Diff, sent_bytes: &Arc<AtomicUsize>, stats_only: bool) {
+pub fn apply_stream_omit_policy(diff: &mut Diff, budget: &Arc<DiffBudget>, stats_only: bool) {
     if stats_only {
         omit_diff_contents(diff);
         return;
@@ -705,16 +737,20 @@ pub fn apply_stream_omit_policy(diff: &mut Diff, sent_bytes: &Arc<AtomicUsize>, 
         size += s.len();
     }
 
-    if size == 0 {
+    let key = diff
+        .new_path
+        .clone()
+        .or_else(|| diff.old_path.clone())
+        .unwrap_or_default();
+    if diff.old_content.is_none() && diff.new_content.is_none() {
+        budget.release(&key);
         return;
     }
 
-    let current = sent_bytes.load(Ordering::Relaxed);
-    if current.saturating_add(size) > MAX_CUMULATIVE_DIFF_BYTES {
-        omit_diff_contents(diff);
-    } else {
-        let _ = sent_bytes.fetch_add(size, Ordering::Relaxed);
+    if budget.try_reserve(&key, size) {
+        return;
     }
+    omit_diff_contents(diff);
 }
 
 fn omit_diff_contents(diff: &mut Diff) {
@@ -758,7 +794,7 @@ fn process_file_changes(
     worktree_path: &Path,
     base_commit: &Commit,
     changed_paths: &[String],
-    cumulative_bytes: &Arc<AtomicUsize>,
+    cumulative_bytes: &Arc<DiffBudget>,
     known_paths: &Arc<std::sync::RwLock<HashSet<String>>>,
     sent_file_stats: &SentFileStats,
     stats_only: bool,
@@ -808,6 +844,7 @@ fn process_file_changes(
             ops.extend(patch.0);
             known_paths.write().unwrap().remove(changed_path);
             sent_file_stats.write().unwrap().remove(changed_path);
+            cumulative_bytes.release(changed_path);
         }
     }
 
@@ -864,4 +901,84 @@ fn setup_git_watcher(
     }
 
     Some((debouncer, rx))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn diff_with(content: &str) -> Diff {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut d = same_path_diff(content);
+        d.new_path = Some(format!("f{n}"));
+        d
+    }
+
+    fn same_path_diff(content: &str) -> Diff {
+        Diff {
+            change: utils::diff::DiffChangeKind::Added,
+            old_path: None,
+            new_path: Some("f".to_string()),
+            old_content: None,
+            new_content: Some(content.to_string()),
+            content_omitted: false,
+            additions: None,
+            deletions: None,
+            repo_id: None,
+        }
+    }
+
+    #[test]
+    fn file_count_cap_omits_content_and_keeps_stats() {
+        let budget = Arc::new(DiffBudget::default());
+        let mut omitted = 0;
+        for _ in 0..MAX_INLINE_DIFF_FILES + 3 {
+            let mut d = diff_with("a\nb\n");
+            apply_stream_omit_policy(&mut d, &budget, false);
+            if d.content_omitted {
+                omitted += 1;
+                assert!(d.new_content.is_none());
+                assert_eq!(d.additions, Some(2));
+            }
+        }
+        assert_eq!(omitted, 3);
+    }
+
+    #[test]
+    fn empty_files_count_toward_the_file_cap() {
+        let budget = Arc::new(DiffBudget::default());
+        let mut last = diff_with("");
+        for _ in 0..=MAX_INLINE_DIFF_FILES {
+            last = diff_with("");
+            apply_stream_omit_policy(&mut last, &budget, false);
+        }
+        assert!(last.content_omitted);
+    }
+
+    #[test]
+    fn repeated_updates_to_one_file_do_not_consume_the_budget() {
+        let budget = Arc::new(DiffBudget::default());
+        for _ in 0..MAX_INLINE_DIFF_FILES * 2 {
+            let mut d = same_path_diff("a\n");
+            apply_stream_omit_policy(&mut d, &budget, false);
+            assert!(!d.content_omitted);
+        }
+    }
+
+    #[test]
+    fn byte_cap_omits_content_and_reset_restores_budget() {
+        let budget = Arc::new(DiffBudget::default());
+        let big = "x".repeat(MAX_CUMULATIVE_DIFF_BYTES / 2 + 1);
+        let mut first = diff_with(&big);
+        apply_stream_omit_policy(&mut first, &budget, false);
+        assert!(!first.content_omitted);
+        let mut second = diff_with(&big);
+        apply_stream_omit_policy(&mut second, &budget, false);
+        assert!(second.content_omitted);
+        budget.reset();
+        let mut third = diff_with(&big);
+        apply_stream_omit_policy(&mut third, &budget, false);
+        assert!(!third.content_omitted);
+    }
 }

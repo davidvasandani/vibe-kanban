@@ -148,3 +148,86 @@ fn a_repository_without_an_origin_branch_has_nothing_to_be_behind() {
     assert_eq!(freshness.commits_behind, None);
     assert!(!freshness.is_stale());
 }
+
+/// VAS-1383: diff base is merge-base(worktree HEAD, resolved target).
+#[test]
+fn diff_base_uses_origin_when_the_local_target_is_stale() {
+    let (dir, stale, tip) = repo_with_stale_checked_out_main(3);
+    let repo = Repository::open(dir.path()).unwrap();
+    // The worktree HEAD sits on a branch cut from the fresh origin tip, while
+    // the recorded workspace branch (never consulted) is still at the old base.
+    let work = commit_on(&repo, Some(tip), "agent work");
+    repo.reference("refs/heads/vk/switched", work, true, "switch")
+        .unwrap();
+    repo.set_head("refs/heads/vk/switched").unwrap();
+    repo.reference("refs/heads/vk/recorded", stale, true, "recorded")
+        .unwrap();
+
+    let git = GitService::new();
+    let base = git.get_diff_base_commit(dir.path(), "main").unwrap();
+    assert_eq!(base.as_oid(), tip);
+    // The recorded-branch based lookup is the stale one this replaces.
+    let old = git
+        .get_base_commit(dir.path(), "vk/recorded", "main")
+        .unwrap();
+    assert_eq!(old.as_oid(), stale);
+}
+
+#[test]
+fn diff_base_accepts_an_explicit_origin_target() {
+    let (dir, _, tip) = repo_with_stale_checked_out_main(2);
+    let repo = Repository::open(dir.path()).unwrap();
+    let work = commit_on(&repo, Some(tip), "agent work");
+    repo.reference("refs/heads/vk/work", work, true, "work")
+        .unwrap();
+    repo.set_head("refs/heads/vk/work").unwrap();
+
+    let base = GitService::new()
+        .get_diff_base_commit(dir.path(), "origin/main")
+        .unwrap();
+    assert_eq!(base.as_oid(), tip);
+}
+
+/// VAS-1383: the base is computed from the worktree's repository, not the
+/// registered repo, whose copy of the workspace branch is frozen at an old base.
+#[test]
+fn diff_base_comes_from_the_worktree_not_a_stale_registered_repo() {
+    // Registered repo: only the old base, and a frozen copy of the workspace branch.
+    let (registered, stale, _) = repo_with_stale_checked_out_main(0);
+    let reg = Repository::open(registered.path()).unwrap();
+    reg.reference("refs/heads/vk/ws", stale, true, "frozen")
+        .unwrap();
+
+    // Worktree repo (separate git dir, as in cluster mode): has moved on.
+    let (worktree, _, tip) = repo_with_stale_checked_out_main(3);
+    let wt = Repository::open(worktree.path()).unwrap();
+    let work = commit_on(&wt, Some(tip), "agent work");
+    wt.reference("refs/heads/vk/ws", work, true, "ws").unwrap();
+    wt.set_head("refs/heads/vk/ws").unwrap();
+
+    let git = GitService::new();
+    let base = git.get_diff_base_commit(worktree.path(), "main").unwrap();
+    assert_eq!(base.as_oid(), tip);
+    let old = git
+        .get_base_commit(registered.path(), "vk/ws", "main")
+        .unwrap();
+    assert_eq!(old.as_oid(), stale);
+}
+
+#[test]
+fn diff_base_falls_back_to_origin_when_the_local_target_is_absent() {
+    let (dir, _, tip) = repo_with_stale_checked_out_main(2);
+    let repo = Repository::open(dir.path()).unwrap();
+    let work = commit_on(&repo, Some(tip), "agent work");
+    repo.reference("refs/heads/vk/work", work, true, "work")
+        .unwrap();
+    repo.set_head("refs/heads/vk/work").unwrap();
+    repo.find_branch("main", git2::BranchType::Local)
+        .unwrap()
+        .delete()
+        .unwrap();
+    let base = GitService::new()
+        .get_diff_base_commit(dir.path(), "main")
+        .unwrap();
+    assert_eq!(base.as_oid(), tip);
+}

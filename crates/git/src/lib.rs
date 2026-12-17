@@ -1030,6 +1030,34 @@ impl GitService {
         Ok(Commit::new(oid))
     }
 
+    /// The commit a workspace diff is measured against: the merge-base of the
+    /// worktree's current HEAD and the resolved target branch.
+    ///
+    /// Unlike [`Self::get_base_commit`] this does not use the recorded
+    /// workspace branch (agents may switch the worktree to another branch), and
+    /// the target prefers `origin/<target>` when it is strictly ahead of a
+    /// stale local head (see `resolve_base_commit`).
+    pub fn get_diff_base_commit(
+        &self,
+        worktree_path: &Path,
+        target_branch: &str,
+    ) -> Result<Commit, GitServiceError> {
+        let repo = self.open_repo(worktree_path)?;
+        let head = repo.head()?.peel_to_commit()?;
+        let target = match Self::resolve_base_commit(&repo, target_branch) {
+            Ok(commit) => commit,
+            // A worktree clone may only carry `origin/<target>`.
+            Err(GitServiceError::BranchNotFound(_)) if !target_branch.starts_with("origin/") => {
+                Self::resolve_base_commit(&repo, &format!("origin/{target_branch}"))?
+            }
+            Err(e) => return Err(e),
+        };
+        let oid = repo
+            .merge_base(head.id(), target.id())
+            .map_err(GitServiceError::from)?;
+        Ok(Commit::new(oid))
+    }
+
     pub fn get_remote_branch_status(
         &self,
         repo_path: &Path,
