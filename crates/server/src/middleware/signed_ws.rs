@@ -182,6 +182,26 @@ impl MaybeSignedWebSocket {
         matches!(self.inner, WebSocketInner::Signed(_))
     }
 
+    /// Flush a buffered keepalive Ping under its deadline and clear the state,
+    /// so application writes and `close()` are never bounded by (or blocked
+    /// behind) a Ping left behind by a cancelled `recv()`.
+    async fn settle_ping(&mut self) -> anyhow::Result<()> {
+        let Some(deadline) = self.ping_write_deadline else {
+            return Ok(());
+        };
+        match tokio::time::timeout_at(deadline, SinkExt::flush(&mut *self)).await {
+            Ok(Ok(())) => {
+                self.ping_write_deadline = None;
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                self.broken = true;
+                Err(anyhow::anyhow!("websocket keepalive ping send stalled"))
+            }
+        }
+    }
+
     async fn send_raw(&mut self, message: Message) -> anyhow::Result<()> {
         match &mut self.inner {
             WebSocketInner::Plain(ws) => SinkExt::send(ws, message)
@@ -195,19 +215,8 @@ impl MaybeSignedWebSocket {
         if self.broken {
             return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
         }
-        let result = match self.ping_write_deadline {
-            // A buffered keepalive Ping shares this transport, so the same
-            // deadline bounds this write.
-            Some(deadline) => match tokio::time::timeout_at(deadline, self.send_raw(message)).await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    self.broken = true;
-                    Err(anyhow::anyhow!("websocket keepalive ping send stalled"))
-                }
-            },
-            None => self.send_raw(message).await,
-        };
+        self.settle_ping().await?;
+        let result = self.send_raw(message).await;
         self.last_sent = tokio::time::Instant::now();
         result
     }
@@ -268,7 +277,7 @@ impl MaybeSignedWebSocket {
     }
 
     pub async fn close(&mut self) -> anyhow::Result<()> {
-        if self.broken {
+        if self.settle_ping().await.is_err() || self.broken {
             // A flush would block on the same stalled write; dropping the
             // socket tears the transport down.
             return Ok(());
