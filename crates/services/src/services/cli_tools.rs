@@ -1395,22 +1395,25 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   reap() {{
     [ -z "$1" ] || {{ kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }}
   }}
-  # Identity of pid $1: its start time, if it is alive and not a zombie;
-  # empty otherwise. Recorded at launch and compared before every signal,
+  # Sets id to the start time of pid $1 if it is alive and not a zombie,
+  # else to empty. Recorded at launch and compared before every signal,
   # because the shell may reap a child behind our back and its pid can then
-  # be reused by an unrelated process.
+  # be reused. Builtins only: this must work even when no process can be
+  # spawned, and an unreadable /proc entry means the process is gone.
   ident() {{
-    s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
-    s=${{s##*) }}
-    set -- $s
+    id=
+    read -r st 2>/dev/null < "/proc/$1/stat" || return 0
+    st=${{st##*) }}
+    set -- $st
     [ "$1" != Z ] || return 0
     shift 19
-    printf %s "$1"
+    id=$1
   }}
   # Whether child $1 (recorded identity $2) is still running.
   running() {{
     if [ -r /proc/self/stat ]; then
-      [ -n "$2" ] && [ "$(ident "$1")" = "$2" ]
+      ident "$1"
+      [ -n "$2" ] && [ "$id" = "$2" ]
     else
       kill -0 "$1" 2>/dev/null
     fi
@@ -1476,7 +1479,10 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
   bus=${{bus##*uint32 }}
   case "$bus" in ""|*[!0-9]*) bus= ;; esac
-  [ -z "$bus" ] || bus_id=$(ident "$bus")
+  if [ -n "$bus" ]; then
+    ident "$bus"
+    bus_id=$id
+  fi
   # Watchdog: notices the launcher dying while the tool runs.
   (
     inherited=$!
@@ -1496,19 +1502,32 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   watch=$!
   # A control directory of our own: the default, $XDG_RUNTIME_DIR/keyring,
   # is shared, and a new daemon takes its socket over from whatever holds it
-  # (on a desktop, the user keyring). Ones left by killed runs are
-  # swept here.
-  for stale in "$XDG_RUNTIME_DIR"/vk-keyring.*; do
-    [ -d "$stale" ] || continue
-    kill -0 "${{stale##*.}}" 2>/dev/null || rm -rf "$stale"
-  done
-  ctl="$XDG_RUNTIME_DIR/vk-keyring.$$"
+  # (on a desktop, the user keyring). Ours live under a parent only we use,
+  # named host-pid-starttime; one left by a killed run is swept once that
+  # process is verifiably gone, never anything else.
+  keyrings="$XDG_RUNTIME_DIR/vk-keyrings"
+  mkdir -p "$keyrings" && chmod 700 "$keyrings" || fail "no private control directory"
+  host=$(uname -n 2>/dev/null) || host=localhost
+  if [ -r /proc/self/stat ]; then
+    for stale in "$keyrings/$host"-*; do
+      [ -d "$stale" ] && [ -O "$stale" ] || continue
+      rest=${{stale#"$keyrings/$host"-}}
+      pid=${{rest%%-*}}
+      start=${{rest#*-}}
+      case "$pid:$start" in *[!0-9:]*|:*|*:) continue ;; esac
+      ident "$pid"
+      [ "$id" = "$start" ] || rm -rf "$stale"
+    done
+  fi
+  ident "$me"
+  ctl="$keyrings/$host-$me-$id"
   rm -rf "$ctl"
   mkdir -m 700 "$ctl" || fail "no private control directory"
   hold
   printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets --control-directory="$ctl" >/dev/null 2>&1 &
   kr=$!
-  kr_id=$(ident "$kr")
+  ident "$kr"
+  kr_id=$id
   release
   shift 2
   # Ready means the secret service is on the bus, not merely that the daemon
@@ -1526,7 +1545,8 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   hold
   "$0" "$@" <&3 3<&- &
   tool=$!
-  tool_id=$(ident "$tool")
+  ident "$tool"
+  tool_id=$id
   release
   exec 3<&-
   rc=0
@@ -2450,8 +2470,9 @@ mod tests {
             .expect("keyring started without a private control directory");
         assert!(
             Path::new(ctl)
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("vk-keyring.")),
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "vk-keyrings"),
             "{ctl}"
         );
         assert!(!Path::new(ctl).exists(), "{ctl} was left behind");
@@ -2756,21 +2777,35 @@ mod tests {
         // SIGKILL runs no trap, so the private runtime dir (under TMPDIR) may
         // hold this run's keyring control directory, and nothing else; the
         // next run sweeps it.
-        let ours = || -> Vec<String> {
+        let runtime = || {
             std::fs::read_dir(&root)
                 .unwrap()
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("vk-runtime-"))
-                .flat_map(|runtime| std::fs::read_dir(runtime.path()).unwrap().flatten())
+                .find(|e| e.file_name().to_string_lossy().starts_with("vk-runtime-"))
+                .expect("private runtime dir")
+                .path()
+        };
+        // Only the dbus session dir and our own keyring parent, which holds
+        // at most this run's control directory.
+        let top: Vec<_> = std::fs::read_dir(runtime())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "dbus-1" && name != "vk-keyrings")
+            .collect();
+        assert!(top.is_empty(), "left behind: {top:?}");
+        // A directory that is not ours to sweep survives every run.
+        let foreign = runtime().join("vk-keyrings").join("not-a-run");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let ours = || -> Vec<String> {
+            std::fs::read_dir(runtime().join("vk-keyrings"))
+                .unwrap()
+                .flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| name != "dbus-1")
+                .filter(|name| name != "not-a-run")
                 .collect()
         };
-        let left = ours();
-        assert!(
-            left.iter().all(|name| name.starts_with("vk-keyring.")),
-            "left behind: {left:?}"
-        );
+        assert!(ours().len() <= 1, "{:?}", ours());
         std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
         let next =
             utils::process::output_with_deadline(&mut command, std::time::Duration::from_secs(10))
@@ -2783,6 +2818,7 @@ mod tests {
             String::from_utf8_lossy(&next.stderr)
         );
         assert!(ours().is_empty(), "not swept: {:?}", ours());
+        assert!(foreign.is_dir(), "swept a directory that was not ours");
     }
 
     #[cfg(unix)]
