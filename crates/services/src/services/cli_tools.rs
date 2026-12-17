@@ -2574,8 +2574,15 @@ mod tests {
     #[test]
     fn a_symlinked_keyring_parent_is_refused() {
         let (_dir, root, _, wrapper) = graph_cli_wrapper_fixture();
-        let runtime = root.join("runtime");
-        let elsewhere = root.join("elsewhere");
+        // Short enough that the wrapper uses <runtime>/vk-keyrings rather than
+        // its /tmp fallback, wherever the platform keeps temp files.
+        let short = tempfile::Builder::new()
+            .prefix("vk")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let runtime = short.path().join("rt");
+        assert!(runtime.join("vk-keyrings").as_os_str().len() <= 60);
+        let elsewhere = short.path().join("elsewhere");
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, runtime.join("vk-keyrings")).unwrap();
