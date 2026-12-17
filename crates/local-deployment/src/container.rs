@@ -6820,7 +6820,7 @@ impl ContainerService for LocalContainerService {
 
             let base_commit = match self
                 .git()
-                .get_base_commit(&repo.path, branch, target_branch)
+                .get_diff_base_commit(&worktree_path, target_branch)
             {
                 Ok(c) => c,
                 Err(e) => {

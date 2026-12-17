@@ -78,14 +78,12 @@ pub async fn compute_diff_stats_outcome(
 
     for repo_with_branch in workspace_repos {
         let worktree_path = PathBuf::from(container_ref).join(&repo_with_branch.repo.name);
-        let repo_path = repo_with_branch.repo.path.clone();
 
         let base_commit_result = tokio::task::spawn_blocking({
             let git = git.clone();
-            let repo_path = repo_path.clone();
-            let workspace_branch = workspace.branch.clone();
+            let worktree = worktree_path.clone();
             let target_branch = repo_with_branch.target_branch.clone();
-            move || git.get_base_commit(&repo_path, &workspace_branch, &target_branch)
+            move || git.get_diff_base_commit(&worktree, &target_branch)
         })
         .await;
 
@@ -118,8 +116,26 @@ pub async fn compute_diff_stats_outcome(
     Some(DiffStatsOutcome { stats, complete })
 }
 
-/// Maximum cumulative diff bytes to stream before omitting content (200MB)
-pub const MAX_CUMULATIVE_DIFF_BYTES: usize = 200 * 1024 * 1024;
+/// Maximum cumulative inline diff content per stream before further entries
+/// are sent with `content_omitted` and stats only (8MB).
+pub const MAX_CUMULATIVE_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of files per stream that may carry inline content.
+pub const MAX_INLINE_DIFF_FILES: usize = 500;
+
+/// Running total of inline content sent on one diff stream.
+#[derive(Debug, Default)]
+pub struct DiffBudget {
+    bytes: AtomicUsize,
+    files: AtomicUsize,
+}
+
+impl DiffBudget {
+    pub fn reset(&self) {
+        self.bytes.store(0, Ordering::Relaxed);
+        self.files.store(0, Ordering::Relaxed);
+    }
+}
 
 const DIFF_STREAM_CHANNEL_CAPACITY: usize = 1000;
 
@@ -196,7 +212,7 @@ pub struct DiffStreamArgs {
 struct DiffStreamManager {
     args: DiffStreamArgs,
     tx: mpsc::Sender<Result<LogMsg, io::Error>>,
-    cumulative: Arc<AtomicUsize>,
+    cumulative: Arc<DiffBudget>,
     known_paths: Arc<std::sync::RwLock<HashSet<String>>>,
     sent_file_stats: SentFileStats,
     current_base_commit: Commit,
@@ -241,7 +257,7 @@ impl DiffStreamManager {
             current_target_branch: args.target_branch.clone(),
             args,
             tx,
-            cumulative: Arc::new(AtomicUsize::new(0)),
+            cumulative: Arc::new(DiffBudget::default()),
             known_paths: Arc::new(std::sync::RwLock::new(HashSet::new())),
             sent_file_stats: Arc::new(std::sync::RwLock::new(HashMap::new())),
             last_head_commit: None,
@@ -345,7 +361,7 @@ impl DiffStreamManager {
     async fn reset_stream(&mut self) -> Result<(), DiffStreamError> {
         self.needs_post_reset_discovery = true;
         self.pending_reset_since = None;
-        self.cumulative.store(0, Ordering::Relaxed);
+        self.cumulative.reset();
         self.sent_file_stats.write().unwrap().clear();
         self.known_paths.write().unwrap().clear();
 
@@ -657,11 +673,10 @@ impl DiffStreamManager {
 
     async fn recompute_base_commit(&self, target_branch: &str) -> Option<Commit> {
         let git = self.args.git_service.clone();
-        let repo_path = self.args.repo_path.clone();
-        let branch = self.args.branch.clone();
+        let worktree = self.args.worktree_path.clone();
         let target = target_branch.to_string();
 
-        tokio::task::spawn_blocking(move || git.get_base_commit(&repo_path, &branch, &target).ok())
+        tokio::task::spawn_blocking(move || git.get_diff_base_commit(&worktree, &target).ok())
             .await
             .ok()
             .flatten()
@@ -691,7 +706,7 @@ fn prefix_path(path: String, prefix: Option<&str>) -> String {
     }
 }
 
-pub fn apply_stream_omit_policy(diff: &mut Diff, sent_bytes: &Arc<AtomicUsize>, stats_only: bool) {
+pub fn apply_stream_omit_policy(diff: &mut Diff, budget: &Arc<DiffBudget>, stats_only: bool) {
     if stats_only {
         omit_diff_contents(diff);
         return;
@@ -709,11 +724,14 @@ pub fn apply_stream_omit_policy(diff: &mut Diff, sent_bytes: &Arc<AtomicUsize>, 
         return;
     }
 
-    let current = sent_bytes.load(Ordering::Relaxed);
-    if current.saturating_add(size) > MAX_CUMULATIVE_DIFF_BYTES {
+    let current = budget.bytes.load(Ordering::Relaxed);
+    if current.saturating_add(size) > MAX_CUMULATIVE_DIFF_BYTES
+        || budget.files.load(Ordering::Relaxed) >= MAX_INLINE_DIFF_FILES
+    {
         omit_diff_contents(diff);
     } else {
-        let _ = sent_bytes.fetch_add(size, Ordering::Relaxed);
+        budget.bytes.fetch_add(size, Ordering::Relaxed);
+        budget.files.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -758,7 +776,7 @@ fn process_file_changes(
     worktree_path: &Path,
     base_commit: &Commit,
     changed_paths: &[String],
-    cumulative_bytes: &Arc<AtomicUsize>,
+    cumulative_bytes: &Arc<DiffBudget>,
     known_paths: &Arc<std::sync::RwLock<HashSet<String>>>,
     sent_file_stats: &SentFileStats,
     stats_only: bool,
@@ -864,4 +882,55 @@ fn setup_git_watcher(
     }
 
     Some((debouncer, rx))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn diff_with(content: &str) -> Diff {
+        Diff {
+            change: utils::diff::DiffChangeKind::Added,
+            old_path: None,
+            new_path: Some("f".to_string()),
+            old_content: None,
+            new_content: Some(content.to_string()),
+            content_omitted: false,
+            additions: None,
+            deletions: None,
+            repo_id: None,
+        }
+    }
+
+    #[test]
+    fn file_count_cap_omits_content_and_keeps_stats() {
+        let budget = Arc::new(DiffBudget::default());
+        let mut omitted = 0;
+        for _ in 0..MAX_INLINE_DIFF_FILES + 3 {
+            let mut d = diff_with("a\nb\n");
+            apply_stream_omit_policy(&mut d, &budget, false);
+            if d.content_omitted {
+                omitted += 1;
+                assert!(d.new_content.is_none());
+                assert_eq!(d.additions, Some(2));
+            }
+        }
+        assert_eq!(omitted, 3);
+    }
+
+    #[test]
+    fn byte_cap_omits_content_and_reset_restores_budget() {
+        let budget = Arc::new(DiffBudget::default());
+        let big = "x".repeat(MAX_CUMULATIVE_DIFF_BYTES / 2 + 1);
+        let mut first = diff_with(&big);
+        apply_stream_omit_policy(&mut first, &budget, false);
+        assert!(!first.content_omitted);
+        let mut second = diff_with(&big);
+        apply_stream_omit_policy(&mut second, &budget, false);
+        assert!(second.content_omitted);
+        budget.reset();
+        let mut third = diff_with(&big);
+        apply_stream_omit_policy(&mut third, &budget, false);
+        assert!(!third.content_omitted);
+    }
 }
