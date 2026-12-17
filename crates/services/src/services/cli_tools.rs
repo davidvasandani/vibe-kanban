@@ -2817,7 +2817,11 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&next.stderr)
         );
-        assert!(ours().is_empty(), "not swept: {:?}", ours());
+        // The sweep verifies a run is gone through /proc, so it only runs
+        // (and is only checked) where /proc exists.
+        if cfg!(target_os = "linux") {
+            assert!(ours().is_empty(), "not swept: {:?}", ours());
+        }
         assert!(foreign.is_dir(), "swept a directory that was not ours");
     }
 
