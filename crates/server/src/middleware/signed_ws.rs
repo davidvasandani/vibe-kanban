@@ -146,6 +146,10 @@ pub struct MaybeSignedWebSocket {
     inner: WebSocketInner,
     keepalive: Option<Duration>,
     last_sent: tokio::time::Instant,
+    /// A keepalive Ping is in flight; its Pong is consumed here, not surfaced.
+    pong_expected: bool,
+    /// A keepalive send stalled; the transport is dropped without a flush.
+    broken: bool,
 }
 
 impl MaybeSignedWebSocket {
@@ -154,6 +158,8 @@ impl MaybeSignedWebSocket {
             inner,
             keepalive: keepalive_interval_from_env(),
             last_sent: tokio::time::Instant::now(),
+            pong_expected: false,
+            broken: false,
         }
     }
 
@@ -205,9 +211,17 @@ impl MaybeSignedWebSocket {
         let Some(interval) = self.keepalive else {
             return self.recv_raw().await;
         };
+        if self.broken {
+            return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
+        }
         loop {
             let due = self.last_sent + interval;
             match tokio::time::timeout_at(due, self.recv_raw()).await {
+                Ok(Ok(Some(Message::Pong(_)))) if self.pong_expected => {
+                    // Answer to our keepalive Ping; callers must not see it
+                    // (several treat any non-text frame as a disconnect).
+                    self.pong_expected = false;
+                }
                 Ok(result) => return result,
                 Err(_) => {
                     match tokio::time::timeout(
@@ -216,9 +230,10 @@ impl MaybeSignedWebSocket {
                     )
                     .await
                     {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => self.pong_expected = true,
                         Ok(Err(error)) => return Err(error),
                         Err(_) => {
+                            self.broken = true;
                             return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
                         }
                     }
@@ -228,6 +243,11 @@ impl MaybeSignedWebSocket {
     }
 
     pub async fn close(&mut self) -> anyhow::Result<()> {
+        if self.broken {
+            // A flush would block on the same stalled write; dropping the
+            // socket tears the transport down.
+            return Ok(());
+        }
         match &mut self.inner {
             WebSocketInner::Plain(ws) => SinkExt::close(ws).await.map_err(anyhow::Error::from),
             WebSocketInner::Signed(ws) => ws.close().await,
@@ -293,6 +313,62 @@ mod tests {
 
     use super::*;
 
+    async fn serve_forwarding(
+        keepalive: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let tx = tx.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let mut socket =
+                            MaybeSignedWebSocket::new(WebSocketInner::Plain(Box::new(socket)));
+                        socket.keepalive = Some(keepalive);
+                        while let Ok(Some(msg)) = socket.recv().await {
+                            let label = match msg {
+                                Message::Text(t) => format!("text:{}", t.as_str()),
+                                Message::Pong(_) => "pong".to_string(),
+                                _ => "other".to_string(),
+                            };
+                            let _ = tx.send(label);
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn keepalive_pong_is_not_surfaced_to_caller() {
+        use futures_util::SinkExt as _;
+        let (addr, mut rx) = serve_forwarding(Duration::from_millis(100)).await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        // tungstenite queues an automatic Pong while we read the Ping.
+        let ping = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ping, ClientMessage::Ping(_)));
+        client.send(ClientMessage::Text("hi".into())).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, "text:hi", "Pong must not reach the handler");
+    }
+
     async fn serve(keepalive: Option<Duration>) -> std::net::SocketAddr {
         async fn handler(
             ws: WebSocketUpgrade,
@@ -306,6 +382,7 @@ mod tests {
                         break;
                     }
                 }
+                let _ = socket.close().await;
             })
         }
         let app = Router::new().route("/", get(handler)).with_state(keepalive);
@@ -346,15 +423,20 @@ mod tests {
             .await
             .unwrap();
         client.close(None).await.unwrap();
-        let end = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(Ok(m)) = client.next().await {
-                if matches!(m, ClientMessage::Close(_)) {
-                    return true;
+        let got_close = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client.next().await {
+                    Some(Ok(ClientMessage::Close(_))) => return true,
+                    Some(Ok(_)) => {}
+                    Some(Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)) | None => {
+                        return true;
+                    }
+                    Some(Err(_)) => return false,
                 }
             }
-            true
         })
-        .await;
-        assert!(end.is_ok());
+        .await
+        .expect("close handshake within timeout");
+        assert!(got_close, "close handshake must complete, not reset");
     }
 }
