@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -18,6 +19,22 @@ use relay_control::signing::{RelaySigningService, RequestSignature};
 use relay_ws::{SignedAxumSocket, signed_axum_websocket};
 
 use crate::{DeploymentImpl, middleware::RelayRequestSignatureContext};
+
+/// Default idle interval after which a keepalive Ping is sent. Cloudflare drops
+/// websockets that carry no traffic for ~100-125s, so this must stay well below.
+const DEFAULT_KEEPALIVE_SECS: u64 = 30;
+/// Env override for the keepalive interval in seconds; `0` disables keepalive.
+const KEEPALIVE_ENV: &str = "VK_WS_KEEPALIVE_SECS";
+/// A keepalive send must not park a stream task on a half-open peer.
+const KEEPALIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn keepalive_interval_from_env() -> Option<Duration> {
+    let secs = std::env::var(KEEPALIVE_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEPALIVE_SECS);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
 
 struct RelaySigningContext {
     request_signature: RequestSignature,
@@ -120,16 +137,26 @@ impl SignedWsUpgrade {
                 }
                 None => WebSocketInner::Plain(Box::new(socket)),
             };
-            callback(MaybeSignedWebSocket { inner }).await;
+            callback(MaybeSignedWebSocket::new(inner)).await;
         })
     }
 }
 
 pub struct MaybeSignedWebSocket {
     inner: WebSocketInner,
+    keepalive: Option<Duration>,
+    last_sent: tokio::time::Instant,
 }
 
 impl MaybeSignedWebSocket {
+    fn new(inner: WebSocketInner) -> Self {
+        Self {
+            inner,
+            keepalive: keepalive_interval_from_env(),
+            last_sent: tokio::time::Instant::now(),
+        }
+    }
+
     /// Whether this socket wraps every frame in a signed envelope.
     ///
     /// Callers need this to know whether WebSocket **control** frames are
@@ -141,7 +168,7 @@ impl MaybeSignedWebSocket {
         matches!(self.inner, WebSocketInner::Signed(_))
     }
 
-    pub async fn send(&mut self, message: Message) -> anyhow::Result<()> {
+    async fn send_raw(&mut self, message: Message) -> anyhow::Result<()> {
         match &mut self.inner {
             WebSocketInner::Plain(ws) => SinkExt::send(ws, message)
                 .await
@@ -150,7 +177,13 @@ impl MaybeSignedWebSocket {
         }
     }
 
-    pub async fn recv(&mut self) -> anyhow::Result<Option<Message>> {
+    pub async fn send(&mut self, message: Message) -> anyhow::Result<()> {
+        let result = self.send_raw(message).await;
+        self.last_sent = tokio::time::Instant::now();
+        result
+    }
+
+    async fn recv_raw(&mut self) -> anyhow::Result<Option<Message>> {
         match &mut self.inner {
             WebSocketInner::Plain(ws) => match ws.next().await {
                 Some(Ok(msg)) => Ok(Some(msg)),
@@ -158,6 +191,39 @@ impl MaybeSignedWebSocket {
                 None => Ok(None),
             },
             WebSocketInner::Signed(ws) => ws.recv().await,
+        }
+    }
+
+    /// Receive the next frame. While the connection is otherwise idle (nothing
+    /// sent for the keepalive interval) a `Ping` is sent so intermediaries such
+    /// as Cloudflare do not cull the socket. A failed ping is returned as an
+    /// error, which callers already treat as a closed stream.
+    ///
+    /// On a relay-signed socket the ping travels inside a signed envelope and
+    /// is dropped by the receiver, so it never surfaces as data.
+    pub async fn recv(&mut self) -> anyhow::Result<Option<Message>> {
+        let Some(interval) = self.keepalive else {
+            return self.recv_raw().await;
+        };
+        loop {
+            let due = self.last_sent + interval;
+            match tokio::time::timeout_at(due, self.recv_raw()).await {
+                Ok(result) => return result,
+                Err(_) => {
+                    match tokio::time::timeout(
+                        KEEPALIVE_SEND_TIMEOUT,
+                        self.send(Message::Ping(Default::default())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => {
+                            return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -216,5 +282,79 @@ impl Sink<Message> for MaybeSignedWebSocket {
             WebSocketInner::Plain(ws) => Pin::new(ws).poll_close(cx).map_err(anyhow::Error::from),
             WebSocketInner::Signed(ws) => Pin::new(ws).poll_close(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Router, extract::ws::WebSocketUpgrade, response::Response, routing::get};
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    use super::*;
+
+    async fn serve(keepalive: Option<Duration>) -> std::net::SocketAddr {
+        async fn handler(
+            ws: WebSocketUpgrade,
+            axum::extract::State(keepalive): axum::extract::State<Option<Duration>>,
+        ) -> Response {
+            ws.on_upgrade(move |socket| async move {
+                let mut socket = MaybeSignedWebSocket::new(WebSocketInner::Plain(Box::new(socket)));
+                socket.keepalive = keepalive;
+                while let Ok(Some(msg)) = socket.recv().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+        }
+        let app = Router::new().route("/", get(handler)).with_state(keepalive);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    #[tokio::test]
+    async fn idle_socket_receives_ping_after_interval() {
+        let addr = serve(Some(Duration::from_millis(100))).await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("ping within timeout")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(msg, ClientMessage::Ping(_)), "got {msg:?}");
+    }
+
+    #[tokio::test]
+    async fn keepalive_disabled_sends_no_ping() {
+        let addr = serve(None).await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(Duration::from_millis(400), client.next()).await;
+        assert!(res.is_err(), "unexpected frame: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn still_closes_cleanly_when_client_closes() {
+        let addr = serve(Some(Duration::from_millis(100))).await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        client.close(None).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(m)) = client.next().await {
+                if matches!(m, ClientMessage::Close(_)) {
+                    return true;
+                }
+            }
+            true
+        })
+        .await;
+        assert!(end.is_ok());
     }
 }
