@@ -1359,37 +1359,74 @@ fi
 # The keyring runs in the foreground of this session, never daemonized: a
 # daemonized keyring detaches from dbus-run-session and outlives it (one leaked
 # process per invocation). We start it, wait until it owns the secret service
-# on this session's bus, run the tool as a tracked child, and always stop both
-# when the tool exits or the wrapper is signalled.
+# on this session's bus, run the tool as a tracked child, and stop everything
+# we started when the tool exits, when we are signalled, or when the
+# dbus-run-session above us dies (a caller that kills only the wrapper pid
+# reaches dbus-run-session, which forwards nothing).
 exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
-  ready="$XDG_RUNTIME_DIR/vk-keyring-ready.$$"
+  session=$PPID
+  me=$$
   kr=
   tool=
+  watch=
+  bus=
+  orphan=
+  ready=
   cleanup() {{
+    [ -z "$watch" ] || kill "$watch" 2>/dev/null || true
     [ -z "$tool" ] || kill "$tool" 2>/dev/null || true
     if [ -n "$kr" ]; then
       kill "$kr" 2>/dev/null || true
       wait "$kr" 2>/dev/null || true
     fi
-    rm -f "$ready"
+    # dbus-run-session normally stops its bus; with it gone, we must.
+    [ -z "$orphan" ] || [ -z "$bus" ] || kill "$bus" 2>/dev/null || true
+    [ -z "$ready" ] || rm -f "$ready"
   }}
   trap cleanup EXIT
   trap "exit 143" HUP INT TERM
+  trap "orphan=1; exit 143" USR1
   fail() {{
     echo "{prefix} VK_ENTRA_KEYRING_DAEMON ($1)" >&2
     exit {exit}
   }}
-  : > "$ready"
-  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >"$ready" 2>/dev/null &
-  kr=$!
-  shift 2
+  # Watchdog: once we are reparented, dbus-run-session is gone.
+  (
+    while :; do
+      if [ -r "/proc/$me/stat" ]; then
+        read -r _ _ _ parent _ < "/proc/$me/stat" || parent=
+        [ "$parent" = "$session" ] || break
+      else
+        kill -0 "$session" 2>/dev/null || break
+      fi
+      sleep 1
+    done
+    kill -USR1 "$me" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  watch=$!
   # Ready means the secret service is on the bus, not merely that the daemon
   # printed its environment. dbus-send ships beside dbus-run-session; without
-  # it, fall back to that announcement.
+  # it, fall back to that announcement, in a file swept if a run is killed.
   send="${{VK_ENTRA_DBUS_RUN_SESSION%/*}}/dbus-send"
+  ask() {{
+    "$send" --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus "org.freedesktop.DBus.$1" "string:$2" 2>/dev/null
+  }}
+  out=/dev/null
+  if [ ! -x "$send" ]; then
+    for stale in "$XDG_RUNTIME_DIR"/vk-keyring-ready.*; do
+      [ -e "$stale" ] || continue
+      kill -0 "${{stale##*.}}" 2>/dev/null || rm -f "$stale"
+    done
+    ready="$XDG_RUNTIME_DIR/vk-keyring-ready.$$"
+    : > "$ready"
+    out=$ready
+  fi
+  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >"$out" 2>/dev/null &
+  kr=$!
+  shift 2
   up() {{
-    if [ -x "$send" ]; then
-      case "$("$send" --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null)" in
+    if [ -z "$ready" ]; then
+      case "$(ask NameHasOwner org.freedesktop.secrets)" in
         *"boolean true"*) return 0 ;;
       esac
       return 1
@@ -1403,9 +1440,16 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     sleep 0.1
     n=$((n + 1))
   done
-  # Gone before the tool runs: a hung tool is killed with SIGKILL, which no
-  # trap sees, and the runtime dir may be a persistent /tmp fallback.
-  rm -f "$ready"
+  if [ -z "$ready" ]; then
+    bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
+    bus=${{bus##*uint32 }}
+    case "$bus" in ""|*[!0-9]*) bus= ;; esac
+  else
+    # Gone before the tool runs: a hung tool may be SIGKILLed, which no trap
+    # sees, and the runtime dir may be a persistent /tmp fallback.
+    rm -f "$ready"
+    ready=
+  fi
   # In the background so a signal reaches our traps instead of waiting for the
   # tool; an async command would get /dev/null as stdin, so pass ours through.
   exec 3<&0
@@ -2336,6 +2380,96 @@ mod tests {
             Some("runtime dependency unavailable: VK_ENTRA_KEYRING_DAEMON (exited during startup)")
         );
         assert!(!stderr.contains(&*root.to_string_lossy()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn killing_only_the_launcher_still_stops_the_session() {
+        let (_dir, root, binary, wrapper) = graph_cli_wrapper_fixture();
+        // Like the real dbus-run-session: the session runs as a *child* of the
+        // launcher, which forwards no signal to it.
+        std::fs::write(
+            root.join("dbus-run-session"),
+            "#!/bin/sh\nshift\n\"$@\" &\nwait $!\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/tool-pid\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        // A readiness file left by a killed run is swept by the next one.
+        let runtime = root.join(format!("vk-runtime-{}", current_uid()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let stale = runtime.join("vk-keyring-ready.2147483646");
+        std::fs::write(&stale, "").unwrap();
+
+        let mut command = std::process::Command::new(&wrapper);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("TMPDIR", &root)
+            .env("VK_ENTRA_DBUS_RUN_SESSION", root.join("dbus-run-session"))
+            .env("VK_ENTRA_KEYRING_DAEMON", root.join("gnome-keyring-daemon"))
+            .env("VK_ENTRA_LIBSECRET_LIB", root.join("lib"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut launcher = None;
+        for _ in 0..50 {
+            match command.spawn() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                result => {
+                    launcher = Some(result.unwrap());
+                    break;
+                }
+            }
+        }
+        let mut launcher = launcher.expect("wrapper never started");
+        let read_pid = |name: &str| {
+            for _ in 0..250 {
+                if let Ok(pid) = std::fs::read_to_string(root.join(name))
+                    && !pid.trim().is_empty()
+                {
+                    return pid.trim().to_string();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("{name} never written");
+        };
+        let tool = read_pid("tool-pid");
+        let keyring = read_pid("keyring-pid");
+        assert!(!stale.exists(), "stale readiness file was not swept");
+
+        // SIGKILL the launcher pid alone: nothing can be forwarded.
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+
+        let alive = |pid: &str| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        let mut left = true;
+        // The watchdog polls once a second.
+        for _ in 0..200 {
+            left = alive(&tool) || alive(&keyring);
+            if !left {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            !left,
+            "keyring {keyring} or tool {tool} outlived the killed launcher"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_uid() -> String {
+        let out = std::process::Command::new("id").arg("-u").output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     #[cfg(unix)]
