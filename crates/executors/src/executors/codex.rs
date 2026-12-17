@@ -62,7 +62,7 @@ mod tests {
             .collect();
         assert_eq!(astra_6_3_default, ["medium"]);
 
-        let actual: Vec<_> = models
+        let all: Vec<_> = models
             .iter()
             .map(|model| {
                 let efforts = model["reasoning_options"]
@@ -78,6 +78,19 @@ mod tests {
                 )
             })
             .collect();
+
+        // Speed variants (`-fast`, `-ultrafast`) mirror their Standard model's
+        // reasoning options; their ids are pinned by
+        // `model_list_offers_documented_speed_variants`.
+        let (variants, actual): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|(id, _, _)| super::resolve_model(Some(id)).1.is_some());
+        for (id, _, efforts) in &variants {
+            let base = super::resolve_model(Some(id)).0.unwrap();
+            let base_efforts = &actual.iter().find(|(b, _, _)| *b == base).unwrap().2;
+            assert_eq!(efforts, base_efforts, "{id} reasoning options");
+        }
+        assert_eq!(variants.len(), 12);
 
         assert_eq!(
             actual,
@@ -559,6 +572,90 @@ mod tests {
     }
 
     #[test]
+    fn resolve_model_maps_speed_suffixes_to_service_tiers() {
+        use super::{CodexSpeed, resolve_model};
+
+        assert_eq!(resolve_model(None), (None, None));
+        assert_eq!(
+            resolve_model(Some("gpt-6.2-sol")),
+            (Some("gpt-6.2-sol"), None)
+        );
+        assert_eq!(
+            resolve_model(Some("gpt-6.2-sol-fast")),
+            (Some("gpt-6.2-sol"), Some(CodexSpeed::Fast))
+        );
+        assert_eq!(
+            resolve_model(Some("gpt-6.2-sol-ultrafast")),
+            (Some("gpt-6.2-sol"), Some(CodexSpeed::Ultrafast))
+        );
+        assert_eq!(CodexSpeed::Fast.service_tier(), "fast");
+        assert_eq!(CodexSpeed::Ultrafast.service_tier(), "ultrafast");
+        assert_eq!(
+            CodexSpeed::from_service_tier("priority"),
+            Some(CodexSpeed::Fast)
+        );
+        assert_eq!(CodexSpeed::from_service_tier("flex"), None);
+    }
+
+    #[test]
+    fn thread_start_params_carry_variant_service_tier() {
+        let codex = |model: &str| super::Codex {
+            model: Some(model.to_string()),
+            ..serde_json::from_value(serde_json::json!({})).unwrap()
+        };
+        let cwd = std::path::Path::new("/workspace");
+
+        let params = codex("gpt-6.2-astra-ultrafast").build_thread_start_params(cwd);
+        assert_eq!(params.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(params.service_tier, Some(Some("ultrafast".to_string())));
+
+        let params = codex("gpt-6.3-astra-fast").build_thread_start_params(cwd);
+        assert_eq!(params.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(params.service_tier, Some(Some("fast".to_string())));
+
+        let params = codex("gpt-6.3-astra").build_thread_start_params(cwd);
+        assert_eq!(params.service_tier, None);
+    }
+
+    #[test]
+    fn model_list_offers_documented_speed_variants() {
+        use crate::model_selector::ReasoningOption;
+
+        let reasoning = ReasoningOption::from_names(["low".to_string()]);
+        let models = super::codex_models(&reasoning, &reasoning, &reasoning);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+
+        for id in [
+            "gpt-6.3-astra-fast",
+            "gpt-6.2-astra-fast",
+            "gpt-6.2-astra-ultrafast",
+            "gpt-6.2-sol-ultrafast",
+            "gpt-6.1-sol-ultrafast",
+            "gpt-6.1-terra-fast",
+            "gpt-6-astra-ultrafast",
+            "gpt-6-sol-fast",
+            "gpt-6-luna-fast",
+        ] {
+            assert!(ids.contains(&id), "missing {id}");
+        }
+        for id in [
+            "gpt-6.3-astra-ultrafast",
+            "gpt-6.1-terra-ultrafast",
+            "gpt-6-sol-ultrafast",
+            "gpt-6-luna-ultrafast",
+            "gpt-5.6-sol-fast",
+        ] {
+            assert!(!ids.contains(&id), "unexpected {id}");
+        }
+        let ultra = models
+            .iter()
+            .find(|m| m.id == "gpt-6.2-sol-ultrafast")
+            .unwrap();
+        assert_eq!(ultra.name, "GPT-6.2 Sol Ultrafast");
+        assert_eq!(ultra.reasoning_options.len(), 1);
+    }
+
+    #[test]
     fn resume_params_from_preserves_thread_start_params() {
         use std::collections::HashMap;
 
@@ -633,11 +730,110 @@ mod tests {
     }
 }
 
-pub(crate) fn resolve_model(model: Option<&str>) -> (Option<&str>, bool) {
-    match model.and_then(|m| m.strip_suffix("-fast")) {
-        Some(base) => (Some(base), true),
-        None => (model, false),
+/// Codex inference speed above Standard, chosen per session through a
+/// model-id suffix (`gpt-6.2-sol-ultrafast`) or globally through `/fast` and
+/// `/ultrafast`. Each maps to a Codex catalog service-tier id; Codex drops a
+/// tier the model does not advertise (with a warning) rather than failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexSpeed {
+    Fast,
+    Ultrafast,
+}
+
+impl CodexSpeed {
+    /// Longest suffix first: `-ultrafast` must win over `-fast`.
+    const ALL: [Self; 2] = [Self::Ultrafast, Self::Fast];
+
+    pub(crate) const fn service_tier(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
     }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Ultrafast => "Ultrafast",
+        }
+    }
+
+    const fn model_suffix(self) -> &'static str {
+        match self {
+            Self::Fast => "-fast",
+            Self::Ultrafast => "-ultrafast",
+        }
+    }
+
+    /// Parse a service tier read back from Codex config. `priority` is the
+    /// pre-rename spelling of Fast and still accepted by Codex.
+    pub(crate) fn from_service_tier(tier: &str) -> Option<Self> {
+        match tier {
+            "fast" | "priority" => Some(Self::Fast),
+            "ultrafast" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+}
+
+/// Split a speed-variant model id into the real Codex model and its speed.
+pub(crate) fn resolve_model(model: Option<&str>) -> (Option<&str>, Option<CodexSpeed>) {
+    let Some(model) = model else {
+        return (None, None);
+    };
+    CodexSpeed::ALL
+        .into_iter()
+        .find_map(|speed| {
+            model
+                .strip_suffix(speed.model_suffix())
+                .map(|base| (Some(base), Some(speed)))
+        })
+        .unwrap_or((Some(model), None))
+}
+
+/// Speeds each model supports, per learn.chatgpt.com/docs/pricing#speed-multipliers.
+const FAST: &[CodexSpeed] = &[CodexSpeed::Fast];
+const FAST_AND_ULTRAFAST: &[CodexSpeed] = &[CodexSpeed::Fast, CodexSpeed::Ultrafast];
+
+/// The Codex model picker. Every supported speed is listed as its own
+/// `<model>-<speed>` entry directly after the Standard model, because the
+/// model selector has no separate speed axis; [`resolve_model`] maps the
+/// suffix back to a service tier when the thread starts.
+fn codex_models(
+    max: &[ReasoningOption],
+    ultra: &[ReasoningOption],
+    persistent: &[ReasoningOption],
+) -> Vec<ModelInfo> {
+    let base: [(&str, &str, &[ReasoningOption], &[CodexSpeed]); 11] = [
+        ("gpt-6.3-astra", "GPT-6.3 Astra", persistent, FAST),
+        ("gpt-6.2-astra", "GPT-6.2 Astra", ultra, FAST_AND_ULTRAFAST),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", ultra, FAST_AND_ULTRAFAST),
+        ("gpt-6.1-sol", "GPT-6.1 Sol", ultra, FAST_AND_ULTRAFAST),
+        ("gpt-6.1-terra", "GPT-6.1 Terra", ultra, FAST),
+        ("gpt-6-astra", "GPT-6 Astra", ultra, FAST_AND_ULTRAFAST),
+        ("gpt-6-sol", "GPT-6 Sol", ultra, FAST),
+        ("gpt-6-luna", "GPT-6 Luna", max, FAST),
+        ("gpt-5.6-sol", "GPT-5.6 Sol", ultra, &[]),
+        ("gpt-5.6-terra", "GPT-5.6 Terra", ultra, &[]),
+        ("gpt-5.6-luna", "GPT-5.6 Luna", max, &[]),
+    ];
+    base.into_iter()
+        .flat_map(|(id, name, reasoning, speeds)| {
+            let standard = ModelInfo {
+                id: id.to_string(),
+                name: name.to_string(),
+                provider_id: None,
+                reasoning_options: reasoning.to_vec(),
+            };
+            let variants = speeds.iter().map(move |speed| ModelInfo {
+                id: format!("{id}{}", speed.model_suffix()),
+                name: format!("{name} {}", speed.label()),
+                provider_id: None,
+                reasoning_options: reasoning.to_vec(),
+            });
+            std::iter::once(standard).chain(variants)
+        })
+        .collect()
 }
 
 /// Told to Codex whenever a thread starts, because closing its in-turn
@@ -1196,74 +1392,11 @@ impl StandardCodingAgentExecutor for Codex {
         let options = ExecutorDiscoveredOptions {
             model_selector: ModelSelectorConfig {
                 model_aliases: Default::default(),
-                models: vec![
-                    ModelInfo {
-                        id: "gpt-6.3-astra".to_string(),
-                        name: "GPT-6.3 Astra".to_string(),
-                        provider_id: None,
-                        reasoning_options: persistent_reasoning_options,
-                    },
-                    ModelInfo {
-                        id: "gpt-6.2-astra".to_string(),
-                        name: "GPT-6.2 Astra".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-6.2-sol".to_string(),
-                        name: "GPT-6.2 Sol".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-6.1-sol".to_string(),
-                        name: "GPT-6.1 Sol".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-6.1-terra".to_string(),
-                        name: "GPT-6.1 Terra".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-6-astra".to_string(),
-                        name: "GPT-6 Astra".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-6-sol".to_string(),
-                        name: "GPT-6 Sol".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-6-luna".to_string(),
-                        name: "GPT-6 Luna".to_string(),
-                        provider_id: None,
-                        reasoning_options: max_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-5.6-sol".to_string(),
-                        name: "GPT-5.6 Sol".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options.clone(),
-                    },
-                    ModelInfo {
-                        id: "gpt-5.6-terra".to_string(),
-                        name: "GPT-5.6 Terra".to_string(),
-                        provider_id: None,
-                        reasoning_options: ultra_reasoning_options,
-                    },
-                    ModelInfo {
-                        id: "gpt-5.6-luna".to_string(),
-                        name: "GPT-5.6 Luna".to_string(),
-                        provider_id: None,
-                        reasoning_options: max_reasoning_options,
-                    },
-                ],
+                models: codex_models(
+                    &max_reasoning_options,
+                    &ultra_reasoning_options,
+                    &persistent_reasoning_options,
+                ),
                 permissions: vec![
                     PermissionPolicy::Auto,
                     PermissionPolicy::Supervised,
@@ -1297,7 +1430,13 @@ impl StandardCodingAgentExecutor for Codex {
                 SlashCommandDescription {
                     name: "fast".to_string(),
                     description: Some(
-                        "toggle fast mode for highest speed inference (2× plan usage). Use `/fast on` or `/fast off` to set explicitly".to_string(),
+                        "toggle Fast speed (2-2.5× plan usage). Repeat to return to Standard, or use `/fast on` / `/fast off`".to_string(),
+                    ),
+                },
+                SlashCommandDescription {
+                    name: "ultrafast".to_string(),
+                    description: Some(
+                        "toggle Ultrafast speed, up to 4.5× faster (6-8× plan usage; GPT-6.2 Astra/Sol, GPT-6.1 Sol, GPT-6 Astra). Repeat to return to Standard, or use `/ultrafast on` / `/ultrafast off`".to_string(),
                     ),
                 },
             ],
@@ -1466,12 +1605,8 @@ impl Codex {
             );
         }
 
-        let (model, is_fast) = resolve_model(self.model.as_deref());
-        let service_tier = if is_fast {
-            Some(Some("fast".to_string()))
-        } else {
-            None
-        };
+        let (model, speed) = resolve_model(self.model.as_deref());
+        let service_tier = speed.map(|speed| Some(speed.service_tier().to_string()));
 
         ThreadStartParams {
             model: model.map(|m| m.to_string()),
