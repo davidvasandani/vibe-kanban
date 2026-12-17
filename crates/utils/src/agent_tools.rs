@@ -33,6 +33,15 @@ pub const RUNTIME_DEPENDENCY_MESSAGE_PREFIX: &str = "vibe-kanban: runtime depend
 /// without launching anything.
 pub const CHECK_MODE_ENV: &str = "VK_CLI_TOOL_CHECK";
 
+/// The service has no session bus. A child that reaches libsecret with none in
+/// its environment makes `dbus-launch` autolaunch a fresh `dbus-daemon` (and
+/// sometimes a keyring) that is reparented to init and never exits, so every
+/// child we spawn that does not bring its own bus pins this to "disabled".
+/// Wrappers that need a bus start one with `dbus-run-session`, which sets the
+/// variable for its own child and so overrides this.
+pub const NO_SESSION_BUS_VAR: &str = "DBUS_SESSION_BUS_ADDRESS";
+pub const NO_SESSION_BUS_VALUE: &str = "disabled:";
+
 const SHELL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Long enough for a .NET tool behind dbus-run-session to print its version.
 pub const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -333,6 +342,7 @@ async fn run(
         .args(args)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
+        .env(NO_SESSION_BUS_VAR, NO_SESSION_BUS_VALUE)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

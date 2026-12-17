@@ -145,6 +145,11 @@ impl AzCli {
         self.ensure_available()?;
         let az = resolve_executable_path_blocking("az").ok_or(AzCliError::NotAvailable)?;
         let mut cmd = Command::new(&az);
+        // No session bus: libsecret would otherwise autolaunch a dbus-daemon per call.
+        cmd.env(
+            utils::agent_tools::NO_SESSION_BUS_VAR,
+            utils::agent_tools::NO_SESSION_BUS_VALUE,
+        );
 
         if let Some(d) = dir {
             cmd.current_dir(d);

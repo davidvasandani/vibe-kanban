@@ -26,8 +26,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use ts_rs::TS;
 use utils::{
     agent_tools::{
-        self, AgentToolCheck, CHECK_MODE_ENV, RUNTIME_DEPENDENCY_MESSAGE_PREFIX,
-        RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT,
+        self, AgentToolCheck, CHECK_MODE_ENV, NO_SESSION_BUS_VALUE, NO_SESSION_BUS_VAR,
+        RUNTIME_DEPENDENCY_MESSAGE_PREFIX, RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT,
     },
     assets::cli_tools_dir,
     shell::resolve_executable_path,
@@ -740,6 +740,7 @@ async fn probe_version(path: &Path, args: &[&str]) -> Option<String> {
         VERSION_PROBE_TIMEOUT,
         tokio::process::Command::new(path)
             .args(args)
+            .env(NO_SESSION_BUS_VAR, NO_SESSION_BUS_VALUE)
             .kill_on_drop(true)
             .output(),
     )
@@ -972,7 +973,12 @@ async fn probe_auth_with_output(
         );
     };
     let mut command = tokio::process::Command::new(executable);
-    command.args(probe_args).env_clear();
+    // No session bus: a probe that reaches libsecret would otherwise autolaunch
+    // a dbus-daemon that outlives it. A wrapper that needs a bus starts its own.
+    command
+        .args(probe_args)
+        .env_clear()
+        .env(NO_SESSION_BUS_VAR, NO_SESSION_BUS_VALUE);
     for key in [
         "HOME",
         "USER",
@@ -1348,10 +1354,29 @@ if [ ! -f "$PW" ]; then
 ' > "$PW")
 fi
 
+# The keyring runs in the foreground of this session, never daemonized: a
+# daemonized keyring detaches from dbus-run-session and outlives it (one leaked
+# process per invocation). We start it, wait until it has announced itself,
+# run the tool as a child, and always stop the keyring when the tool exits.
 exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
-  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --daemonize --unlock --components=secrets >/dev/null 2>&1 || true
+  ready="$XDG_RUNTIME_DIR/vk-keyring-ready.$$"
+  : > "$ready"
+  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >"$ready" 2>/dev/null &
+  kr=$!
+  cleanup() {{
+    kill "$kr" 2>/dev/null || true
+    wait "$kr" 2>/dev/null || true
+    rm -f "$ready"
+  }}
+  trap cleanup EXIT
+  trap "exit 143" HUP INT TERM
   shift 2
-  exec "$0" "$@"
+  n=0
+  while [ ! -s "$ready" ] && [ "$n" -lt 50 ] && kill -0 "$kr" 2>/dev/null; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  "$0" "$@"
 ' "$BIN" x "$PW" "$@"
 "#,
         bin = q(binary),
@@ -2055,7 +2080,12 @@ mod tests {
             "dbus-run-session",
             "touch \"$(dirname \"$0\")/dbus-ran\"\nshift\nexec \"$@\"",
         );
-        exe("gnome-keyring-daemon", "cat >/dev/null");
+        // Stand-in keyring: records its pid, announces itself like the real
+        // one, then lingers like a daemon would until it is killed.
+        exe(
+            "gnome-keyring-daemon",
+            "echo $$ > \"$(dirname \"$0\")/keyring-pid\"\necho GNOME_KEYRING_CONTROL=x\ncat >/dev/null\nexec sleep 60",
+        );
         let binary = exe("mgc-beta", "printf '%s' \"$*\"\nexit 7");
         let wrapper = root.join("mgc-beta-wrapper");
         std::fs::write(
@@ -2212,6 +2242,19 @@ mod tests {
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), "users list");
         assert!(root.join("dbus-ran").exists());
+        // The keyring belongs to the session: once the tool is done, none is
+        // left behind (daemonizing it leaked one process per invocation).
+        let pid = std::fs::read_to_string(root.join("keyring-pid"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "keyring daemon {pid} outlived the wrapper");
         // Credential isolation is part of the contract: the keyring and the
         // MSAL cache stay in the wrapper-owned paths beside the tool.
         assert!(root.join(".keyring-password").exists());
@@ -2221,6 +2264,24 @@ mod tests {
         assert!(script.contains(&format!("BIN={}", quoted(&binary))));
         assert!(script.contains(&format!("PW={}", quoted(&root.join(".keyring-password")))));
         assert!(script.contains(&format!("XDG_DATA_HOME={}", quoted(&root.join("state")))));
+    }
+
+    #[tokio::test]
+    async fn version_probes_cannot_autolaunch_a_session_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tool");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s' \"${NO_SESSION_BUS_VAR}\"\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let line = probe_version(&script, &[]).await;
+        assert_eq!(line.as_deref(), Some(NO_SESSION_BUS_VALUE));
     }
 
     #[test]
