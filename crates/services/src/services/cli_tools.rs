@@ -1460,12 +1460,14 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     reap "$watch"
     stop "$tool" "$tool_id"
     stop "$kr" "$kr_id"
+    [ -z "$ctl" ] || rm -rf "$ctl"
     # dbus-run-session normally stops its bus; with it gone, we must. Checked
-    # last: the launcher may have died since the watchdog looked, or while
-    # the children above were being stopped.
+    # as the very last step, since the launcher may have died since the
+    # watchdog looked. (Stopping the bus unconditionally would close even
+    # this last instant, but makes dbus-run-session print a spurious
+    # "dbus-daemon exited" on every run.)
     [ -n "$orphan" ] || ! orphaned || orphan=1
     [ -z "$orphan" ] || [ -z "$bus" ] || ! running "$bus" "$bus_id" || kill "$bus" 2>/dev/null || true
-    [ -z "$ctl" ] || rm -rf "$ctl"
   }}
   trap cleanup EXIT
   trap "exit 143" HUP INT TERM
@@ -1512,9 +1514,12 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   # process is verifiably gone, never anything else.
   # A unix socket path is capped at 108 bytes: keep the parent short and the
   # entry name bounded (host as a checksum), so .../<entry>/control fits.
+  # Measured in bytes, as the limit is. The /tmp fallback has a predictable
+  # name, so it must be a real directory of ours, never a symlink.
   keyrings="$XDG_RUNTIME_DIR/vk-keyrings"
-  [ "${{#keyrings}}" -le 60 ] || keyrings="/tmp/vk-keyrings-$(id -u)"
-  mkdir -p "$keyrings" && [ -O "$keyrings" ] && chmod 700 "$keyrings" ||
+  [ "$(printf %s "$keyrings" | wc -c)" -le 60 ] || keyrings="/tmp/vk-keyrings-$(id -u)"
+  [ ! -L "$keyrings" ] && mkdir -p "$keyrings" && [ ! -L "$keyrings" ] &&
+    [ -O "$keyrings" ] && chmod 700 "$keyrings" ||
     fail VK_ENTRA_KEYRING_DAEMON "no private control directory"
   host=$(uname -n 2>/dev/null | cksum)
   host=${{host%% *}}
@@ -2563,6 +2568,36 @@ mod tests {
         // Linux's sun_path holds 108 bytes, terminator included.
         assert!(format!("{ctl}/control").len() < 108, "{ctl}");
         assert!(ctl.starts_with("/tmp/vk-keyrings-"), "{ctl}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_keyring_parent_is_refused() {
+        let (_dir, root, _, wrapper) = graph_cli_wrapper_fixture();
+        let runtime = root.join("runtime");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, runtime.join("vk-keyrings")).unwrap();
+        let out = run_graph_cli_wrapper(
+            &wrapper,
+            &[
+                ("VK_ENTRA_DBUS_RUN_SESSION", &root.join("dbus-run-session")),
+                (
+                    "VK_ENTRA_KEYRING_DAEMON",
+                    &root.join("gnome-keyring-daemon"),
+                ),
+                ("VK_ENTRA_LIBSECRET_LIB", &root.join("lib")),
+                ("XDG_RUNTIME_DIR", &runtime),
+            ],
+            false,
+        );
+        assert_eq!(out.status.code(), Some(RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT));
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("VK_ENTRA_KEYRING_DAEMON (no private control directory)")
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
