@@ -720,7 +720,7 @@ pub fn apply_stream_omit_policy(diff: &mut Diff, budget: &Arc<DiffBudget>, stats
         size += s.len();
     }
 
-    if size == 0 {
+    if diff.old_content.is_none() && diff.new_content.is_none() {
         return;
     }
 
@@ -916,6 +916,17 @@ mod budget_tests {
             }
         }
         assert_eq!(omitted, 3);
+    }
+
+    #[test]
+    fn empty_files_count_toward_the_file_cap() {
+        let budget = Arc::new(DiffBudget::default());
+        let mut last = diff_with("");
+        for _ in 0..=MAX_INLINE_DIFF_FILES {
+            last = diff_with("");
+            apply_stream_omit_policy(&mut last, &budget, false);
+        }
+        assert!(last.content_omitted);
     }
 
     #[test]
