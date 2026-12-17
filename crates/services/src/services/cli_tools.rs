@@ -1374,7 +1374,9 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   session=$1
   me=$$
   kr=
+  kr_id=
   tool=
+  tool_id=
   watch=
   bus=
   orphan=
@@ -1391,28 +1393,50 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   reap() {{
     [ -z "$1" ] || {{ kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }}
   }}
-  # Our child $1 is still running (a zombie awaiting our wait is not).
+  # Identity of pid $1: its start time, if it is alive and not a zombie;
+  # empty otherwise. Recorded at launch and compared before every signal,
+  # because the shell may reap a child behind our back and its pid can then
+  # be reused by an unrelated process.
+  ident() {{
+    s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    s=${{s##*) }}
+    set -- $s
+    [ "$1" != Z ] || return 0
+    shift 19
+    printf %s "$1"
+  }}
+  # Whether child $1 (recorded identity $2) is still running.
   running() {{
-    if [ -r "/proc/$1/stat" ]; then
-      read -r _ _ state _ < "/proc/$1/stat" || return 1
-      [ "$state" != Z ]
+    if [ -r /proc/self/stat ]; then
+      [ -n "$2" ] && [ "$(ident "$1")" = "$2" ]
     else
       kill -0 "$1" 2>/dev/null
     fi
   }}
-  # SIGTERM, then SIGKILL after 2s; always reaped. Polled here rather than by
-  # a timer process, and $1 is our unreaped child until the final wait, so
-  # its pid cannot have been reused when SIGKILL is sent.
+  # SIGTERM, then SIGKILL after 2s; always reaped. Signals go only to the
+  # process we started, never to whatever now holds its pid.
   stop() {{
     [ -n "$1" ] || return 0
-    kill "$1" 2>/dev/null || true
+    ! running "$1" "$2" || kill "$1" 2>/dev/null || true
     i=0
-    while [ "$i" -lt 20 ] && running "$1"; do
+    while [ "$i" -lt 20 ] && running "$1" "$2"; do
       sleep 0.1
       i=$((i + 1))
     done
-    ! running "$1" || kill -9 "$1" 2>/dev/null || true
+    ! running "$1" "$2" || kill -9 "$1" 2>/dev/null || true
     wait "$1" 2>/dev/null || true
+  }}
+  # Signals that land between starting a child and recording its pid are
+  # held until it is recorded, so cleanup always knows what to stop.
+  hold() {{
+    held=
+    trap "held=143" HUP INT TERM
+    trap "held=143; orphan=1" USR1
+  }}
+  release() {{
+    trap "exit 143" HUP INT TERM
+    trap "orphan=1; exit 143" USR1
+    [ -z "$held" ] || exit "$held"
   }}
   # Reparented means dbus-run-session is gone. A launcher that execs us
   # instead of forking leaves nothing to watch.
@@ -1429,8 +1453,8 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     # Nothing may cut cleanup short, including the watchdog repeating itself.
     trap "" HUP INT TERM USR1
     reap "$watch"
-    stop "$tool"
-    stop "$kr"
+    stop "$tool" "$tool_id"
+    stop "$kr" "$kr_id"
     # dbus-run-session normally stops its bus; with it gone, we must. Checked
     # last: the launcher may have died since the watchdog looked, or while
     # the children above were being stopped.
@@ -1466,23 +1490,29 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     done
   ) </dev/null >/dev/null 2>&1 &
   watch=$!
+  hold
   printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >/dev/null 2>&1 &
   kr=$!
+  kr_id=$(ident "$kr")
+  release
   shift 2
   # Ready means the secret service is on the bus, not merely that the daemon
   # has started.
   # Bounded by elapsed time: each query may itself wait up to a second.
   deadline=$(( $(date +%s) + 10 ))
   until case "$(ask NameHasOwner org.freedesktop.secrets)" in *"boolean true"*) true ;; *) false ;; esac; do
-    kill -0 "$kr" 2>/dev/null || fail "exited during startup"
+    running "$kr" "$kr_id" || fail "exited during startup"
     [ "$(date +%s)" -lt "$deadline" ] || fail "did not start within 10s"
     sleep 0.1
   done
   # In the background so a signal reaches our traps instead of waiting for the
   # tool; an async command would get /dev/null as stdin, so pass ours through.
   exec 3<&0
+  hold
   "$0" "$@" <&3 3<&- &
   tool=$!
+  tool_id=$(ident "$tool")
+  release
   exec 3<&-
   rc=0
   wait "$tool" || rc=$?
