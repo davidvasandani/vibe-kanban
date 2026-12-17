@@ -416,12 +416,24 @@ pub fn session_bus_address(
     inherited: Option<&std::ffi::OsStr>,
     runtime_dir: Option<&std::ffi::OsStr>,
 ) -> std::ffi::OsString {
-    match inherited {
-        Some(value) if !value.is_empty() => value.to_os_string(),
-        _ => runtime_dir
+    match inherited.and_then(without_autolaunch) {
+        Some(value) => value,
+        None => runtime_dir
             .and_then(user_bus_address)
             .unwrap_or_else(|| std::ffi::OsString::from(crate::agent_tools::NO_SESSION_BUS_VALUE)),
     }
+}
+
+/// `address` with any `autolaunch:` entries dropped (an address may list
+/// several, `;`-separated, tried in order), or `None` if nothing is left.
+/// `autolaunch:` asks for exactly the per-call `dbus-daemon` this prevents.
+fn without_autolaunch(address: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let address = address.to_str()?;
+    let kept: Vec<&str> = address
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty() && !entry.trim_start().starts_with("autolaunch:"))
+        .collect();
+    (!kept.is_empty()).then(|| std::ffi::OsString::from(kept.join(";")))
 }
 
 /// `unix:path=$XDG_RUNTIME_DIR/bus` when that is a socket owned by this user.
@@ -486,6 +498,29 @@ mod deadline_tests {
         // A plain file named `bus` is not a bus.
         std::fs::write(empty.path().join("bus"), "").unwrap();
         assert_eq!(session_bus_address(None, no_bus), "disabled:");
+    }
+
+    #[test]
+    fn an_inherited_autolaunch_address_is_never_passed_on() {
+        let empty = tempfile::tempdir().unwrap();
+        let no_bus = Some(empty.path().as_os_str());
+        let os = std::ffi::OsStr::new;
+        assert_eq!(
+            session_bus_address(Some(os("autolaunch:")), no_bus),
+            "disabled:"
+        );
+        assert_eq!(
+            session_bus_address(Some(os("autolaunch:scope=x;")), no_bus),
+            "disabled:"
+        );
+        assert_eq!(
+            session_bus_address(Some(os("unix:path=/run/user/1/bus;autolaunch:")), no_bus),
+            "unix:path=/run/user/1/bus"
+        );
+        assert_eq!(
+            session_bus_address(Some(os("autolaunch:;unix:abstract=x")), no_bus),
+            "unix:abstract=x"
+        );
     }
 
     #[test]

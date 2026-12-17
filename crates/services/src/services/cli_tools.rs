@@ -1403,10 +1403,21 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     wait "$1" 2>/dev/null || true
     reap "$timer"
   }}
+  # Reparented means dbus-run-session is gone.
+  orphaned() {{
+    if [ -r "/proc/$me/stat" ]; then
+      read -r _ _ _ parent _ < "/proc/$me/stat" || return 0
+      [ "$parent" != "$session" ]
+    else
+      ! kill -0 "$session" 2>/dev/null
+    fi
+  }}
   cleanup() {{
     # Nothing may cut cleanup short, including the watchdog repeating itself.
     trap "" HUP INT TERM USR1
     reap "$watch"
+    # The launcher may have died since the watchdog last looked.
+    [ -n "$orphan" ] || ! orphaned || orphan=1
     # dbus-run-session normally stops its bus; with it gone, we must.
     [ -z "$orphan" ] || [ -z "$bus" ] || kill "$bus" 2>/dev/null || true
     stop "$tool"
@@ -1424,17 +1435,11 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
   bus=${{bus##*uint32 }}
   case "$bus" in ""|*[!0-9]*) bus= ;; esac
-  # Watchdog: once we are reparented, dbus-run-session is gone.
+  # Watchdog: notices the launcher dying while the tool runs.
   (
     inherited=$!
     trap "$NAP_TRAP" TERM
-    while :; do
-      if [ -r "/proc/$me/stat" ]; then
-        read -r _ _ _ parent _ < "/proc/$me/stat" || parent=
-        [ "$parent" = "$session" ] || break
-      else
-        kill -0 "$session" 2>/dev/null || break
-      fi
+    until orphaned; do
       sleep 1 &
       wait $!
     done
@@ -2458,6 +2463,72 @@ mod tests {
             .unwrap()
             .success();
         assert!(!alive, "keyring {} survived", pid.trim());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_killed_just_before_the_tool_exits_still_loses_its_bus() {
+        let (_dir, root, binary, wrapper) = graph_cli_wrapper_fixture();
+        std::fs::write(
+            root.join("dbus-run-session"),
+            "#!/bin/sh\nd=$(dirname \"$0\")\nsleep 60 &\necho $! > \"$d/bus-pid\"\nshift\n\"$@\" &\nwait $!\n",
+        )
+        .unwrap();
+        // The tool exits as soon as it is told to: well inside the
+        // watchdog's one-second poll.
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nd=$(dirname \"$0\")\necho $$ > \"$d/tool-pid\"\nwhile [ ! -e \"$d/go\" ]; do sleep 0.05; done\nexit 0\n",
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(&wrapper);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("TMPDIR", &root)
+            .env("VK_ENTRA_DBUS_RUN_SESSION", root.join("dbus-run-session"))
+            .env("VK_ENTRA_KEYRING_DAEMON", root.join("gnome-keyring-daemon"))
+            .env("VK_ENTRA_LIBSECRET_LIB", root.join("lib"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut launcher = None;
+        for _ in 0..50 {
+            match command.spawn() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                result => {
+                    launcher = Some(result.unwrap());
+                    break;
+                }
+            }
+        }
+        let mut launcher = launcher.expect("wrapper never started");
+        for _ in 0..250 {
+            if std::fs::read_to_string(root.join("tool-pid")).is_ok_and(|p| !p.trim().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let bus = std::fs::read_to_string(root.join("bus-pid")).unwrap();
+        let bus = bus.trim();
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+        std::fs::write(root.join("go"), "").unwrap();
+        let alive = |pid: &str| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        let mut left = true;
+        for _ in 0..400 {
+            left = alive(bus);
+            if !left {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!left, "bus {bus} outlived its session");
     }
 
     #[cfg(target_os = "linux")]
