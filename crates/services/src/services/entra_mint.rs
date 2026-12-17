@@ -1545,13 +1545,16 @@ pub async fn native_browser_login(
             shim_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut child = tokio::process::Command::new(executable)
-            .args(args)
-            .env("PATH", path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+        // Its own process group: the tool may be a generated wrapper whose
+        // session bus, keyring and tool all sit below the pid we spawn, and a
+        // timeout or a cancelled sign-in must take all of them down.
+        let mut child = utils::process::spawn_in_own_group(
+            tokio::process::Command::new(executable)
+                .args(args)
+                .env("PATH", path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )?;
 
         // Wait for the tool to hand us its authorize URL.
         let mut auth = None;
@@ -1597,13 +1600,18 @@ pub async fn native_browser_login(
         let status = match status {
             Some(s) => s,
             None => {
+                child.kill_group();
                 let _ = child.kill().await;
                 return Err(EntraError::Auth("the tool's sign-in timed out".into()));
             }
         };
         if !status.success() {
-            let out = child.wait_with_output().await?;
-            let tail = String::from_utf8_lossy(&out.stdout);
+            let mut stdout = Vec::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = pipe.read_to_end(&mut stdout).await;
+            }
+            let tail = String::from_utf8_lossy(&stdout);
             return Err(EntraError::Auth(format!(
                 "the tool reported: {}",
                 tail.trim()

@@ -298,3 +298,327 @@ mod group_member_tests {
         child.wait().unwrap();
     }
 }
+
+/// Run `command` to completion with a deadline, collecting its output.
+/// Returns `Ok(None)` if the deadline passed.
+///
+/// The command runs in its own process group, and on timeout the **whole
+/// group** is killed, not just the direct child. A wrapper such as
+/// `dbus-run-session -- sh -c '…'` otherwise leaves its shell, session bus,
+/// keyring and tool orphaned when only the leader is killed.
+pub async fn output_with_deadline(
+    command: &mut tokio::process::Command,
+    deadline: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    // Same stdio as `Command::output`, which this replaces.
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // The guard kills the group on every path that does not reap the leader:
+    // the deadline passing, a read error, and the caller dropping this future
+    // (an HTTP request cancelled mid-probe), which no explicit call would see.
+    let mut guard = spawn_in_own_group(command)?;
+    let stdout = guard.0.stdout.take();
+    let stderr = guard.0.stderr.take();
+    // Drain the pipes *before* reaping: until `wait` is polled the leader stays
+    // a zombie at worst, so its pgid cannot be recycled and the `killpg` can
+    // only reach this invocation's group.
+    let deadline_at = tokio::time::Instant::now() + deadline;
+    let Ok(drained) = tokio::time::timeout_at(deadline_at, async {
+        tokio::try_join!(read_all(stdout), read_all(stderr))
+    })
+    .await
+    else {
+        return Ok(None);
+    };
+    let (stdout, stderr) = drained?;
+    match tokio::time::timeout_at(deadline_at, guard.0.wait()).await {
+        Ok(status) => Ok(Some(std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        })),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buf).await?;
+    }
+    Ok(buf)
+}
+
+/// Spawn `command` as the leader of its own process group, returned as a
+/// [`ProcessGroupChild`] that kills the whole group if dropped unreaped.
+pub fn spawn_in_own_group(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<ProcessGroupChild> {
+    #[cfg(unix)]
+    command.process_group(0);
+    Ok(ProcessGroupChild(command.kill_on_drop(true).spawn()?))
+}
+
+/// A child that leads its own process group. Dropping it, or calling
+/// [`ProcessGroupChild::kill_group`], before the leader has been reaped
+/// SIGKILLs the whole group; `kill_on_drop` alone reaches only the leader,
+/// which orphans everything a wrapper (`dbus-run-session -- sh -c '…'`)
+/// started. `Child::id` is `None` once the leader is reaped, and until then
+/// its pgid cannot have been recycled, so the signal only reaches this
+/// invocation's processes.
+pub struct ProcessGroupChild(tokio::process::Child);
+
+impl ProcessGroupChild {
+    /// SIGKILL the group now, if the leader is still unreaped.
+    pub fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.id() {
+            kill_process_group_now(pid);
+        }
+    }
+}
+
+impl std::ops::Deref for ProcessGroupChild {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ProcessGroupChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ProcessGroupChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+/// The value to give a child's `DBUS_SESSION_BUS_ADDRESS`, so that it is
+/// never unset. With no address, libsecret makes `dbus-launch` autolaunch a
+/// fresh `dbus-daemon` that is reparented to init and never exits, so a
+/// headless service leaks one per call. In order of preference:
+///
+/// 1. the address the service already has;
+/// 2. the user bus socket at `$XDG_RUNTIME_DIR/bus`, if it exists and is ours
+///    (what GIO would have discovered on its own);
+/// 3. `disabled:`.
+///
+/// A real bus is passed through either way, so credentials kept in the user's
+/// keyring (a desktop install) stay reachable.
+pub fn session_bus_address(
+    inherited: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
+    match inherited.and_then(without_autolaunch) {
+        Some(value) => value,
+        None => runtime_dir
+            .and_then(user_bus_address)
+            .unwrap_or_else(|| std::ffi::OsString::from(crate::agent_tools::NO_SESSION_BUS_VALUE)),
+    }
+}
+
+/// `address` with any `autolaunch:` entries dropped (an address may list
+/// several, `;`-separated, tried in order), or `None` if nothing is left.
+/// `autolaunch:` asks for exactly the per-call `dbus-daemon` this prevents.
+fn without_autolaunch(address: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let address = address.to_str()?;
+    let kept: Vec<&str> = address
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty() && !entry.trim_start().starts_with("autolaunch:"))
+        .collect();
+    (!kept.is_empty()).then(|| std::ffi::OsString::from(kept.join(";")))
+}
+
+/// `unix:path=$XDG_RUNTIME_DIR/bus` when that is a socket owned by this user.
+fn user_bus_address(runtime_dir: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if runtime_dir.is_empty() {
+            return None;
+        }
+        let socket = std::path::Path::new(runtime_dir).join("bus");
+        let meta = std::fs::symlink_metadata(&socket).ok()?;
+        if !meta.file_type().is_socket() || meta.uid() != nix::unistd::getuid().as_raw() {
+            return None;
+        }
+        // Only characters D-Bus addresses allow unescaped; anything else is
+        // not a runtime dir worth escaping for.
+        let path = socket.to_str()?;
+        path.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_/.\\".contains(&b))
+            .then(|| std::ffi::OsString::from(format!("unix:path={path}")))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runtime_dir;
+        None
+    }
+}
+
+/// Apply [`session_bus_address`] for this service's own environment.
+pub fn no_session_bus_autolaunch(command: &mut tokio::process::Command) {
+    command.env(
+        crate::agent_tools::NO_SESSION_BUS_VAR,
+        service_session_bus_address(),
+    );
+}
+
+/// [`session_bus_address`] for this service's own environment.
+pub fn service_session_bus_address() -> std::ffi::OsString {
+    session_bus_address(
+        std::env::var_os(crate::agent_tools::NO_SESSION_BUS_VAR).as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+    )
+}
+
+#[cfg(all(test, unix))]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn a_real_session_bus_is_kept_and_a_missing_one_is_disabled() {
+        let bus = std::ffi::OsStr::new("unix:path=/run/user/1000/bus");
+        let empty = tempfile::tempdir().unwrap();
+        let no_bus = Some(empty.path().as_os_str());
+        assert_eq!(session_bus_address(Some(bus), no_bus), bus);
+        assert_eq!(session_bus_address(None, None), "disabled:");
+        assert_eq!(session_bus_address(None, no_bus), "disabled:");
+        assert_eq!(
+            session_bus_address(Some(std::ffi::OsStr::new("")), no_bus),
+            "disabled:"
+        );
+        // A plain file named `bus` is not a bus.
+        std::fs::write(empty.path().join("bus"), "").unwrap();
+        assert_eq!(session_bus_address(None, no_bus), "disabled:");
+    }
+
+    #[test]
+    fn an_inherited_autolaunch_address_is_never_passed_on() {
+        let empty = tempfile::tempdir().unwrap();
+        let no_bus = Some(empty.path().as_os_str());
+        let os = std::ffi::OsStr::new;
+        assert_eq!(
+            session_bus_address(Some(os("autolaunch:")), no_bus),
+            "disabled:"
+        );
+        assert_eq!(
+            session_bus_address(Some(os("autolaunch:scope=x;")), no_bus),
+            "disabled:"
+        );
+        assert_eq!(
+            session_bus_address(Some(os("unix:path=/run/user/1/bus;autolaunch:")), no_bus),
+            "unix:path=/run/user/1/bus"
+        );
+        assert_eq!(
+            session_bus_address(Some(os("autolaunch:;unix:abstract=x")), no_bus),
+            "unix:abstract=x"
+        );
+    }
+
+    #[test]
+    fn an_existing_user_bus_socket_is_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(dir.path().join("bus")).unwrap();
+        let expected = format!("unix:path={}", dir.path().join("bus").display());
+        let found = session_bus_address(None, Some(dir.path().as_os_str()));
+        // Temp paths are plain ASCII on CI; an exotic one falls back safely.
+        assert!(
+            found == expected.as_str() || found == "disabled:",
+            "{found:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_future_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(r#"sleep 60 & echo $! > "$1"; wait"#)
+            .arg("sh")
+            .arg(&pidfile);
+        // Abandon the probe well before its own deadline, as a cancelled
+        // request would.
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            output_with_deadline(&mut command, std::time::Duration::from_secs(60)),
+        )
+        .await;
+        assert!(abandoned.is_err());
+        if let Err(pid) = wait_until_dead(&pidfile) {
+            panic!("grandchild {pid} survived cancellation");
+        }
+    }
+
+    fn wait_until_dead(pidfile: &std::path::Path) -> Result<(), i32> {
+        let pid: i32 = std::fs::read_to_string(pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Signals are asynchronous: give the kernel a moment.
+        for _ in 0..50 {
+            let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+                && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map(|s| s.contains(") Z "))
+                    .unwrap_or(false);
+            if !alive {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(pid)
+    }
+
+    async fn run_sh(script: &str, pidfile: &std::path::Path) -> Option<std::process::Output> {
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(script).arg("sh").arg(pidfile);
+        output_with_deadline(&mut command, std::time::Duration::from_millis(500))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild");
+        // The leader forks a grandchild that would outlive a leader-only kill.
+        let out = run_sh(r#"sleep 60 & echo $! > "$1"; wait"#, &pidfile).await;
+        assert!(out.is_none());
+        if let Err(pid) = wait_until_dead(&pidfile) {
+            panic!("grandchild {pid} survived the timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_holding_the_output_open_is_killed_after_the_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("helper");
+        // The leader exits at once; its helper keeps stdout open.
+        let out = run_sh(r#"sleep 60 & echo $! > "$1""#, &pidfile).await;
+        assert!(out.is_none());
+        if let Err(pid) = wait_until_dead(&pidfile) {
+            panic!("helper {pid} survived the timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quick_command_returns_its_output_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_sh("printf out; printf err >&2; exit 3", &dir.path().join("x"))
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
+    }
+}

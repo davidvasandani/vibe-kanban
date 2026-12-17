@@ -145,6 +145,13 @@ impl AzCli {
         self.ensure_available()?;
         let az = resolve_executable_path_blocking("az").ok_or(AzCliError::NotAvailable)?;
         let mut cmd = Command::new(&az);
+        // Keep a real session bus (keyring credentials from `az devops login`
+        // stay reachable), but never leave it unset: libsecret would
+        // otherwise autolaunch a dbus-daemon per call that never exits.
+        cmd.env(
+            utils::agent_tools::NO_SESSION_BUS_VAR,
+            utils::process::service_session_bus_address(),
+        );
 
         if let Some(d) = dir {
             cmd.current_dir(d);

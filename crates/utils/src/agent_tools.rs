@@ -33,6 +33,15 @@ pub const RUNTIME_DEPENDENCY_MESSAGE_PREFIX: &str = "vibe-kanban: runtime depend
 /// without launching anything.
 pub const CHECK_MODE_ENV: &str = "VK_CLI_TOOL_CHECK";
 
+/// A child that reaches libsecret with no session bus in its environment makes
+/// `dbus-launch` autolaunch a fresh `dbus-daemon` (and sometimes a keyring)
+/// that is reparented to init and never exits. Children we spawn therefore get
+/// the service's real bus if it has one, otherwise "disabled" (see
+/// [`crate::process::session_bus_address`]). Wrappers that need a bus start
+/// one with `dbus-run-session`, which sets the variable for its own child.
+pub const NO_SESSION_BUS_VAR: &str = "DBUS_SESSION_BUS_ADDRESS";
+pub const NO_SESSION_BUS_VALUE: &str = "disabled:";
+
 const SHELL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Long enough for a .NET tool behind dbus-run-session to print its version.
 pub const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -333,27 +342,39 @@ async fn run(
         .args(args)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
+        .env(
+            NO_SESSION_BUS_VAR,
+            crate::process::session_bus_address(
+                lookup(env, NO_SESSION_BUS_VAR),
+                lookup(env, "XDG_RUNTIME_DIR"),
+            ),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if check_mode {
         command.env(CHECK_MODE_ENV, "1");
     }
-    match tokio::time::timeout(AGENT_PROBE_TIMEOUT, command.output()).await {
-        Err(_) => ProbeOutcome::TimedOut,
-        Ok(Err(_)) => ProbeOutcome::SpawnFailed,
-        Ok(Ok(output)) if output.status.success() => ProbeOutcome::Succeeded {
+    match crate::process::output_with_deadline(&mut command, AGENT_PROBE_TIMEOUT).await {
+        Ok(None) => ProbeOutcome::TimedOut,
+        Err(_) => ProbeOutcome::SpawnFailed,
+        Ok(Some(output)) if output.status.success() => ProbeOutcome::Succeeded {
             first_line: String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .find(|l| !l.trim().is_empty())
                 .map(|l| truncate(l.trim(), 120)),
         },
-        Ok(Ok(output)) => ProbeOutcome::Exited {
+        Ok(Some(output)) => ProbeOutcome::Exited {
             code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         },
     }
+}
+
+fn lookup<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a std::ffi::OsStr> {
+    env.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_os_str())
 }
 
 /// The runtime-dependency message from a generated wrapper's stderr, if the
