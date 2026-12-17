@@ -187,3 +187,29 @@ fn diff_base_accepts_an_explicit_origin_target() {
         .unwrap();
     assert_eq!(base.as_oid(), tip);
 }
+
+/// VAS-1383: the base is computed from the worktree's repository, not the
+/// registered repo, whose copy of the workspace branch is frozen at an old base.
+#[test]
+fn diff_base_comes_from_the_worktree_not_a_stale_registered_repo() {
+    // Registered repo: only the old base, and a frozen copy of the workspace branch.
+    let (registered, stale, _) = repo_with_stale_checked_out_main(0);
+    let reg = Repository::open(registered.path()).unwrap();
+    reg.reference("refs/heads/vk/ws", stale, true, "frozen")
+        .unwrap();
+
+    // Worktree repo (separate git dir, as in cluster mode): has moved on.
+    let (worktree, _, tip) = repo_with_stale_checked_out_main(3);
+    let wt = Repository::open(worktree.path()).unwrap();
+    let work = commit_on(&wt, Some(tip), "agent work");
+    wt.reference("refs/heads/vk/ws", work, true, "ws").unwrap();
+    wt.set_head("refs/heads/vk/ws").unwrap();
+
+    let git = GitService::new();
+    let base = git.get_diff_base_commit(worktree.path(), "main").unwrap();
+    assert_eq!(base.as_oid(), tip);
+    let old = git
+        .get_base_commit(registered.path(), "vk/ws", "main")
+        .unwrap();
+    assert_eq!(old.as_oid(), stale);
+}
