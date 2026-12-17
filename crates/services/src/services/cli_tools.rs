@@ -1358,30 +1358,64 @@ fi
 
 # The keyring runs in the foreground of this session, never daemonized: a
 # daemonized keyring detaches from dbus-run-session and outlives it (one leaked
-# process per invocation). We start it, wait until it has announced itself,
-# run the tool as a child, and always stop the keyring when the tool exits.
+# process per invocation). We start it, wait until it owns the secret service
+# on this session's bus, run the tool as a tracked child, and always stop both
+# when the tool exits or the wrapper is signalled.
 exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   ready="$XDG_RUNTIME_DIR/vk-keyring-ready.$$"
-  : > "$ready"
-  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >"$ready" 2>/dev/null &
-  kr=$!
+  kr=
+  tool=
   cleanup() {{
-    kill "$kr" 2>/dev/null || true
-    wait "$kr" 2>/dev/null || true
+    [ -z "$tool" ] || kill "$tool" 2>/dev/null || true
+    if [ -n "$kr" ]; then
+      kill "$kr" 2>/dev/null || true
+      wait "$kr" 2>/dev/null || true
+    fi
     rm -f "$ready"
   }}
   trap cleanup EXIT
   trap "exit 143" HUP INT TERM
+  fail() {{
+    echo "{prefix} VK_ENTRA_KEYRING_DAEMON ($1)" >&2
+    exit {exit}
+  }}
+  : > "$ready"
+  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >"$ready" 2>/dev/null &
+  kr=$!
   shift 2
+  # Ready means the secret service is on the bus, not merely that the daemon
+  # printed its environment. dbus-send ships beside dbus-run-session; without
+  # it, fall back to that announcement.
+  send="${{VK_ENTRA_DBUS_RUN_SESSION%/*}}/dbus-send"
+  up() {{
+    if [ -x "$send" ]; then
+      case "$("$send" --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null)" in
+        *"boolean true"*) return 0 ;;
+      esac
+      return 1
+    fi
+    [ -s "$ready" ]
+  }}
   n=0
-  while [ ! -s "$ready" ] && [ "$n" -lt 50 ] && kill -0 "$kr" 2>/dev/null; do
+  until up; do
+    kill -0 "$kr" 2>/dev/null || fail "exited during startup"
+    [ "$n" -lt 100 ] || fail "did not start within 10s"
     sleep 0.1
     n=$((n + 1))
   done
   # Gone before the tool runs: a hung tool is killed with SIGKILL, which no
   # trap sees, and the runtime dir may be a persistent /tmp fallback.
   rm -f "$ready"
-  "$0" "$@"
+  # In the background so a signal reaches our traps instead of waiting for the
+  # tool; an async command would get /dev/null as stdin, so pass ours through.
+  exec 3<&0
+  "$0" "$@" <&3 3<&- &
+  tool=$!
+  exec 3<&-
+  rc=0
+  wait "$tool" || rc=$?
+  tool=
+  exit "$rc"
 ' "$BIN" x "$PW" "$@"
 "#,
         bin = q(binary),
@@ -2269,6 +2303,39 @@ mod tests {
         assert!(script.contains(&format!("BIN={}", quoted(&binary))));
         assert!(script.contains(&format!("PW={}", quoted(&root.join(".keyring-password")))));
         assert!(script.contains(&format!("XDG_DATA_HOME={}", quoted(&root.join("state")))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_keyring_that_dies_at_startup_is_a_runtime_failure_not_a_tool_run() {
+        let (_dir, root, _, wrapper) = graph_cli_wrapper_fixture();
+        // Dies without ever announcing itself.
+        std::fs::write(
+            root.join("gnome-keyring-daemon"),
+            "#!/bin/sh\ncat >/dev/null\nexit 1\n",
+        )
+        .unwrap();
+        let out = run_graph_cli_wrapper(
+            &wrapper,
+            &[
+                ("VK_ENTRA_DBUS_RUN_SESSION", &root.join("dbus-run-session")),
+                (
+                    "VK_ENTRA_KEYRING_DAEMON",
+                    &root.join("gnome-keyring-daemon"),
+                ),
+                ("VK_ENTRA_LIBSECRET_LIB", &root.join("lib")),
+            ],
+            false,
+        );
+        assert_eq!(out.status.code(), Some(RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT));
+        // The tool never ran, and the message names the dependency only.
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            agent_tools::runtime_dependency_message(out.status.code(), &stderr).as_deref(),
+            Some("runtime dependency unavailable: VK_ENTRA_KEYRING_DAEMON (exited during startup)")
+        );
+        assert!(!stderr.contains(&*root.to_string_lossy()));
     }
 
     #[cfg(unix)]
