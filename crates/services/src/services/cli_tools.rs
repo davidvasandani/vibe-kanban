@@ -1368,7 +1368,10 @@ fi
 # reaches dbus-run-session, which forwards nothing). Every helper we start is
 # also reaped, so nothing is left even as a zombie.
 exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
-  session=$PPID
+  # The launcher pid comes from outside: $1 is the wrapper pid, which exec
+  # hands to dbus-run-session. $PPID would already be wrong if the launcher
+  # were killed before we read it.
+  session=$1
   me=$$
   kr=
   tool=
@@ -1388,23 +1391,33 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   reap() {{
     [ -z "$1" ] || {{ kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }}
   }}
-  # SIGTERM, then SIGKILL after 2s; always reaped.
+  # Our child $1 is still running (a zombie awaiting our wait is not).
+  running() {{
+    if [ -r "/proc/$1/stat" ]; then
+      read -r _ _ state _ < "/proc/$1/stat" || return 1
+      [ "$state" != Z ]
+    else
+      kill -0 "$1" 2>/dev/null
+    fi
+  }}
+  # SIGTERM, then SIGKILL after 2s; always reaped. Polled here rather than by
+  # a timer process, and $1 is our unreaped child until the final wait, so
+  # its pid cannot have been reused when SIGKILL is sent.
   stop() {{
     [ -n "$1" ] || return 0
     kill "$1" 2>/dev/null || true
-    (
-      inherited=$!
-      trap "$NAP_TRAP" TERM
-      sleep 2 &
-      wait $!
-      kill -9 "$1" 2>/dev/null
-    ) </dev/null >/dev/null 2>&1 &
-    timer=$!
+    i=0
+    while [ "$i" -lt 20 ] && running "$1"; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    ! running "$1" || kill -9 "$1" 2>/dev/null || true
     wait "$1" 2>/dev/null || true
-    reap "$timer"
   }}
-  # Reparented means dbus-run-session is gone.
+  # Reparented means dbus-run-session is gone. A launcher that execs us
+  # instead of forking leaves nothing to watch.
   orphaned() {{
+    [ "$session" != "$me" ] || return 1
     if [ -r "/proc/$me/stat" ]; then
       read -r _ _ _ parent _ < "/proc/$me/stat" || return 0
       [ "$parent" != "$session" ]
@@ -1475,7 +1488,7 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   wait "$tool" || rc=$?
   tool=
   exit "$rc"
-' "$BIN" x "$PW" "$@"
+' "$BIN" "$$" "$PW" "$@"
 "#,
         bin = q(binary),
         pw = q(password_file),
