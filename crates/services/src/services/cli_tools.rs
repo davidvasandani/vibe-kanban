@@ -1375,13 +1375,17 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   cleanup() {{
     [ -z "$watch" ] || kill "$watch" 2>/dev/null || true
     [ -z "$tool" ] || kill "$tool" 2>/dev/null || true
-    if [ -n "$kr" ]; then
-      kill "$kr" 2>/dev/null || true
-      wait "$kr" 2>/dev/null || true
-    fi
     # dbus-run-session normally stops its bus; with it gone, we must.
     [ -z "$orphan" ] || [ -z "$bus" ] || kill "$bus" 2>/dev/null || true
     [ -z "$ready" ] || rm -f "$ready"
+    if [ -n "$kr" ]; then
+      kill "$kr" 2>/dev/null || true
+      # Bounded: a keyring that ignores SIGTERM gets SIGKILL after 2s.
+      ( sleep 2; kill -9 "$kr" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+      reaper=$!
+      wait "$kr" 2>/dev/null || true
+      kill "$reaper" 2>/dev/null || true
+    fi
   }}
   trap cleanup EXIT
   trap "exit 143" HUP INT TERM
@@ -1411,6 +1415,13 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   ask() {{
     "$send" --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus "org.freedesktop.DBus.$1" "string:$2" 2>/dev/null
   }}
+  # The bus pid, known before anything can go wrong, so an orphaned session
+  # can stop its own bus. (Without dbus-send there is no way to ask.)
+  if [ -x "$send" ]; then
+    bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
+    bus=${{bus##*uint32 }}
+    case "$bus" in ""|*[!0-9]*) bus= ;; esac
+  fi
   out=/dev/null
   if [ ! -x "$send" ]; then
     for stale in "$XDG_RUNTIME_DIR"/vk-keyring-ready.*; do
@@ -1440,11 +1451,7 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     sleep 0.1
     n=$((n + 1))
   done
-  if [ -z "$ready" ]; then
-    bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
-    bus=${{bus##*uint32 }}
-    case "$bus" in ""|*[!0-9]*) bus= ;; esac
-  else
+  if [ -n "$ready" ]; then
     # Gone before the tool runs: a hung tool may be SIGKILLed, which no trap
     # sees, and the runtime dir may be a persistent /tmp fallback.
     rm -f "$ready"
@@ -2380,6 +2387,45 @@ mod tests {
             Some("runtime dependency unavailable: VK_ENTRA_KEYRING_DAEMON (exited during startup)")
         );
         assert!(!stderr.contains(&*root.to_string_lossy()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_keyring_that_ignores_sigterm_cannot_hang_the_wrapper() {
+        let (_dir, root, _, wrapper) = graph_cli_wrapper_fixture();
+        std::fs::write(
+            root.join("gnome-keyring-daemon"),
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"$(dirname \"$0\")/keyring-pid\"\necho GNOME_KEYRING_CONTROL=x\ncat >/dev/null\nexec sleep 60\n",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let out = run_graph_cli_wrapper(
+            &wrapper,
+            &[
+                ("VK_ENTRA_DBUS_RUN_SESSION", &root.join("dbus-run-session")),
+                (
+                    "VK_ENTRA_KEYRING_DAEMON",
+                    &root.join("gnome-keyring-daemon"),
+                ),
+                ("VK_ENTRA_LIBSECRET_LIB", &root.join("lib")),
+            ],
+            false,
+        );
+        // The tool's own status, after a bounded shutdown grace period.
+        assert_eq!(out.status.code(), Some(7));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "cleanup waited {:?} on the keyring",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(root.join("keyring-pid")).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "keyring {} survived", pid.trim());
     }
 
     #[cfg(target_os = "linux")]
