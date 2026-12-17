@@ -298,3 +298,113 @@ mod group_member_tests {
         child.wait().unwrap();
     }
 }
+
+/// Run `command` to completion with a deadline, collecting its output.
+/// Returns `Ok(None)` if the deadline passed.
+///
+/// The command runs in its own process group, and on timeout the **whole
+/// group** is killed, not just the direct child. A wrapper such as
+/// `dbus-run-session -- sh -c '…'` otherwise leaves its shell, session bus,
+/// keyring and tool orphaned when only the leader is killed.
+pub async fn output_with_deadline(
+    command: &mut tokio::process::Command,
+    deadline: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    // Same stdio as `Command::output`, which this replaces.
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.kill_on_drop(true).spawn()?;
+    #[cfg(unix)]
+    let pid = child.id();
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    match tokio::time::timeout(deadline, &mut output).await {
+        Ok(result) => result.map(Some),
+        Err(_) => {
+            // The leader has not been reaped yet (its future is still alive),
+            // so its pgid cannot have been recycled.
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                kill_process_group_now(pid);
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// The value to give a child's `DBUS_SESSION_BUS_ADDRESS`: the session bus
+/// the service already has, if any, otherwise `disabled:`. Without a bus
+/// address, libsecret makes `dbus-launch` autolaunch a fresh `dbus-daemon`
+/// that is reparented to init and never exits, so a headless service leaks one
+/// per call. A real session bus (a desktop install) is passed through, so
+/// credentials kept in the user's keyring stay reachable.
+pub fn session_bus_address(inherited: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    match inherited {
+        Some(value) if !value.is_empty() => value.to_os_string(),
+        _ => std::ffi::OsString::from(crate::agent_tools::NO_SESSION_BUS_VALUE),
+    }
+}
+
+/// Apply [`session_bus_address`] for this service's own environment.
+pub fn no_session_bus_autolaunch(command: &mut tokio::process::Command) {
+    let inherited = std::env::var_os(crate::agent_tools::NO_SESSION_BUS_VAR);
+    command.env(
+        crate::agent_tools::NO_SESSION_BUS_VAR,
+        session_bus_address(inherited.as_deref()),
+    );
+}
+
+#[cfg(all(test, unix))]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn a_real_session_bus_is_kept_and_a_missing_one_is_disabled() {
+        let bus = std::ffi::OsStr::new("unix:path=/run/user/1000/bus");
+        assert_eq!(session_bus_address(Some(bus)), bus);
+        assert_eq!(session_bus_address(None), "disabled:");
+        assert_eq!(
+            session_bus_address(Some(std::ffi::OsStr::new(""))),
+            "disabled:"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild");
+        // The leader forks a grandchild that would outlive a leader-only kill.
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(r#"sleep 60 & echo $! > "$1"; wait"#)
+            .arg("sh")
+            .arg(&pidfile);
+        let out = output_with_deadline(&mut command, std::time::Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert!(out.is_none());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Signals are asynchronous: give the kernel a moment.
+        let mut alive = true;
+        for _ in 0..50 {
+            alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+                && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map(|s| s.contains(") Z "))
+                    .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive, "grandchild {pid} survived the timeout");
+    }
+}

@@ -26,8 +26,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use ts_rs::TS;
 use utils::{
     agent_tools::{
-        self, AgentToolCheck, CHECK_MODE_ENV, NO_SESSION_BUS_VALUE, NO_SESSION_BUS_VAR,
-        RUNTIME_DEPENDENCY_MESSAGE_PREFIX, RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT,
+        self, AgentToolCheck, CHECK_MODE_ENV, RUNTIME_DEPENDENCY_MESSAGE_PREFIX,
+        RUNTIME_DEPENDENCY_UNAVAILABLE_EXIT,
     },
     assets::cli_tools_dir,
     shell::resolve_executable_path,
@@ -736,17 +736,12 @@ async fn unsupported_reason(e: &CliToolCatalogEntry) -> Option<String> {
 }
 
 async fn probe_version(path: &Path, args: &[&str]) -> Option<String> {
-    let output = tokio::time::timeout(
-        VERSION_PROBE_TIMEOUT,
-        tokio::process::Command::new(path)
-            .args(args)
-            .env(NO_SESSION_BUS_VAR, NO_SESSION_BUS_VALUE)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut command = tokio::process::Command::new(path);
+    command.args(args);
+    utils::process::no_session_bus_autolaunch(&mut command);
+    let output = utils::process::output_with_deadline(&mut command, VERSION_PROBE_TIMEOUT)
+        .await
+        .ok()??;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let line = stdout.lines().find(|l| !l.trim().is_empty())?;
     Some(line.trim().chars().take(120).collect())
@@ -973,12 +968,11 @@ async fn probe_auth_with_output(
         );
     };
     let mut command = tokio::process::Command::new(executable);
-    // No session bus: a probe that reaches libsecret would otherwise autolaunch
-    // a dbus-daemon that outlives it. A wrapper that needs a bus starts its own.
-    command
-        .args(probe_args)
-        .env_clear()
-        .env(NO_SESSION_BUS_VAR, NO_SESSION_BUS_VALUE);
+    command.args(probe_args).env_clear();
+    // Never leave the bus unset: a probe that reaches libsecret would otherwise
+    // autolaunch a dbus-daemon that outlives it. A wrapper that needs its own
+    // bus starts one.
+    utils::process::no_session_bus_autolaunch(&mut command);
     for key in [
         "HOME",
         "USER",
@@ -1014,7 +1008,15 @@ async fn probe_auth_with_output(
             command.env(key, value);
         }
     }
-    match tokio::time::timeout(AUTH_PROBE_TIMEOUT, command.kill_on_drop(true).output()).await {
+    // On timeout the whole process group goes, so a hung wrapper cannot leave
+    // its session bus, keyring or tool behind.
+    let result = match utils::process::output_with_deadline(&mut command, AUTH_PROBE_TIMEOUT).await
+    {
+        Ok(Some(output)) => Ok(Ok(output)),
+        Ok(None) => Err(()),
+        Err(error) => Ok(Err(error)),
+    };
+    match result {
         Ok(Ok(output)) if output.status.success() => (CliToolAuthState::Authenticated, None, None),
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -2266,8 +2268,78 @@ mod tests {
         assert!(script.contains(&format!("XDG_DATA_HOME={}", quoted(&root.join("state")))));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_hung_wrapper_leaves_no_keyring_behind() {
+        let (_dir, root, binary, wrapper) = graph_cli_wrapper_fixture();
+        // The tool hangs, recording its pid so we can check it died too.
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/tool-pid\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new(&wrapper);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("VK_ENTRA_DBUS_RUN_SESSION", root.join("dbus-run-session"))
+            .env("VK_ENTRA_KEYRING_DAEMON", root.join("gnome-keyring-daemon"))
+            .env("VK_ENTRA_LIBSECRET_LIB", root.join("lib"));
+        let read_pid = |name: &str| std::fs::read_to_string(root.join(name)).ok();
+        let mut out = None;
+        // Retry only ETXTBSY from a concurrent test's fork (see run_graph_cli_wrapper).
+        for _ in 0..50 {
+            match utils::process::output_with_deadline(
+                &mut command,
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                }
+                result => {
+                    out = Some(result.unwrap());
+                    break;
+                }
+            }
+        }
+        assert!(
+            out.expect("wrapper never started").is_none(),
+            "tool should hang"
+        );
+        let alive = |pid: &str| {
+            let pid = pid.trim();
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| !stat.contains(") Z "))
+                .unwrap_or_else(|_| {
+                    std::process::Command::new("kill")
+                        .args(["-0", pid])
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                })
+        };
+        let keyring = read_pid("keyring-pid").expect("keyring started");
+        let tool = read_pid("tool-pid").expect("tool started");
+        let mut left = true;
+        for _ in 0..100 {
+            left = alive(&keyring) || alive(&tool);
+            if !left {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !left,
+            "keyring {keyring} or tool {tool} outlived the cancelled wrapper"
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn version_probes_cannot_autolaunch_a_session_bus() {
+        use utils::agent_tools::NO_SESSION_BUS_VAR;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("tool");
         std::fs::write(
@@ -2275,13 +2347,13 @@ mod tests {
             format!("#!/bin/sh\nprintf '%s' \"${NO_SESSION_BUS_VAR}\"\n"),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let line = probe_version(&script, &[]).await;
-        assert_eq!(line.as_deref(), Some(NO_SESSION_BUS_VALUE));
+        // The service's own bus if it has one, otherwise disabled -- never unset.
+        let expected =
+            utils::process::session_bus_address(std::env::var_os(NO_SESSION_BUS_VAR).as_deref());
+        assert_eq!(line.as_deref(), expected.to_str());
     }
 
     #[test]

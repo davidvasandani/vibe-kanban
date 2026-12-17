@@ -33,12 +33,12 @@ pub const RUNTIME_DEPENDENCY_MESSAGE_PREFIX: &str = "vibe-kanban: runtime depend
 /// without launching anything.
 pub const CHECK_MODE_ENV: &str = "VK_CLI_TOOL_CHECK";
 
-/// The service has no session bus. A child that reaches libsecret with none in
-/// its environment makes `dbus-launch` autolaunch a fresh `dbus-daemon` (and
-/// sometimes a keyring) that is reparented to init and never exits, so every
-/// child we spawn that does not bring its own bus pins this to "disabled".
-/// Wrappers that need a bus start one with `dbus-run-session`, which sets the
-/// variable for its own child and so overrides this.
+/// A child that reaches libsecret with no session bus in its environment makes
+/// `dbus-launch` autolaunch a fresh `dbus-daemon` (and sometimes a keyring)
+/// that is reparented to init and never exits. Children we spawn therefore get
+/// the service's real bus if it has one, otherwise "disabled" (see
+/// [`crate::process::session_bus_address`]). Wrappers that need a bus start
+/// one with `dbus-run-session`, which sets the variable for its own child.
 pub const NO_SESSION_BUS_VAR: &str = "DBUS_SESSION_BUS_ADDRESS";
 pub const NO_SESSION_BUS_VALUE: &str = "disabled:";
 
@@ -342,24 +342,30 @@ async fn run(
         .args(args)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .env(NO_SESSION_BUS_VAR, NO_SESSION_BUS_VALUE)
+        .env(
+            NO_SESSION_BUS_VAR,
+            crate::process::session_bus_address(
+                env.iter()
+                    .find(|(k, _)| k == NO_SESSION_BUS_VAR)
+                    .map(|(_, v)| v.as_os_str()),
+            ),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if check_mode {
         command.env(CHECK_MODE_ENV, "1");
     }
-    match tokio::time::timeout(AGENT_PROBE_TIMEOUT, command.output()).await {
-        Err(_) => ProbeOutcome::TimedOut,
-        Ok(Err(_)) => ProbeOutcome::SpawnFailed,
-        Ok(Ok(output)) if output.status.success() => ProbeOutcome::Succeeded {
+    match crate::process::output_with_deadline(&mut command, AGENT_PROBE_TIMEOUT).await {
+        Ok(None) => ProbeOutcome::TimedOut,
+        Err(_) => ProbeOutcome::SpawnFailed,
+        Ok(Some(output)) if output.status.success() => ProbeOutcome::Succeeded {
             first_line: String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .find(|l| !l.trim().is_empty())
                 .map(|l| truncate(l.trim(), 120)),
         },
-        Ok(Ok(output)) => ProbeOutcome::Exited {
+        Ok(Some(output)) => ProbeOutcome::Exited {
             code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         },
