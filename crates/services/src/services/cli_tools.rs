@@ -1378,6 +1378,8 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   tool=
   tool_id=
   watch=
+  ctl=
+  bus_id=
   bus=
   orphan=
   send="${{VK_ENTRA_DBUS_RUN_SESSION%/*}}/dbus-send"
@@ -1459,7 +1461,8 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     # last: the launcher may have died since the watchdog looked, or while
     # the children above were being stopped.
     [ -n "$orphan" ] || ! orphaned || orphan=1
-    [ -z "$orphan" ] || [ -z "$bus" ] || kill "$bus" 2>/dev/null || true
+    [ -z "$orphan" ] || [ -z "$bus" ] || ! running "$bus" "$bus_id" || kill "$bus" 2>/dev/null || true
+    [ -z "$ctl" ] || rm -rf "$ctl"
   }}
   trap cleanup EXIT
   trap "exit 143" HUP INT TERM
@@ -1473,6 +1476,7 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   bus=$(ask GetConnectionUnixProcessID org.freedesktop.DBus)
   bus=${{bus##*uint32 }}
   case "$bus" in ""|*[!0-9]*) bus= ;; esac
+  [ -z "$bus" ] || bus_id=$(ident "$bus")
   # Watchdog: notices the launcher dying while the tool runs.
   (
     inherited=$!
@@ -1490,8 +1494,19 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     done
   ) </dev/null >/dev/null 2>&1 &
   watch=$!
+  # A control directory of our own: the default, $XDG_RUNTIME_DIR/keyring,
+  # is shared, and a new daemon takes its socket over from whatever holds it
+  # (on a desktop, the user keyring). Ones left by killed runs are
+  # swept here.
+  for stale in "$XDG_RUNTIME_DIR"/vk-keyring.*; do
+    [ -d "$stale" ] || continue
+    kill -0 "${{stale##*.}}" 2>/dev/null || rm -rf "$stale"
+  done
+  ctl="$XDG_RUNTIME_DIR/vk-keyring.$$"
+  rm -rf "$ctl"
+  mkdir -m 700 "$ctl" || fail "no private control directory"
   hold
-  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets >/dev/null 2>&1 &
+  printf %s "$(cat "$2")" | "$VK_ENTRA_KEYRING_DAEMON" --foreground --unlock --components=secrets --control-directory="$ctl" >/dev/null 2>&1 &
   kr=$!
   kr_id=$(ident "$kr")
   release
@@ -2225,7 +2240,7 @@ mod tests {
         // one, then lingers like a daemon would until it is killed.
         exe(
             "gnome-keyring-daemon",
-            "echo $$ > \"$(dirname \"$0\")/keyring-pid\"\necho GNOME_KEYRING_CONTROL=x\ncat >/dev/null\nexec sleep 60",
+            "echo \"$*\" > \"$(dirname \"$0\")/keyring-args\"\necho $$ > \"$(dirname \"$0\")/keyring-pid\"\necho GNOME_KEYRING_CONTROL=x\ncat >/dev/null\nexec sleep 60",
         );
         // Answers the two questions the session shell asks: the keyring owns
         // the secret service once it has started, and the bus pid is whatever
@@ -2426,6 +2441,20 @@ mod tests {
             .unwrap()
             .success();
         assert!(!alive, "keyring daemon {pid} outlived the wrapper");
+        // Each run has a control directory of its own, gone afterwards: the
+        // shared default would take the socket over from another keyring.
+        let args = std::fs::read_to_string(root.join("keyring-args")).unwrap();
+        let ctl = args
+            .split_whitespace()
+            .find_map(|a| a.strip_prefix("--control-directory="))
+            .expect("keyring started without a private control directory");
+        assert!(
+            Path::new(ctl)
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("vk-keyring.")),
+            "{ctl}"
+        );
+        assert!(!Path::new(ctl).exists(), "{ctl} was left behind");
         // Credential isolation is part of the contract: the keyring and the
         // MSAL cache stay in the wrapper-owned paths beside the tool.
         assert!(root.join(".keyring-password").exists());
@@ -2724,16 +2753,36 @@ mod tests {
             !left,
             "keyring {keyring} or tool {tool} outlived the cancelled wrapper"
         );
-        // The private runtime dir (under TMPDIR) holds nothing of ours, even
-        // though the wrapper was SIGKILLed and no trap ran.
-        let leftover: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("vk-runtime-"))
-            .flat_map(|runtime| std::fs::read_dir(runtime.path()).unwrap().flatten())
-            .map(|e| e.file_name())
-            .collect();
-        assert!(leftover.is_empty(), "left behind: {leftover:?}");
+        // SIGKILL runs no trap, so the private runtime dir (under TMPDIR) may
+        // hold this run's keyring control directory, and nothing else; the
+        // next run sweeps it.
+        let ours = || -> Vec<String> {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("vk-runtime-"))
+                .flat_map(|runtime| std::fs::read_dir(runtime.path()).unwrap().flatten())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != "dbus-1")
+                .collect()
+        };
+        let left = ours();
+        assert!(
+            left.iter().all(|name| name.starts_with("vk-keyring.")),
+            "left behind: {left:?}"
+        );
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        let next =
+            utils::process::output_with_deadline(&mut command, std::time::Duration::from_secs(10))
+                .await
+                .unwrap()
+                .expect("second run finished");
+        assert!(
+            next.status.success(),
+            "{}",
+            String::from_utf8_lossy(&next.stderr)
+        );
+        assert!(ours().is_empty(), "not swept: {:?}", ours());
     }
 
     #[cfg(unix)]
