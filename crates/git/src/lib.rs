@@ -1044,7 +1044,14 @@ impl GitService {
     ) -> Result<Commit, GitServiceError> {
         let repo = self.open_repo(worktree_path)?;
         let head = repo.head()?.peel_to_commit()?;
-        let target = Self::resolve_base_commit(&repo, target_branch)?;
+        let target = match Self::resolve_base_commit(&repo, target_branch) {
+            Ok(commit) => commit,
+            // A worktree clone may only carry `origin/<target>`.
+            Err(GitServiceError::BranchNotFound(_)) if !target_branch.starts_with("origin/") => {
+                Self::resolve_base_commit(&repo, &format!("origin/{target_branch}"))?
+            }
+            Err(e) => return Err(e),
+        };
         let oid = repo
             .merge_base(head.id(), target.id())
             .map_err(GitServiceError::from)?;

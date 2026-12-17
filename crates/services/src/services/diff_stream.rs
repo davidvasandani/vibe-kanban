@@ -2,10 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -123,17 +120,36 @@ pub const MAX_CUMULATIVE_DIFF_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of files per stream that may carry inline content.
 pub const MAX_INLINE_DIFF_FILES: usize = 500;
 
-/// Running total of inline content sent on one diff stream.
+/// Inline content currently held by one diff stream, tracked per path so a
+/// file that is re-sent after an edit replaces its earlier share of the budget.
 #[derive(Debug, Default)]
 pub struct DiffBudget {
-    bytes: AtomicUsize,
-    files: AtomicUsize,
+    inline: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl DiffBudget {
     pub fn reset(&self) {
-        self.bytes.store(0, Ordering::Relaxed);
-        self.files.store(0, Ordering::Relaxed);
+        self.inline.lock().unwrap().clear();
+    }
+
+    /// Reserve `size` bytes for `key`; false if it would exceed either cap.
+    fn try_reserve(&self, key: &str, size: usize) -> bool {
+        let mut map = self.inline.lock().unwrap();
+        let prev = map.get(key).copied();
+        let total: usize = map.values().sum::<usize>() - prev.unwrap_or(0);
+        let files = map.len() - usize::from(prev.is_some());
+        if total.saturating_add(size) > MAX_CUMULATIVE_DIFF_BYTES || files >= MAX_INLINE_DIFF_FILES
+        {
+            map.remove(key);
+            return false;
+        }
+        map.insert(key.to_string(), size);
+        true
+    }
+
+    /// The file's content is no longer inline (omitted or removed).
+    fn release(&self, key: &str) {
+        self.inline.lock().unwrap().remove(key);
     }
 }
 
@@ -720,19 +736,20 @@ pub fn apply_stream_omit_policy(diff: &mut Diff, budget: &Arc<DiffBudget>, stats
         size += s.len();
     }
 
+    let key = diff
+        .new_path
+        .clone()
+        .or_else(|| diff.old_path.clone())
+        .unwrap_or_default();
     if diff.old_content.is_none() && diff.new_content.is_none() {
+        budget.release(&key);
         return;
     }
 
-    let current = budget.bytes.load(Ordering::Relaxed);
-    if current.saturating_add(size) > MAX_CUMULATIVE_DIFF_BYTES
-        || budget.files.load(Ordering::Relaxed) >= MAX_INLINE_DIFF_FILES
-    {
-        omit_diff_contents(diff);
-    } else {
-        budget.bytes.fetch_add(size, Ordering::Relaxed);
-        budget.files.fetch_add(1, Ordering::Relaxed);
+    if budget.try_reserve(&key, size) {
+        return;
     }
+    omit_diff_contents(diff);
 }
 
 fn omit_diff_contents(diff: &mut Diff) {
@@ -889,6 +906,14 @@ mod budget_tests {
     use super::*;
 
     fn diff_with(content: &str) -> Diff {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut d = same_path_diff(content);
+        d.new_path = Some(format!("f{n}"));
+        d
+    }
+
+    fn same_path_diff(content: &str) -> Diff {
         Diff {
             change: utils::diff::DiffChangeKind::Added,
             old_path: None,
@@ -927,6 +952,16 @@ mod budget_tests {
             apply_stream_omit_policy(&mut last, &budget, false);
         }
         assert!(last.content_omitted);
+    }
+
+    #[test]
+    fn repeated_updates_to_one_file_do_not_consume_the_budget() {
+        let budget = Arc::new(DiffBudget::default());
+        for _ in 0..MAX_INLINE_DIFF_FILES * 2 {
+            let mut d = same_path_diff("a\n");
+            apply_stream_omit_policy(&mut d, &budget, false);
+            assert!(!d.content_omitted);
+        }
     }
 
     #[test]

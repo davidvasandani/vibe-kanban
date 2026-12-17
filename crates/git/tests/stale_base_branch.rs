@@ -213,3 +213,21 @@ fn diff_base_comes_from_the_worktree_not_a_stale_registered_repo() {
         .unwrap();
     assert_eq!(old.as_oid(), stale);
 }
+
+#[test]
+fn diff_base_falls_back_to_origin_when_the_local_target_is_absent() {
+    let (dir, _, tip) = repo_with_stale_checked_out_main(2);
+    let repo = Repository::open(dir.path()).unwrap();
+    let work = commit_on(&repo, Some(tip), "agent work");
+    repo.reference("refs/heads/vk/work", work, true, "work")
+        .unwrap();
+    repo.set_head("refs/heads/vk/work").unwrap();
+    repo.find_branch("main", git2::BranchType::Local)
+        .unwrap()
+        .delete()
+        .unwrap();
+    let base = GitService::new()
+        .get_diff_base_commit(dir.path(), "main")
+        .unwrap();
+    assert_eq!(base.as_oid(), tip);
+}
