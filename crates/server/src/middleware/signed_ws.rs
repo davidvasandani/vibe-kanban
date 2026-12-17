@@ -27,6 +27,9 @@ const DEFAULT_KEEPALIVE_SECS: u64 = 30;
 const KEEPALIVE_ENV: &str = "VK_WS_KEEPALIVE_SECS";
 /// A keepalive send must not park a stream task on a half-open peer.
 const KEEPALIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Distinct payload so the matching Pong is not confused with a handler's own
+/// application-level ping (e.g. cluster metrics).
+const KEEPALIVE_PAYLOAD: &[u8] = b"vk-keepalive";
 
 fn keepalive_interval_from_env() -> Option<Duration> {
     let secs = std::env::var(KEEPALIVE_ENV)
@@ -146,8 +149,10 @@ pub struct MaybeSignedWebSocket {
     inner: WebSocketInner,
     keepalive: Option<Duration>,
     last_sent: tokio::time::Instant,
-    /// A keepalive Ping is in flight; its Pong is consumed here, not surfaced.
-    pong_expected: bool,
+    /// Deadline for a keepalive Ping that is buffered but not yet flushed. It
+    /// persists across `recv()` cancellation so a stalled write is still
+    /// bounded and never re-queued.
+    ping_write_deadline: Option<tokio::time::Instant>,
     /// A keepalive send stalled; the transport is dropped without a flush.
     broken: bool,
 }
@@ -158,7 +163,7 @@ impl MaybeSignedWebSocket {
             inner,
             keepalive: keepalive_interval_from_env(),
             last_sent: tokio::time::Instant::now(),
-            pong_expected: false,
+            ping_write_deadline: None,
             broken: false,
         }
     }
@@ -184,6 +189,9 @@ impl MaybeSignedWebSocket {
     }
 
     pub async fn send(&mut self, message: Message) -> anyhow::Result<()> {
+        if self.broken {
+            return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
+        }
         let result = self.send_raw(message).await;
         self.last_sent = tokio::time::Instant::now();
         result
@@ -211,31 +219,35 @@ impl MaybeSignedWebSocket {
         let Some(interval) = self.keepalive else {
             return self.recv_raw().await;
         };
-        if self.broken {
-            return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
-        }
         loop {
+            if self.broken {
+                return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
+            }
+            // Finish a buffered keepalive Ping first, bounded by its deadline.
+            if let Some(deadline) = self.ping_write_deadline {
+                match tokio::time::timeout_at(deadline, SinkExt::flush(&mut *self)).await {
+                    Ok(Ok(())) => self.ping_write_deadline = None,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {
+                        self.broken = true;
+                        continue;
+                    }
+                }
+            }
             let due = self.last_sent + interval;
             match tokio::time::timeout_at(due, self.recv_raw()).await {
-                Ok(Ok(Some(Message::Pong(_)))) if self.pong_expected => {
-                    // Answer to our keepalive Ping; callers must not see it
-                    // (several treat any non-text frame as a disconnect).
-                    self.pong_expected = false;
-                }
+                // Answer to our keepalive Ping; callers must not see it
+                // (several treat any non-text frame as a disconnect).
+                Ok(Ok(Some(Message::Pong(payload)))) if payload.as_ref() == KEEPALIVE_PAYLOAD => {}
                 Ok(result) => return result,
                 Err(_) => {
-                    match tokio::time::timeout(
-                        KEEPALIVE_SEND_TIMEOUT,
-                        self.send(Message::Ping(Default::default())),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => self.pong_expected = true,
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => {
-                            self.broken = true;
-                            return Err(anyhow::anyhow!("websocket keepalive ping send stalled"));
-                        }
+                    // Set the deadline and `last_sent` before the write so a
+                    // cancelled `recv()` neither re-queues nor unbounds it.
+                    self.last_sent = tokio::time::Instant::now();
+                    self.ping_write_deadline = Some(self.last_sent + KEEPALIVE_SEND_TIMEOUT);
+                    let ping = Message::Ping(KEEPALIVE_PAYLOAD.to_vec().into());
+                    if let Err(error) = SinkExt::feed(&mut *self, ping).await {
+                        return Err(error);
                     }
                 }
             }
