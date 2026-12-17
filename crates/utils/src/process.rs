@@ -317,23 +317,57 @@ pub async fn output_with_deadline(
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
-    let child = command.kill_on_drop(true).spawn()?;
-    #[cfg(unix)]
-    let pid = child.id();
-    let output = child.wait_with_output();
-    tokio::pin!(output);
-    match tokio::time::timeout(deadline, &mut output).await {
-        Ok(result) => result.map(Some),
-        Err(_) => {
-            // The leader has not been reaped yet (its future is still alive),
-            // so its pgid cannot have been recycled.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                kill_process_group_now(pid);
-            }
+    let mut child = command.kill_on_drop(true).spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    // Drain the pipes *before* reaping: until `wait` is polled the leader stays
+    // a zombie at worst, so its pgid cannot be recycled and the `killpg` below
+    // can only reach this invocation's group.
+    let run = async { tokio::try_join!(read_all(stdout.take()), read_all(stderr.take())) };
+    let deadline_at = tokio::time::Instant::now() + deadline;
+    let drained = tokio::time::timeout_at(deadline_at, run).await;
+    let status = match drained {
+        Ok(Ok(_)) => tokio::time::timeout_at(deadline_at, child.wait())
+            .await
+            .ok(),
+        Ok(Err(error)) => {
+            kill_group(&child);
+            return Err(error);
+        }
+        Err(_) => None,
+    };
+    match (drained, status) {
+        (Ok(Ok((stdout, stderr))), Some(status)) => Ok(Some(std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        })),
+        _ => {
+            kill_group(&child);
             Ok(None)
         }
     }
+}
+
+async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buf).await?;
+    }
+    Ok(buf)
+}
+
+/// SIGKILL `child`'s process group (it was spawned with `process_group(0)`
+/// and has not been reaped, so the pgid is still ours). `kill_on_drop` then
+/// takes care of the leader when `child` is dropped.
+fn kill_group(child: &tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        kill_process_group_now(pid);
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 /// The value to give a child's `DBUS_SESSION_BUS_ADDRESS`: the session bus
@@ -373,38 +407,66 @@ mod deadline_tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_timeout_kills_the_whole_process_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("grandchild");
-        // The leader forks a grandchild that would outlive a leader-only kill.
-        let mut command = tokio::process::Command::new("sh");
-        command
-            .arg("-c")
-            .arg(r#"sleep 60 & echo $! > "$1"; wait"#)
-            .arg("sh")
-            .arg(&pidfile);
-        let out = output_with_deadline(&mut command, std::time::Duration::from_millis(500))
-            .await
-            .unwrap();
-        assert!(out.is_none());
-        let pid: i32 = std::fs::read_to_string(&pidfile)
+    fn wait_until_dead(pidfile: &std::path::Path) -> Result<(), i32> {
+        let pid: i32 = std::fs::read_to_string(pidfile)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
         // Signals are asynchronous: give the kernel a moment.
-        let mut alive = true;
         for _ in 0..50 {
-            alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+            let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
                 && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .map(|s| s.contains(") Z "))
                     .unwrap_or(false);
             if !alive {
-                break;
+                return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(!alive, "grandchild {pid} survived the timeout");
+        Err(pid)
+    }
+
+    async fn run_sh(script: &str, pidfile: &std::path::Path) -> Option<std::process::Output> {
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(script).arg("sh").arg(pidfile);
+        output_with_deadline(&mut command, std::time::Duration::from_millis(500))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild");
+        // The leader forks a grandchild that would outlive a leader-only kill.
+        let out = run_sh(r#"sleep 60 & echo $! > "$1"; wait"#, &pidfile).await;
+        assert!(out.is_none());
+        if let Err(pid) = wait_until_dead(&pidfile) {
+            panic!("grandchild {pid} survived the timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_holding_the_output_open_is_killed_after_the_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("helper");
+        // The leader exits at once; its helper keeps stdout open.
+        let out = run_sh(r#"sleep 60 & echo $! > "$1""#, &pidfile).await;
+        assert!(out.is_none());
+        if let Err(pid) = wait_until_dead(&pidfile) {
+            panic!("helper {pid} survived the timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quick_command_returns_its_output_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_sh("printf out; printf err >&2; exit 3", &dir.path().join("x"))
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
     }
 }
