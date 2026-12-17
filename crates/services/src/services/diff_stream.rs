@@ -634,6 +634,7 @@ impl DiffStreamManager {
                 ops.extend(patch.0);
                 self.known_paths.write().unwrap().remove(path);
                 self.sent_file_stats.write().unwrap().remove(path);
+                self.cumulative.release(path);
             }
             self.send_patch(Patch(ops)).await?;
         }
@@ -843,6 +844,7 @@ fn process_file_changes(
             ops.extend(patch.0);
             known_paths.write().unwrap().remove(changed_path);
             sent_file_stats.write().unwrap().remove(changed_path);
+            cumulative_bytes.release(changed_path);
         }
     }
 
