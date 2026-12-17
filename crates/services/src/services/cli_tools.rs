@@ -1377,7 +1377,7 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   orphan=
   send="${{VK_ENTRA_DBUS_RUN_SESSION%/*}}/dbus-send"
   ask() {{
-    "$send" --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus "org.freedesktop.DBus.$1" "string:$2" 2>/dev/null
+    "$send" --session --print-reply --reply-timeout=1000 --dest=org.freedesktop.DBus /org/freedesktop/DBus "org.freedesktop.DBus.$1" "string:$2" 2>/dev/null
   }}
   # Background helpers sleep with `sleep N & wait $!` and, on SIGTERM, kill
   # and reap that sleep before exiting. The trap reads $! itself: the shell
@@ -1416,12 +1416,13 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
     # Nothing may cut cleanup short, including the watchdog repeating itself.
     trap "" HUP INT TERM USR1
     reap "$watch"
-    # The launcher may have died since the watchdog last looked.
-    [ -n "$orphan" ] || ! orphaned || orphan=1
-    # dbus-run-session normally stops its bus; with it gone, we must.
-    [ -z "$orphan" ] || [ -z "$bus" ] || kill "$bus" 2>/dev/null || true
     stop "$tool"
     stop "$kr"
+    # dbus-run-session normally stops its bus; with it gone, we must. Checked
+    # last: the launcher may have died since the watchdog looked, or while
+    # the children above were being stopped.
+    [ -n "$orphan" ] || ! orphaned || orphan=1
+    [ -z "$orphan" ] || [ -z "$bus" ] || kill "$bus" 2>/dev/null || true
   }}
   trap cleanup EXIT
   trap "exit 143" HUP INT TERM
@@ -1457,12 +1458,12 @@ exec "$VK_ENTRA_DBUS_RUN_SESSION" -- sh -c '
   shift 2
   # Ready means the secret service is on the bus, not merely that the daemon
   # has started.
-  n=0
+  # Bounded by elapsed time: each query may itself wait up to a second.
+  deadline=$(( $(date +%s) + 10 ))
   until case "$(ask NameHasOwner org.freedesktop.secrets)" in *"boolean true"*) true ;; *) false ;; esac; do
     kill -0 "$kr" 2>/dev/null || fail "exited during startup"
-    [ "$n" -lt 100 ] || fail "did not start within 10s"
+    [ "$(date +%s)" -lt "$deadline" ] || fail "did not start within 10s"
     sleep 0.1
-    n=$((n + 1))
   done
   # In the background so a signal reaches our traps instead of waiting for the
   # tool; an async command would get /dev/null as stdin, so pass ours through.
