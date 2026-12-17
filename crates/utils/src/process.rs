@@ -315,12 +315,10 @@ pub async fn output_with_deadline(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
     // The guard kills the group on every path that does not reap the leader:
     // the deadline passing, a read error, and the caller dropping this future
     // (an HTTP request cancelled mid-probe), which no explicit call would see.
-    let mut guard = GroupGuard(command.kill_on_drop(true).spawn()?);
+    let mut guard = spawn_in_own_group(command)?;
     let stdout = guard.0.stdout.take();
     let stderr = guard.0.stderr.take();
     // Drain the pipes *before* reaping: until `wait` is polled the leader stays
@@ -354,19 +352,51 @@ async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> std::io::
     Ok(buf)
 }
 
-/// Owns a child spawned with `process_group(0)`. On drop, unless the leader
-/// has been reaped, SIGKILLs the whole group; `kill_on_drop` then takes care
-/// of the leader itself. `Child::id` is `None` once the leader is reaped, and
-/// until then its pgid cannot have been recycled, so the signal can only reach
-/// this invocation's processes.
-struct GroupGuard(tokio::process::Child);
+/// Spawn `command` as the leader of its own process group, returned as a
+/// [`ProcessGroupChild`] that kills the whole group if dropped unreaped.
+pub fn spawn_in_own_group(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<ProcessGroupChild> {
+    #[cfg(unix)]
+    command.process_group(0);
+    Ok(ProcessGroupChild(command.kill_on_drop(true).spawn()?))
+}
 
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
+/// A child that leads its own process group. Dropping it, or calling
+/// [`ProcessGroupChild::kill_group`], before the leader has been reaped
+/// SIGKILLs the whole group; `kill_on_drop` alone reaches only the leader,
+/// which orphans everything a wrapper (`dbus-run-session -- sh -c '…'`)
+/// started. `Child::id` is `None` once the leader is reaped, and until then
+/// its pgid cannot have been recycled, so the signal only reaches this
+/// invocation's processes.
+pub struct ProcessGroupChild(tokio::process::Child);
+
+impl ProcessGroupChild {
+    /// SIGKILL the group now, if the leader is still unreaped.
+    pub fn kill_group(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.0.id() {
             kill_process_group_now(pid);
         }
+    }
+}
+
+impl std::ops::Deref for ProcessGroupChild {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ProcessGroupChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ProcessGroupChild {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 

@@ -2420,20 +2420,28 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn version_probes_cannot_autolaunch_a_session_bus() {
-        use utils::agent_tools::NO_SESSION_BUS_VAR;
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        // The service's own bus if it has one, otherwise disabled -- never
+        // unset. The script compares (the address may be long) and prints a
+        // short verdict, since version output is truncated.
+        let expected = dir.path().join("expected");
+        std::fs::write(
+            &expected,
+            utils::process::service_session_bus_address().as_encoded_bytes(),
+        )
+        .unwrap();
         let script = dir.path().join("tool");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nprintf '%s' \"${NO_SESSION_BUS_VAR}\"\n"),
+            format!(
+                "#!/bin/sh\n[ \"${{DBUS_SESSION_BUS_ADDRESS-unset}}\" = \"$(cat '{}')\" ] && echo same || echo different\n",
+                expected.display()
+            ),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let line = probe_version(&script, &[]).await;
-        // The service's own bus if it has one, otherwise disabled -- never unset.
-        let expected = utils::process::service_session_bus_address();
-        assert_eq!(line.as_deref(), expected.to_str());
+        assert_eq!(probe_version(&script, &[]).await.as_deref(), Some("same"));
     }
 
     #[test]
