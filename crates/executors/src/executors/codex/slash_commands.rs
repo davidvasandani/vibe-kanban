@@ -5,7 +5,7 @@ use codex_protocol::protocol::{AgentMessageEvent, ErrorEvent, EventMsg};
 use serde_json::json;
 
 use super::{
-    Codex,
+    Codex, CodexSpeed,
     client::{AppServerClient, LogWriter},
     codex_home, fork_params_from, resolve_model,
 };
@@ -24,10 +24,17 @@ const DEFAULT_PROJECT_DOC_FILENAME: &str = "AGENTS.md";
 #[derive(Debug, Clone)]
 pub enum CodexSlashCommand {
     Init,
-    Compact { instructions: Option<String> },
+    Compact {
+        instructions: Option<String>,
+    },
     Status,
     Mcp,
-    Fast { enable: Option<bool> },
+    /// `/fast` or `/ultrafast`. `enable: None` toggles: selecting the active
+    /// speed returns to Standard, as in the Codex CLI.
+    Speed {
+        speed: CodexSpeed,
+        enable: Option<bool>,
+    },
 }
 
 impl CodexSlashCommand {
@@ -44,15 +51,35 @@ impl CodexSlashCommand {
             }),
             "status" => Some(Self::Status),
             "mcp" => Some(Self::Mcp),
-            "fast" => Some(Self::Fast {
-                enable: match cmd.arguments.trim() {
-                    "on" | "true" | "1" | "yes" | "enable" => Some(true),
-                    "off" | "false" | "0" | "no" | "disable" => Some(false),
-                    _ => None,
-                },
-            }),
+            "fast" => Some(Self::speed(CodexSpeed::Fast, cmd.arguments)),
+            "ultrafast" => Some(Self::speed(CodexSpeed::Ultrafast, cmd.arguments)),
             _ => None,
         }
+    }
+
+    fn speed(speed: CodexSpeed, arguments: &str) -> Self {
+        Self::Speed {
+            speed,
+            enable: match arguments.trim() {
+                "on" | "true" | "1" | "yes" | "enable" => Some(true),
+                "off" | "false" | "0" | "no" | "disable" => Some(false),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The speed a `/fast` or `/ultrafast` command leaves configured.
+fn target_speed(
+    current: Option<CodexSpeed>,
+    speed: CodexSpeed,
+    enable: Option<bool>,
+) -> Option<CodexSpeed> {
+    match enable {
+        Some(true) => Some(speed),
+        Some(false) => None,
+        None if current == Some(speed) => None,
+        None => Some(speed),
     }
 }
 
@@ -104,7 +131,7 @@ impl Codex {
                     self.handle_app_server_slash_command(current_dir, command, None, env)
                         .await
                 }
-                CodexSlashCommand::Fast { .. } => {
+                CodexSlashCommand::Speed { .. } => {
                     self.handle_app_server_slash_command(current_dir, command, session_id, env)
                         .await
                 }
@@ -144,7 +171,7 @@ impl Codex {
     ) -> Result<SpawnedChild, ExecutorError> {
         let command_parts = self.build_command_builder()?.build_initial()?;
         let session_id = session_id.map(|s| s.to_string());
-        let (_, session_fast) = resolve_model(self.model.as_deref());
+        let (_, session_speed) = resolve_model(self.model.as_deref());
         let thread_start_params = self.build_thread_start_params(current_dir);
 
         self.spawn_app_server(
@@ -166,7 +193,7 @@ impl Codex {
                     }
                     CodexSlashCommand::Status => {
                         let message =
-                            fetch_status_message(&client, session_id.as_deref(), session_fast)
+                            fetch_status_message(&client, session_id.as_deref(), session_speed)
                                 .await?;
                         log_event_raw(client.log_writer(), message).await?;
                         exit_signal_tx
@@ -180,49 +207,35 @@ impl Codex {
                             .send_exit_signal(ExecutorExitResult::Success)
                             .await;
                     }
-                    CodexSlashCommand::Fast { enable } => {
+                    CodexSlashCommand::Speed { speed, enable } => {
                         // Read current config to support toggle
-                        let current_is_fast = client
+                        let current = client
                             .config_read(None)
                             .await
                             .ok()
                             .and_then(|r| r.config.service_tier)
-                            .map(|t| t == "fast")
-                            .unwrap_or(false);
-                        let want_fast = match enable {
-                            Some(v) => v,
-                            None => !current_is_fast, // toggle
-                        };
+                            .and_then(|t| CodexSpeed::from_service_tier(&t));
+                        let target = target_speed(current, speed, enable);
+                        let service_tier = target.map(|s| s.service_tier().to_string());
                         // Persist service_tier to codex config via config/batchWrite
-                        let config_value = if want_fast {
-                            json!("fast")
-                        } else {
-                            json!(null)
-                        };
                         let _ = client
                             .config_batch_write(vec![ConfigEdit {
                                 key_path: "service_tier".to_string(),
-                                value: config_value,
+                                value: json!(service_tier),
                                 merge_strategy: MergeStrategy::Replace,
                             }])
                             .await;
                         // Fork current session with new tier if one is active
                         if let Some(old_thread_id) = session_id {
-                            let service_tier = if want_fast {
-                                Some(Some("fast".to_string()))
-                            } else {
-                                Some(None)
-                            };
                             let mut fork_params =
                                 fork_params_from(old_thread_id, thread_start_params);
-                            fork_params.service_tier = service_tier;
+                            fork_params.service_tier = Some(service_tier);
                             let _ = client.thread_fork(fork_params).await;
                         }
-                        let message = if want_fast {
-                            "**Fast mode enabled.** Inference runs at higher speed (2× plan usage)."
-                                .to_string()
-                        } else {
-                            "**Fast mode disabled.**".to_string()
+                        let message = match target {
+                            Some(CodexSpeed::Fast) => "**Fast mode enabled.** Inference runs at higher speed (2-2.5× plan usage).".to_string(),
+                            Some(CodexSpeed::Ultrafast) => "**Ultrafast mode enabled.** Inference runs up to 4.5× faster than Standard (6-8× plan usage). Models that do not support Ultrafast run at Standard speed.".to_string(),
+                            None => format!("**{} mode disabled.** Inference runs at Standard speed.", speed.label()),
                         };
                         log_event_raw(client.log_writer(), message).await?;
                         exit_signal_tx
@@ -326,7 +339,7 @@ pub async fn log_event_raw(log_writer: &LogWriter, message: String) -> Result<()
 async fn fetch_status_message(
     client: &AppServerClient,
     thread_id: Option<&str>,
-    session_fast: bool,
+    session_speed: Option<CodexSpeed>,
 ) -> Result<String, ExecutorError> {
     let mut lines = vec!["# Session Status\n".to_string()];
 
@@ -381,14 +394,17 @@ async fn fetch_status_message(
         lines.push("_Config unavailable_".to_string());
     }
 
-    // Show fast mode
-    let global_fast = config_resp
+    // Show speed: a model-variant (per-session) speed overrides the global one
+    let global_speed = config_resp
         .as_ref()
-        .and_then(|r| r.config.service_tier.as_ref())
-        .map(|t| t == "fast")
-        .unwrap_or(false);
-    if global_fast || session_fast {
-        lines.push("- **Service Tier**: `fast ⚡`".to_string());
+        .and_then(|r| r.config.service_tier.as_deref())
+        .and_then(CodexSpeed::from_service_tier);
+    match session_speed.or(global_speed) {
+        Some(CodexSpeed::Fast) => lines.push("- **Service Tier**: `fast ⚡`".to_string()),
+        Some(CodexSpeed::Ultrafast) => {
+            lines.push("- **Service Tier**: `ultrafast ⚡⚡`".to_string())
+        }
+        None => {}
     }
 
     // Thread info
@@ -646,5 +662,41 @@ fn format_mcp_auth_status(status: &codex_app_server_protocol::McpAuthStatus) -> 
         codex_app_server_protocol::McpAuthStatus::NotLoggedIn => "not logged in",
         codex_app_server_protocol::McpAuthStatus::BearerToken => "bearer token",
         codex_app_server_protocol::McpAuthStatus::OAuth => "oauth",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodexSlashCommand, CodexSpeed, target_speed};
+
+    fn parse_speed(prompt: &str) -> (CodexSpeed, Option<bool>) {
+        match CodexSlashCommand::parse(prompt) {
+            Some(CodexSlashCommand::Speed { speed, enable }) => (speed, enable),
+            other => panic!("expected speed command for {prompt:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_fast_and_ultrafast() {
+        assert_eq!(parse_speed("/fast"), (CodexSpeed::Fast, None));
+        assert_eq!(parse_speed("/fast on"), (CodexSpeed::Fast, Some(true)));
+        assert_eq!(parse_speed("/ultrafast"), (CodexSpeed::Ultrafast, None));
+        assert_eq!(
+            parse_speed("/ultrafast off"),
+            (CodexSpeed::Ultrafast, Some(false))
+        );
+    }
+
+    #[test]
+    fn repeating_the_active_speed_returns_to_standard() {
+        use CodexSpeed::{Fast, Ultrafast};
+
+        assert_eq!(target_speed(None, Fast, None), Some(Fast));
+        assert_eq!(target_speed(Some(Fast), Fast, None), None);
+        assert_eq!(target_speed(Some(Fast), Ultrafast, None), Some(Ultrafast));
+        assert_eq!(target_speed(Some(Ultrafast), Ultrafast, None), None);
+        assert_eq!(target_speed(Some(Ultrafast), Fast, None), Some(Fast));
+        assert_eq!(target_speed(Some(Ultrafast), Fast, Some(true)), Some(Fast));
+        assert_eq!(target_speed(Some(Ultrafast), Fast, Some(false)), None);
     }
 }
