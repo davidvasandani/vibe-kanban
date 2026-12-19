@@ -2452,7 +2452,14 @@ async fn guarded_answers_for_sibling_sessions_do_not_cancel_or_mix() {
             .create_comment_for_turn(request, Some(turn))
             .await
             .unwrap();
-        assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Delivered);
+        if session == first {
+            assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Delivered);
+        } else {
+            // The sibling execution holds the workspace until it completes.
+            assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Pending);
+            fx.complete_running(first, 10).await;
+            fx.finalize(second).await;
+        }
     }
     let starts = fx.starts();
     assert_eq!(starts.len(), 2);

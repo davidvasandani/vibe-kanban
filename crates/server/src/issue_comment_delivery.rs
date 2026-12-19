@@ -1333,6 +1333,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now();
         let mut ready: Vec<(IssueCommentDelivery, IssueComment)> = Vec::new();
+        let batch = claimed.len() > 1;
         for row in claimed {
             // Positive evidence of an earlier start whose outcome was lost:
             // record it with the snapshot taken before that start.
@@ -1371,44 +1372,8 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                         .await?;
                     continue;
                 }
-                // A direct note or another reply can answer the question
-                // without advancing the turn. Exclude only other sessions.
-                let comments = match self.backend.list_comments(row.issue_id).await {
-                    Ok(comments) => comments,
-                    Err(error) => {
-                        self.retry_or_fail(
-                            &row,
-                            IssueCommentDeliveryReason::RemoteUnavailable,
-                            &format!("could not recheck issue comments: {error}"),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let deliveries =
-                    IssueCommentDelivery::list_by_issue(&self.pool, row.issue_id).await?;
-                // Delivering an older note doesn't edit the remote text.
-                // Its local delivery activity must also supersede our reply.
-                let competing = deliveries.iter().any(|other| {
-                    other.id != row.id
-                        && other.session_id == Some(session.id)
-                        && (Some(other.updated_at) >= completed_at
-                            || matches!(
-                                other.state,
-                                IssueCommentDeliveryState::Pending
-                                    | IssueCommentDeliveryState::Dispatching
-                            ))
-                });
-                if competing
-                    || comments.iter().any(|note| {
-                        note.id != row.comment_id
-                            && Some(note.updated_at) >= completed_at
-                            && !deliveries.iter().any(|d| {
-                                d.comment_id == note.id
-                                    && d.session_id.is_some_and(|id| id != session.id)
-                            })
-                    })
-                {
+                if batch {
+                    // A guarded instruction never shares a launch with another reply.
                     self.finish_all(
                         &[&row],
                         IssueCommentDeliveryState::NoTarget,
@@ -1590,6 +1555,62 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 Utc::now(),
             )
             .await?;
+        }
+
+        // Final admission check after all prompt preparation and snapshot writes.
+        // Later local starts remain serialized by the session admission lock.
+        if let Some(row) = rows
+            .first()
+            .copied()
+            .filter(|r| r.expected_execution_id.is_some())
+        {
+            // A direct note or another reply can answer the question
+            // without advancing the turn. Exclude only other sessions.
+            let comments = match self.backend.list_comments(row.issue_id).await {
+                Ok(comments) => comments,
+                Err(error) => {
+                    self.retry_or_fail(
+                        row,
+                        IssueCommentDeliveryReason::RemoteUnavailable,
+                        &format!("could not recheck issue comments: {error}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let deliveries = IssueCommentDelivery::list_by_issue(&self.pool, row.issue_id).await?;
+            // Delivering an older note doesn't edit the remote text.
+            // Its local delivery activity must also supersede our reply.
+            let competing = deliveries.iter().any(|other| {
+                other.id != row.id
+                    && other.session_id == Some(session.id)
+                    && (Some(other.updated_at) >= completed_at
+                        || matches!(
+                            other.state,
+                            IssueCommentDeliveryState::Pending
+                                | IssueCommentDeliveryState::Dispatching
+                        ))
+            });
+            if !comments.iter().any(|note| {
+                note.id == row.comment_id && Some(&note.message) == row.expected_message.as_ref()
+            }) || competing
+                || comments.iter().any(|note| {
+                    note.id != row.comment_id
+                        && Some(note.updated_at) >= completed_at
+                        && !deliveries.iter().any(|d| {
+                            d.comment_id == note.id
+                                && d.session_id.is_some_and(|id| id != session.id)
+                        })
+                })
+            {
+                self.finish_all(
+                    &[row],
+                    IssueCommentDeliveryState::NoTarget,
+                    IssueCommentDeliveryReason::Ambiguous,
+                )
+                .await?;
+                return Ok(());
+            }
         }
 
         match self.backend.start_follow_up(session.id, prompt).await {
