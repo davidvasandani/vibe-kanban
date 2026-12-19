@@ -2468,3 +2468,36 @@ async fn guarded_answers_for_sibling_sessions_do_not_cancel_or_mix() {
     assert!(starts[0].1.contains("keep the name") && !starts[0].1.contains("change the color"));
     assert!(starts[1].1.contains("change the color") && !starts[1].1.contains("keep the name"));
 }
+
+#[tokio::test]
+async fn conditional_reply_yields_to_an_intervening_session_wakeup() {
+    let fx = Fixture::new().await;
+    let (workspace, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    fx.backend.state().queued.insert(session);
+    fx.dispatcher
+        .create_comment_for_turn(request.clone(), Some(turn))
+        .await
+        .unwrap();
+    let timer = wakeup(
+        &fx,
+        workspace,
+        session,
+        Utc::now() + ChronoDuration::hours(1),
+    )
+    .await;
+    fx.backend.state().queued.clear();
+    fx.finalize(session).await;
+    let (_, _, receipt) = fx
+        .dispatcher
+        .create_comment_for_turn(request, Some(turn))
+        .await
+        .unwrap();
+    assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::NoTarget);
+    assert_eq!(
+        wakeup_delivery(&fx, timer.id).await.state,
+        IssueCommentDeliveryState::Pending
+    );
+    assert!(fx.starts().is_empty());
+}

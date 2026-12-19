@@ -1578,7 +1578,9 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                     return Ok(());
                 }
             };
-            let deliveries = IssueCommentDelivery::list_by_issue(&self.pool, row.issue_id).await?;
+            let deliveries =
+                IssueCommentDelivery::conditional_context(&self.pool, row.issue_id, session.id)
+                    .await?;
             // Delivering an older note doesn't edit the remote text.
             // Its local delivery activity must also supersede our reply.
             let competing = deliveries.iter().any(|other| {
@@ -1594,6 +1596,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             if !comments.iter().any(|note| {
                 note.id == row.comment_id && Some(&note.message) == row.expected_message.as_ref()
             }) || competing
+                || self.backend.has_queued_message(session.id)
                 || comments.iter().any(|note| {
                     note.id != row.comment_id
                         && Some(note.updated_at) >= completed_at

@@ -279,6 +279,22 @@ impl IssueCommentDelivery {
         .await
     }
 
+    /// One admission snapshot including session-local wakeups (nil issue),
+    /// capacity retries, and issue comments targeted at sibling sessions.
+    pub async fn conditional_context(
+        pool: &SqlitePool,
+        issue_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>(&format!(
+            "{SELECT} WHERE issue_id = ? OR (session_id = ? AND state IN ('pending', 'dispatching'))"
+        ))
+        .bind(issue_id)
+        .bind(session_id)
+        .fetch_all(pool)
+        .await
+    }
+
     /// Pending rows for one session, oldest comment first.
     pub async fn list_pending_for_session(
         pool: &SqlitePool,
