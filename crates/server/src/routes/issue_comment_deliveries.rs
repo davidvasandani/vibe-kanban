@@ -33,6 +33,10 @@ pub fn router() -> Router<DeploymentImpl> {
         .route("/issue-comment-deliveries", post(request_delivery))
         .route("/issue-comments", post(create_issue_comment))
         .route(
+            "/issue-comments/for-turn/{execution_id}",
+            post(create_conditional_reply),
+        )
+        .route(
             "/issue-comments/by-workspace/{workspace_id}",
             get(get_workspace_issue_comments),
         )
@@ -79,6 +83,25 @@ async fn create_issue_comment(
     Json(payload): Json<CreateIssueCommentWithIntent>,
 ) -> Result<ResponseJson<ApiResponse<CreateIssueCommentResult>>, ApiError> {
     let (comment, issue, delivery) = dispatcher(&deployment).create_comment(payload).await?;
+    Ok(ResponseJson(ApiResponse::success(
+        CreateIssueCommentResult {
+            comment,
+            issue_url: issue.map(|issue| issue_url(issue.project_id, issue.id)),
+            delivery,
+        },
+    )))
+}
+
+// A separate route fails closed during mixed-version deployments. Older
+// backends would silently discard an unknown JSON field on the create route.
+async fn create_conditional_reply(
+    State(deployment): State<DeploymentImpl>,
+    Path(execution_id): Path<Uuid>,
+    Json(payload): Json<CreateIssueCommentWithIntent>,
+) -> Result<ResponseJson<ApiResponse<CreateIssueCommentResult>>, ApiError> {
+    let (comment, issue, delivery) = dispatcher(&deployment)
+        .create_comment_for_turn(payload, Some(execution_id))
+        .await?;
     Ok(ResponseJson(ApiResponse::success(
         CreateIssueCommentResult {
             comment,

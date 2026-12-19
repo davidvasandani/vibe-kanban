@@ -667,6 +667,8 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             session_id: None,
             hop_count: 0,
             allow_stopped_target: false,
+            expected_execution_id: None,
+            expected_message: None,
         };
 
         let origin_turn_hop = match origin_session_id {
@@ -715,6 +717,8 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 session_id: Some(candidate.session_id),
                 hop_count,
                 allow_stopped_target: explicit,
+                expected_execution_id: None,
+                expected_message: None,
             },
             TargetDecision::NeedsTarget => IssueCommentDeliveryResolution {
                 hop_count,
@@ -742,6 +746,14 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         &self,
         request: RequestIssueCommentDelivery,
     ) -> Result<IssueCommentDelivery, DeliveryError> {
+        self.request_for_turn(request, None).await
+    }
+
+    async fn request_for_turn(
+        &self,
+        request: RequestIssueCommentDelivery,
+        expected: Option<(Uuid, String)>,
+    ) -> Result<IssueCommentDelivery, DeliveryError> {
         // Authoritative content and authorization: the signed-in user must be
         // able to read the comment on the remote server.
         let comment = self.backend.get_comment(request.comment_id).await?;
@@ -759,6 +771,10 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         {
             // Pending, dispatching, delivered, blocked or cancelled: a repeat
             // request changes nothing (and never starts a second turn).
+            if expected.is_some() || existing.expected_execution_id.is_some() {
+                // A repeated create must never relax or re-resolve a guarded delivery.
+                return Ok(existing);
+            }
             if !existing.state.is_resolvable() {
                 return Ok(existing);
             }
@@ -797,7 +813,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let origin_session_id = self
             .origin_session(request.origin_session_id, request.origin_workspace_id)
             .await?;
-        let resolution = self
+        let mut resolution = self
             .resolve(
                 comment.issue_id,
                 request.target_session_id,
@@ -805,6 +821,11 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 source == IssueCommentDeliverySource::Mcp && origin_session_id.is_some(),
             )
             .await?;
+        if let Some((id, message)) = expected {
+            resolution.allow_stopped_target = false;
+            resolution.expected_execution_id = Some(id);
+            resolution.expected_message = Some(message);
+        }
         let (row, created) = IssueCommentDelivery::insert_if_absent(
             &self.pool,
             &NewIssueCommentDelivery {
@@ -926,6 +947,30 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         ),
         DeliveryError,
     > {
+        self.create_comment_for_turn(request, None).await
+    }
+
+    pub async fn create_comment_for_turn(
+        &self,
+        request: CreateIssueCommentWithIntent,
+        expected_execution_id: Option<Uuid>,
+    ) -> Result<
+        (
+            IssueComment,
+            Option<IssueInfo>,
+            Option<IssueCommentDelivery>,
+        ),
+        DeliveryError,
+    > {
+        if expected_execution_id.is_some()
+            && (request.target_session_id.is_none()
+                || request.intent != IssueCommentIntent::ReplyToAgent)
+        {
+            return Err(DeliveryError::BadRequest(
+                "a conditional reply needs an explicit target session and reply_to_agent intent"
+                    .into(),
+            ));
+        }
         let message = request.message.trim().to_string();
         if message.is_empty() {
             return Err(DeliveryError::BadRequest(
@@ -959,14 +1004,17 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let delivery = match request.intent {
             IssueCommentIntent::Note => None,
             IssueCommentIntent::ReplyToAgent => Some(
-                self.request(RequestIssueCommentDelivery {
-                    comment_id: comment.id,
-                    issue_id: comment.issue_id,
-                    target_session_id: request.target_session_id,
-                    source: Some(IssueCommentDeliverySource::Mcp),
-                    origin_session_id: request.origin_session_id,
-                    origin_workspace_id: request.origin_workspace_id,
-                })
+                self.request_for_turn(
+                    RequestIssueCommentDelivery {
+                        comment_id: comment.id,
+                        issue_id: comment.issue_id,
+                        target_session_id: request.target_session_id,
+                        source: Some(IssueCommentDeliverySource::Mcp),
+                        origin_session_id: request.origin_session_id,
+                        origin_workspace_id: request.origin_workspace_id,
+                    },
+                    expected_execution_id.map(|id| (id, message)),
+                )
                 .await?,
             ),
         };
@@ -1147,7 +1195,11 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let stopped = latest_status != ExecutionProcessStatus::Completed && !own_attempt;
         let mut deliverable = Vec::new();
         for row in due.into_iter().filter(|row| row.issue_id == issue_id) {
-            if stopped && !row.allow_stopped_target && !capacity_retries.contains(&row.id) {
+            if row.expected_execution_id.is_none()
+                && stopped
+                && !row.allow_stopped_target
+                && !capacity_retries.contains(&row.id)
+            {
                 // Implicit delivery never resumes a failed or stopped turn.
                 // A capacity retry is the exception: the stopped turn is
                 // proven above to be the capacity failure it retries, never
@@ -1167,7 +1219,14 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         if deliverable.is_empty() {
             return Ok(());
         }
-        self.deliver_claimed(&session, deliverable).await
+        self.deliver_claimed(
+            &session,
+            deliverable,
+            latest_turn_id,
+            latest_status,
+            completed_at,
+        )
+        .await
     }
 
     /// What the session's executions say about an earlier attempt to deliver
@@ -1268,9 +1327,13 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         &self,
         session: &Session,
         claimed: Vec<IssueCommentDelivery>,
+        latest_turn_id: Uuid,
+        latest_status: ExecutionProcessStatus,
+        completed_at: Option<DateTime<Utc>>,
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now();
         let mut ready: Vec<(IssueCommentDelivery, IssueComment)> = Vec::new();
+        let batch = claimed.len() > 1;
         for row in claimed {
             // Positive evidence of an earlier start whose outcome was lost:
             // record it with the snapshot taken before that start.
@@ -1294,6 +1357,32 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 }
                 EarlierAttempt::Uncertain(_) | EarlierAttempt::None => {}
             }
+            // Admission covers the latest-turn read through launch. Check
+            // recovery evidence first so a lost receipt stays idempotent.
+            if let Some(expected) = row.expected_execution_id {
+                let reason = if latest_status != ExecutionProcessStatus::Completed {
+                    Some(IssueCommentDeliveryReason::TurnStopped)
+                } else if latest_turn_id != expected || completed_at.is_none() {
+                    Some(IssueCommentDeliveryReason::TargetNotLinked)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.finish_all(&[&row], IssueCommentDeliveryState::NoTarget, reason)
+                        .await?;
+                    continue;
+                }
+                if batch {
+                    // A guarded instruction never shares a launch with another reply.
+                    self.finish_all(
+                        &[&row],
+                        IssueCommentDeliveryState::NoTarget,
+                        IssueCommentDeliveryReason::Ambiguous,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
             if let Some(wakeup) =
                 db::models::wakeup::Wakeup::find(&self.pool, row.comment_id).await?
             {
@@ -1312,6 +1401,17 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 continue;
             }
             match self.backend.get_comment(row.comment_id).await {
+                Ok(comment)
+                    if row.expected_execution_id.is_some()
+                        && row.expected_message.as_ref() != Some(&comment.message) =>
+                {
+                    self.finish_all(
+                        &[&row],
+                        IssueCommentDeliveryState::NoTarget,
+                        IssueCommentDeliveryReason::Ambiguous,
+                    )
+                    .await?;
+                }
                 Ok(comment) => ready.push((row, comment)),
                 Err(error) if is_status(&error, 404) => {
                     self.finish_all(
@@ -1455,6 +1555,65 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 Utc::now(),
             )
             .await?;
+        }
+
+        // Final admission check after all prompt preparation and snapshot writes.
+        // Later local starts remain serialized by the session admission lock.
+        if let Some(row) = rows
+            .first()
+            .copied()
+            .filter(|r| r.expected_execution_id.is_some())
+        {
+            // A direct note or another reply can answer the question
+            // without advancing the turn. Exclude only other sessions.
+            let comments = match self.backend.list_comments(row.issue_id).await {
+                Ok(comments) => comments,
+                Err(error) => {
+                    self.retry_or_fail(
+                        row,
+                        IssueCommentDeliveryReason::RemoteUnavailable,
+                        &format!("could not recheck issue comments: {error}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let deliveries =
+                IssueCommentDelivery::conditional_context(&self.pool, row.issue_id, session.id)
+                    .await?;
+            // Delivering an older note doesn't edit the remote text.
+            // Its local delivery activity must also supersede our reply.
+            let competing = deliveries.iter().any(|other| {
+                other.id != row.id
+                    && other.session_id == Some(session.id)
+                    && (Some(other.updated_at) >= completed_at
+                        || matches!(
+                            other.state,
+                            IssueCommentDeliveryState::Pending
+                                | IssueCommentDeliveryState::Dispatching
+                        ))
+            });
+            if !comments.iter().any(|note| {
+                note.id == row.comment_id && Some(&note.message) == row.expected_message.as_ref()
+            }) || competing
+                || self.backend.has_queued_message(session.id)
+                || comments.iter().any(|note| {
+                    note.id != row.comment_id
+                        && Some(note.updated_at) >= completed_at
+                        && !deliveries.iter().any(|d| {
+                            d.comment_id == note.id
+                                && d.session_id.is_some_and(|id| id != session.id)
+                        })
+                })
+            {
+                self.finish_all(
+                    &[row],
+                    IssueCommentDeliveryState::NoTarget,
+                    IssueCommentDeliveryReason::Ambiguous,
+                )
+                .await?;
+                return Ok(());
+            }
         }
 
         match self.backend.start_follow_up(session.id, prompt).await {

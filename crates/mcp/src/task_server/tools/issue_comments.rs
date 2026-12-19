@@ -40,6 +40,10 @@ struct McpCreateIssueCommentRequest {
         description = "Optional session to deliver a reply to. Needed when several sessions are linked (delivery state 'needs_target' lists them). An explicit choice may also resume a session whose last turn failed or was stopped."
     )]
     target_session_id: Option<Uuid>,
+    #[schemars(
+        description = "With reply_to_agent and target_session_id, deliver only if this execution is still the latest successfully completed turn at dispatch. Never resume stopped work."
+    )]
+    expected_execution_id: Option<Uuid>,
     #[schemars(description = "Optional parent comment ID to reply in a thread.")]
     parent_id: Option<Uuid>,
     #[schemars(
@@ -252,7 +256,10 @@ impl McpServer {
             origin_session_id: self.orchestrator_session_id(),
             origin_workspace_id: self.scoped_workspace_id(),
         };
-        let url = self.url("/api/issue-comments");
+        let url = match request.expected_execution_id {
+            Some(id) => self.url(&format!("/api/issue-comments/for-turn/{id}")),
+            None => self.url("/api/issue-comments"),
+        };
         let result: CreateIssueCommentResult = match self
             .send_json(self.client.post(&url).json(&payload))
             .await
@@ -371,6 +378,8 @@ mod tests {
             .collect();
         assert!(required.contains(&"intent"));
         assert!(required.contains(&"message"));
+        assert!(value["properties"]["expected_execution_id"].is_object());
+        assert!(!required.contains(&"expected_execution_id"));
         let missing = serde_json::from_value::<McpCreateIssueCommentRequest>(
             serde_json::json!({ "issue_id": "VAS-1", "message": "hi" }),
         );
