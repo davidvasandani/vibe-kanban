@@ -2292,3 +2292,88 @@ async fn agent_wakeups_are_never_treated_as_superseded() {
         IssueCommentDeliveryState::Pending
     );
 }
+
+fn guarded_reply(fx: &Fixture, session_id: Uuid) -> CreateIssueCommentWithIntent {
+    CreateIssueCommentWithIntent {
+        issue_id: fx.issue_id,
+        message: "Use the smaller image".into(),
+        intent: IssueCommentIntent::ReplyToAgent,
+        parent_id: None,
+        target_session_id: Some(session_id),
+        comment_id: Some(Uuid::new_v4()),
+        origin_session_id: None,
+        origin_workspace_id: None,
+    }
+}
+
+#[tokio::test]
+async fn guarded_reply_persists_its_turn_and_rejects_stopped_or_superseded_work() {
+    for stopped in [true, false] {
+        let fx = Fixture::new().await;
+        let (_, session) = fx.linked_workspace().await;
+        let turn = fx.waiting(session).await;
+        let request = guarded_reply(&fx, session);
+        sqlx::query("UPDATE execution_processes SET created_at = ? WHERE id = ?")
+            .bind(Utc::now() - ChronoDuration::minutes(20))
+            .bind(turn)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        fx.backend.state().queued.insert(session);
+        let (_, _, delivery) = fx
+            .dispatcher
+            .create_comment_for_turn(request.clone(), Some(turn))
+            .await
+            .unwrap();
+        let delivery = delivery.unwrap();
+        assert_eq!(delivery.state, IssueCommentDeliveryState::Pending);
+        assert_eq!(delivery.expected_execution_id, Some(turn));
+        assert!(!delivery.allow_stopped_target);
+
+        if stopped {
+            sqlx::query("UPDATE execution_processes SET status = 'failed' WHERE id = ?")
+                .bind(turn)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+        } else {
+            insert_turn(
+                &fx.pool,
+                session,
+                "answered in VK",
+                ExecutionProcessStatus::Completed,
+                Some(10),
+            )
+            .await;
+        }
+        fx.backend.state().queued.clear();
+        fx.finalize(session).await;
+        let (_, _, retry) = fx
+            .dispatcher
+            .create_comment_for_turn(request, Some(turn))
+            .await
+            .unwrap();
+        assert_eq!(retry.unwrap().state, IssueCommentDeliveryState::NoTarget);
+        assert!(fx.starts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn guarded_reply_delivers_once_to_the_exact_completed_turn() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    for _ in 0..2 {
+        let (_, _, delivery) = fx
+            .dispatcher
+            .create_comment_for_turn(request.clone(), Some(turn))
+            .await
+            .unwrap();
+        assert_eq!(
+            delivery.unwrap().state,
+            IssueCommentDeliveryState::Delivered
+        );
+    }
+    assert_eq!(fx.starts().len(), 1);
+}

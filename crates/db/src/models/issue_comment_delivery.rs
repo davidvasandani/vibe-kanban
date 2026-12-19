@@ -128,6 +128,9 @@ pub struct IssueCommentDelivery {
     pub next_attempt_at: Option<DateTime<Utc>>,
     /// An explicit target choice, which may resume a stopped turn.
     pub allow_stopped_target: bool,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub expected_execution_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub delivered_at: Option<DateTime<Utc>>,
@@ -154,12 +157,13 @@ pub struct IssueCommentDeliveryResolution {
     pub session_id: Option<Uuid>,
     pub hop_count: i64,
     pub allow_stopped_target: bool,
+    pub expected_execution_id: Option<Uuid>,
 }
 
 const SELECT: &str = "SELECT id, comment_id, issue_id, workspace_id, session_id, \
     execution_process_id, state, reason, error, source, origin_session_id, hop_count, \
     comment_author_id, comment_created_at, delivered_message, delivered_comment_updated_at, \
-    attempt_count, next_attempt_at, allow_stopped_target, created_at, updated_at, delivered_at \
+    attempt_count, next_attempt_at, allow_stopped_target, expected_execution_id, created_at, updated_at, delivered_at \
     FROM issue_comment_deliveries";
 
 impl IssueCommentDelivery {
@@ -175,9 +179,9 @@ impl IssueCommentDelivery {
     ) -> Result<(Self, bool), sqlx::Error> {
         let result = sqlx::query(
             "INSERT INTO issue_comment_deliveries (id, comment_id, issue_id, state, reason, \
-             error, workspace_id, session_id, hop_count, allow_stopped_target, source, \
+             error, workspace_id, session_id, hop_count, allow_stopped_target, expected_execution_id, source, \
              origin_session_id, comment_author_id, comment_created_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(comment_id) DO NOTHING",
         )
         .bind(Uuid::new_v4())
@@ -190,6 +194,7 @@ impl IssueCommentDelivery {
         .bind(resolution.session_id)
         .bind(resolution.hop_count)
         .bind(resolution.allow_stopped_target)
+        .bind(resolution.expected_execution_id)
         .bind(new.source)
         .bind(new.origin_session_id)
         .bind(new.comment_author_id)
@@ -483,6 +488,7 @@ mod tests {
             session_id: None,
             hop_count: 0,
             allow_stopped_target: false,
+            expected_execution_id: None,
         }
     }
 

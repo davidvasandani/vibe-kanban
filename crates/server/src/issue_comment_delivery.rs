@@ -667,6 +667,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             session_id: None,
             hop_count: 0,
             allow_stopped_target: false,
+            expected_execution_id: None,
         };
 
         let origin_turn_hop = match origin_session_id {
@@ -715,6 +716,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 session_id: Some(candidate.session_id),
                 hop_count,
                 allow_stopped_target: explicit,
+                expected_execution_id: None,
             },
             TargetDecision::NeedsTarget => IssueCommentDeliveryResolution {
                 hop_count,
@@ -742,6 +744,14 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         &self,
         request: RequestIssueCommentDelivery,
     ) -> Result<IssueCommentDelivery, DeliveryError> {
+        self.request_for_turn(request, None).await
+    }
+
+    async fn request_for_turn(
+        &self,
+        request: RequestIssueCommentDelivery,
+        expected_execution_id: Option<Uuid>,
+    ) -> Result<IssueCommentDelivery, DeliveryError> {
         // Authoritative content and authorization: the signed-in user must be
         // able to read the comment on the remote server.
         let comment = self.backend.get_comment(request.comment_id).await?;
@@ -759,6 +769,10 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         {
             // Pending, dispatching, delivered, blocked or cancelled: a repeat
             // request changes nothing (and never starts a second turn).
+            if expected_execution_id.is_some() || existing.expected_execution_id.is_some() {
+                // A repeated create must never relax or re-resolve a guarded delivery.
+                return Ok(existing);
+            }
             if !existing.state.is_resolvable() {
                 return Ok(existing);
             }
@@ -797,7 +811,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let origin_session_id = self
             .origin_session(request.origin_session_id, request.origin_workspace_id)
             .await?;
-        let resolution = self
+        let mut resolution = self
             .resolve(
                 comment.issue_id,
                 request.target_session_id,
@@ -805,6 +819,10 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 source == IssueCommentDeliverySource::Mcp && origin_session_id.is_some(),
             )
             .await?;
+        if expected_execution_id.is_some() {
+            resolution.allow_stopped_target = false;
+            resolution.expected_execution_id = expected_execution_id;
+        }
         let (row, created) = IssueCommentDelivery::insert_if_absent(
             &self.pool,
             &NewIssueCommentDelivery {
@@ -926,6 +944,30 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         ),
         DeliveryError,
     > {
+        self.create_comment_for_turn(request, None).await
+    }
+
+    pub async fn create_comment_for_turn(
+        &self,
+        request: CreateIssueCommentWithIntent,
+        expected_execution_id: Option<Uuid>,
+    ) -> Result<
+        (
+            IssueComment,
+            Option<IssueInfo>,
+            Option<IssueCommentDelivery>,
+        ),
+        DeliveryError,
+    > {
+        if expected_execution_id.is_some()
+            && (request.target_session_id.is_none()
+                || request.intent != IssueCommentIntent::ReplyToAgent)
+        {
+            return Err(DeliveryError::BadRequest(
+                "a conditional reply needs an explicit target session and reply_to_agent intent"
+                    .into(),
+            ));
+        }
         let message = request.message.trim().to_string();
         if message.is_empty() {
             return Err(DeliveryError::BadRequest(
@@ -959,14 +1001,17 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let delivery = match request.intent {
             IssueCommentIntent::Note => None,
             IssueCommentIntent::ReplyToAgent => Some(
-                self.request(RequestIssueCommentDelivery {
-                    comment_id: comment.id,
-                    issue_id: comment.issue_id,
-                    target_session_id: request.target_session_id,
-                    source: Some(IssueCommentDeliverySource::Mcp),
-                    origin_session_id: request.origin_session_id,
-                    origin_workspace_id: request.origin_workspace_id,
-                })
+                self.request_for_turn(
+                    RequestIssueCommentDelivery {
+                        comment_id: comment.id,
+                        issue_id: comment.issue_id,
+                        target_session_id: request.target_session_id,
+                        source: Some(IssueCommentDeliverySource::Mcp),
+                        origin_session_id: request.origin_session_id,
+                        origin_workspace_id: request.origin_workspace_id,
+                    },
+                    expected_execution_id,
+                )
                 .await?,
             ),
         };
@@ -1147,7 +1192,24 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let stopped = latest_status != ExecutionProcessStatus::Completed && !own_attempt;
         let mut deliverable = Vec::new();
         for row in due.into_iter().filter(|row| row.issue_id == issue_id) {
-            if stopped && !row.allow_stopped_target && !capacity_retries.contains(&row.id) {
+            // The session admission spans the latest-turn read, claim and launch.
+            // A new user turn while queued invalidates the old answer.
+            if row.expected_execution_id.is_some_and(|id| {
+                id != latest_turn_id || latest_status != ExecutionProcessStatus::Completed
+            }) {
+                IssueCommentDelivery::finish_pending(
+                    &self.pool,
+                    row.id,
+                    IssueCommentDeliveryState::NoTarget,
+                    if stopped {
+                        IssueCommentDeliveryReason::TurnStopped
+                    } else {
+                        IssueCommentDeliveryReason::TargetNotLinked
+                    },
+                    now,
+                )
+                .await?;
+            } else if stopped && !row.allow_stopped_target && !capacity_retries.contains(&row.id) {
                 // Implicit delivery never resumes a failed or stopped turn.
                 // A capacity retry is the exception: the stopped turn is
                 // proven above to be the capacity failure it retries, never
