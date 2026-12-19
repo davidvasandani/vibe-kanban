@@ -2392,6 +2392,13 @@ async fn guarded_answer_is_superseded_by_a_note_or_direct_reply_while_queued() {
             .unwrap();
         let note = fx.post("Already answered here");
         if direct_reply {
+            let old = Utc::now() - ChronoDuration::hours(1);
+            {
+                let mut state = fx.backend.state();
+                let comment = state.comments.get_mut(&note).unwrap();
+                comment.created_at = old;
+                comment.updated_at = old;
+            }
             fx.reply(note, Some(session)).await;
         }
         fx.backend.state().queued.clear();
