@@ -1192,24 +1192,11 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         let stopped = latest_status != ExecutionProcessStatus::Completed && !own_attempt;
         let mut deliverable = Vec::new();
         for row in due.into_iter().filter(|row| row.issue_id == issue_id) {
-            // The session admission spans the latest-turn read, claim and launch.
-            // A new user turn while queued invalidates the old answer.
-            if row.expected_execution_id.is_some_and(|id| {
-                id != latest_turn_id || latest_status != ExecutionProcessStatus::Completed
-            }) {
-                IssueCommentDelivery::finish_pending(
-                    &self.pool,
-                    row.id,
-                    IssueCommentDeliveryState::NoTarget,
-                    if stopped {
-                        IssueCommentDeliveryReason::TurnStopped
-                    } else {
-                        IssueCommentDeliveryReason::TargetNotLinked
-                    },
-                    now,
-                )
-                .await?;
-            } else if stopped && !row.allow_stopped_target && !capacity_retries.contains(&row.id) {
+            if row.expected_execution_id.is_none()
+                && stopped
+                && !row.allow_stopped_target
+                && !capacity_retries.contains(&row.id)
+            {
                 // Implicit delivery never resumes a failed or stopped turn.
                 // A capacity retry is the exception: the stopped turn is
                 // proven above to be the capacity failure it retries, never
@@ -1229,7 +1216,14 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         if deliverable.is_empty() {
             return Ok(());
         }
-        self.deliver_claimed(&session, deliverable).await
+        self.deliver_claimed(
+            &session,
+            deliverable,
+            latest_turn_id,
+            latest_status,
+            completed_at,
+        )
+        .await
     }
 
     /// What the session's executions say about an earlier attempt to deliver
@@ -1330,6 +1324,9 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         &self,
         session: &Session,
         claimed: Vec<IssueCommentDelivery>,
+        latest_turn_id: Uuid,
+        latest_status: ExecutionProcessStatus,
+        completed_at: Option<DateTime<Utc>>,
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now();
         let mut ready: Vec<(IssueCommentDelivery, IssueComment)> = Vec::new();
@@ -1355,6 +1352,54 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                     continue;
                 }
                 EarlierAttempt::Uncertain(_) | EarlierAttempt::None => {}
+            }
+            // Admission covers the latest-turn read through launch. Check
+            // recovery evidence first so a lost receipt stays idempotent.
+            if let Some(expected) = row.expected_execution_id {
+                let reason = if latest_status != ExecutionProcessStatus::Completed {
+                    Some(IssueCommentDeliveryReason::TurnStopped)
+                } else if latest_turn_id != expected || completed_at.is_none() {
+                    Some(IssueCommentDeliveryReason::TargetNotLinked)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.finish_all(&[&row], IssueCommentDeliveryState::NoTarget, reason)
+                        .await?;
+                    continue;
+                }
+                // A direct note or another reply can answer the question
+                // without advancing the turn. Exclude only other sessions.
+                let comments = match self.backend.list_comments(row.issue_id).await {
+                    Ok(comments) => comments,
+                    Err(error) => {
+                        self.retry_or_fail(
+                            &row,
+                            IssueCommentDeliveryReason::RemoteUnavailable,
+                            &format!("could not recheck issue comments: {error}"),
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                let deliveries =
+                    IssueCommentDelivery::list_by_issue(&self.pool, row.issue_id).await?;
+                if comments.iter().any(|note| {
+                    note.id != row.comment_id
+                        && Some(note.updated_at) >= completed_at
+                        && !deliveries.iter().any(|d| {
+                            d.comment_id == note.id
+                                && d.session_id.is_some_and(|id| id != session.id)
+                        })
+                }) {
+                    self.finish_all(
+                        &[&row],
+                        IssueCommentDeliveryState::NoTarget,
+                        IssueCommentDeliveryReason::Ambiguous,
+                    )
+                    .await?;
+                    continue;
+                }
             }
             if let Some(wakeup) =
                 db::models::wakeup::Wakeup::find(&self.pool, row.comment_id).await?

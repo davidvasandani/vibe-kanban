@@ -2377,3 +2377,31 @@ async fn guarded_reply_delivers_once_to_the_exact_completed_turn() {
     }
     assert_eq!(fx.starts().len(), 1);
 }
+
+#[tokio::test]
+async fn guarded_answer_is_superseded_by_a_note_or_direct_reply_while_queued() {
+    for direct_reply in [false, true] {
+        let fx = Fixture::new().await;
+        let (_, session) = fx.linked_workspace().await;
+        let turn = fx.waiting(session).await;
+        let request = guarded_reply(&fx, session);
+        fx.backend.state().queued.insert(session);
+        fx.dispatcher
+            .create_comment_for_turn(request.clone(), Some(turn))
+            .await
+            .unwrap();
+        let note = fx.post("Already answered here");
+        if direct_reply {
+            fx.reply(note, Some(session)).await;
+        }
+        fx.backend.state().queued.clear();
+        fx.finalize(session).await;
+        let (_, _, receipt) = fx
+            .dispatcher
+            .create_comment_for_turn(request, Some(turn))
+            .await
+            .unwrap();
+        assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::NoTarget);
+        assert_eq!(fx.starts().len(), usize::from(direct_reply));
+    }
+}
