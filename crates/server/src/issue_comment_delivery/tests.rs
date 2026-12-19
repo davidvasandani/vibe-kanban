@@ -2428,3 +2428,29 @@ async fn edited_guarded_reply_cannot_change_the_approved_instruction() {
     assert_eq!(receipt.state, IssueCommentDeliveryState::NoTarget);
     assert!(fx.starts().is_empty());
 }
+
+#[tokio::test]
+async fn guarded_answers_for_sibling_sessions_do_not_cancel_or_mix() {
+    let fx = Fixture::new().await;
+    let (workspace, first) = fx.linked_workspace().await;
+    let second = fx.add_session(workspace).await;
+    let third = fx.add_session(workspace).await;
+    fx.waiting(third).await;
+    for (session, answer) in [(first, "keep the name"), (second, "change the color")] {
+        let turn = fx.waiting(session).await;
+        let mut request = guarded_reply(&fx, session);
+        request.message = answer.into();
+        let (_, _, receipt) = fx
+            .dispatcher
+            .create_comment_for_turn(request, Some(turn))
+            .await
+            .unwrap();
+        assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Delivered);
+    }
+    let starts = fx.starts();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].0, first);
+    assert_eq!(starts[1].0, second);
+    assert!(starts[0].1.contains("keep the name") && !starts[0].1.contains("change the color"));
+    assert!(starts[1].1.contains("change the color") && !starts[1].1.contains("keep the name"));
+}
