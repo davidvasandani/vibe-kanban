@@ -148,3 +148,29 @@ for startup, monitor handoff, and worker enforcement.
 - `vk/e252-deliver-issue-co`
 
 - `vk/0890-investigate-a-fo`
+
+## Replies bound to one turn
+
+Tags `VAS-1435`, `vk/ead6-set-up-qm-as-one`
+
+Use `create_issue_comment` with `intent=reply_to_agent`, a specific
+`target_session_id`, `expected_execution_id`, and a unique `comment_id`
+for a decision based on a past briefing. Check the installed tool schema
+first. The MCP uses `POST /api/issue-comments/for-turn/{execution_id}` so a
+mixed-version backend cannot silently discard the guard. Ordinary callers
+retain their existing behavior.
+
+The local ledger retains the expected execution and approved message.
+After checking for a previous launch, dispatch requires the same latest
+completed turn under the session admission lock. It rejects mixed batches,
+edits, intervening notes, competing same-session deliveries and outstanding
+wakeups. Local wakeups use a nil issue ID, so filtering only by issue misses
+them. A busy sibling can delay dispatch until its workspace is free.
+
+The last check reads the remote notes and local ledger immediately before
+launch. The two stores have no shared transaction. Later edits cannot recall
+a launched turn. Check the delivery state and execution ID. On lost responses
+reuse the original comment ID and answer. Repeating a guarded request never
+relaxes its condition. A rejected answer needs a fresh decision. Disable
+the caller and drain pending guarded deliveries before rolling back the
+dispatcher.

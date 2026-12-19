@@ -68,7 +68,8 @@ contributed to it.
   execution row is not launch evidence (`pgid` / accepted worker job / agent
   session id; unconfirmed worker launches are uncertain), resolve-before-
   insert, pre-launch snapshots, loop guards, and conversation-row placement
-  (`vk/e252-deliver-issue-co`).
+  (`vk/e252-deliver-issue-co`). Includes turn-bound replies, competing
+  wakeups and mixed-version rollout (`VAS-1435`, `vk/ead6-set-up-qm-as-one`).
 
 - [issue-workspace-advisory.md](issue-workspace-advisory.md) — Exact issue matching, sibling-scoped evidence, dismissible creation warnings, collapsed active counts and host-safe navigation.
 
