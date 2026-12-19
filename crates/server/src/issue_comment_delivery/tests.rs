@@ -2405,3 +2405,26 @@ async fn guarded_answer_is_superseded_by_a_note_or_direct_reply_while_queued() {
         assert_eq!(fx.starts().len(), usize::from(direct_reply));
     }
 }
+
+#[tokio::test]
+async fn edited_guarded_reply_cannot_change_the_approved_instruction() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    let id = request.comment_id.unwrap();
+    fx.backend.state().queued.insert(session);
+    fx.dispatcher
+        .create_comment_for_turn(request, Some(turn))
+        .await
+        .unwrap();
+    fx.backend.state().comments.get_mut(&id).unwrap().message = "Different instruction".into();
+    fx.backend.state().queued.clear();
+    fx.finalize(session).await;
+    let receipt = IssueCommentDelivery::find_by_comment_id(&fx.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, IssueCommentDeliveryState::NoTarget);
+    assert!(fx.starts().is_empty());
+}

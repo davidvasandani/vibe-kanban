@@ -668,6 +668,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             hop_count: 0,
             allow_stopped_target: false,
             expected_execution_id: None,
+            expected_message: None,
         };
 
         let origin_turn_hop = match origin_session_id {
@@ -717,6 +718,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 hop_count,
                 allow_stopped_target: explicit,
                 expected_execution_id: None,
+                expected_message: None,
             },
             TargetDecision::NeedsTarget => IssueCommentDeliveryResolution {
                 hop_count,
@@ -750,7 +752,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
     async fn request_for_turn(
         &self,
         request: RequestIssueCommentDelivery,
-        expected_execution_id: Option<Uuid>,
+        expected: Option<(Uuid, String)>,
     ) -> Result<IssueCommentDelivery, DeliveryError> {
         // Authoritative content and authorization: the signed-in user must be
         // able to read the comment on the remote server.
@@ -769,7 +771,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         {
             // Pending, dispatching, delivered, blocked or cancelled: a repeat
             // request changes nothing (and never starts a second turn).
-            if expected_execution_id.is_some() || existing.expected_execution_id.is_some() {
+            if expected.is_some() || existing.expected_execution_id.is_some() {
                 // A repeated create must never relax or re-resolve a guarded delivery.
                 return Ok(existing);
             }
@@ -819,9 +821,10 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 source == IssueCommentDeliverySource::Mcp && origin_session_id.is_some(),
             )
             .await?;
-        if expected_execution_id.is_some() {
+        if let Some((id, message)) = expected {
             resolution.allow_stopped_target = false;
-            resolution.expected_execution_id = expected_execution_id;
+            resolution.expected_execution_id = Some(id);
+            resolution.expected_message = Some(message);
         }
         let (row, created) = IssueCommentDelivery::insert_if_absent(
             &self.pool,
@@ -1010,7 +1013,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                         origin_session_id: request.origin_session_id,
                         origin_workspace_id: request.origin_workspace_id,
                     },
-                    expected_execution_id,
+                    expected_execution_id.map(|id| (id, message)),
                 )
                 .await?,
             ),
@@ -1419,6 +1422,17 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 continue;
             }
             match self.backend.get_comment(row.comment_id).await {
+                Ok(comment)
+                    if row.expected_execution_id.is_some()
+                        && row.expected_message.as_ref() != Some(&comment.message) =>
+                {
+                    self.finish_all(
+                        &[&row],
+                        IssueCommentDeliveryState::NoTarget,
+                        IssueCommentDeliveryReason::Ambiguous,
+                    )
+                    .await?;
+                }
                 Ok(comment) => ready.push((row, comment)),
                 Err(error) if is_status(&error, 404) => {
                     self.finish_all(
