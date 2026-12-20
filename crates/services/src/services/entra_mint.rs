@@ -832,6 +832,22 @@ pub(crate) async fn drive<T>(
     let mut last_step: Option<String> = None;
     while tokio::time::Instant::now() < deadline {
         let probe = Probe::from_json(&session.execute(PROBE_JS).await?);
+        let step = classify_probe(&probe);
+        let label = format!("{step:?}");
+        let say_step = |last_step: &mut Option<String>| {
+            if last_step.as_deref() != Some(label.as_str()) {
+                progress.say(format!(
+                    "  sign-in step: {label} ({})",
+                    redact_url(&probe.url)
+                ));
+                *last_step = Some(label.clone());
+            }
+        };
+        // A proxied page the caller acts on straight away (confirm, approve,
+        // refuse) must still be named in the transcript.
+        if matches!(step, Step::McasHandoff | Step::McasProxied) {
+            say_step(&mut last_step);
+        }
         match on_page(&probe) {
             PageVerdict::Done(value) => return Ok(value),
             // A refusal can also arrive as an OAuth error on the redirect
@@ -852,15 +868,7 @@ pub(crate) async fn drive<T>(
             }
             PageVerdict::Continue => {}
         }
-        let step = classify_probe(&probe);
-        let label = format!("{step:?}");
-        if last_step.as_deref() != Some(label.as_str()) {
-            progress.say(format!(
-                "  sign-in step: {label} ({})",
-                redact_url(&probe.url)
-            ));
-            last_step = Some(label);
-        }
+        say_step(&mut last_step);
         match step {
             Step::Refused(reason) => return Err(EntraError::Refused(reason.to_string())),
             Step::FlowTimedOut => return Err(EntraError::FlowTimeout),

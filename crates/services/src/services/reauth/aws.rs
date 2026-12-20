@@ -82,9 +82,22 @@ fn is_aws_host(host: &str) -> bool {
         || host.ends_with(".signin.aws")
 }
 
-/// Presses *Confirm and continue*, and nothing else. Only the code-verified
-/// branch may run it.
+/// Presses *Confirm and continue*, and nothing else, after re-checking in the
+/// page itself that it is still an AWS page offering `expected` (the probe that
+/// led here may be stale). `__CODE__` is replaced with the JSON-quoted code.
 const CONFIRM_JS: &str = r#"
+const expected = __CODE__;
+let host = location.hostname.toLowerCase();
+if (host.endsWith('.mcas.ms')) host = host.slice(0, -'.mcas.ms'.length);
+const aws = host.endsWith('.amazonaws.com') || host.endsWith('.awsapps.com')
+  || host === 'signin.aws' || host.endsWith('.signin.aws');
+if (!aws) return null;
+const text = (await page.locator('body').innerText().catch(() => '')).toUpperCase();
+const at = text.search(/MATCHES THE ONE[^A-Z0-9]*(GIVEN TO YOU)?/);
+if (at < 0) return null;
+const window = text.slice(at, at + 160);
+const shown = window.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/);
+if (!shown || shown[0] !== expected) return null;
 const b = page.getByRole('button', { name: /confirm and continue/i });
 if (await b.count() && await b.first().isVisible().catch(() => false)) {
   await b.first().click();
@@ -132,14 +145,14 @@ enum CodeCheck {
 /// lower-cased page text; nothing here is logged.
 fn check_user_code(txt: &str, expected: &str) -> CodeCheck {
     let upper = txt.to_uppercase();
-    // Only the code that follows the page's own "confirm this code" copy is
-    // the one on offer; a matching string elsewhere on the page, or another
-    // hyphenated word ("user-code"), does not count.
-    let anchor = ["MATCHES THE ONE", "CONFIRM THIS CODE"]
-        .iter()
-        .filter_map(|a| upper.find(a))
-        .min();
-    match anchor.and_then(|i| user_code_re().find(&upper[i..])) {
+    // The code on offer is the one right after the page's own "confirm this
+    // code matches the one given to you" copy. A matching string elsewhere,
+    // or a hyphenated word further down ("user-code"), does not count.
+    let Some(at) = upper.find("MATCHES THE ONE") else {
+        return CodeCheck::NotShown;
+    };
+    let window: String = upper[at..].chars().take(160).collect();
+    match user_code_re().find(&window) {
         Some(shown) if shown.as_str() == expected.to_uppercase() => CodeCheck::Match,
         Some(_) => CodeCheck::Mismatch,
         None => CodeCheck::NotShown,
@@ -164,7 +177,12 @@ pub(crate) fn aws_page_verdict(p: &Probe, expected_code: Option<&str>) -> PageVe
     }
     if p.txt.contains("confirm and continue") {
         match expected_code.map(|c| check_user_code(&p.txt, c)) {
-            Some(CodeCheck::Match) => return PageVerdict::Run(CONFIRM_JS.to_string()),
+            Some(CodeCheck::Match) => {
+                let code = expected_code.unwrap_or_default().to_ascii_uppercase();
+                return PageVerdict::Run(
+                    CONFIRM_JS.replace("__CODE__", &entra_mint::js_string(&code)),
+                );
+            }
             Some(CodeCheck::Mismatch) => {
                 return PageVerdict::Fail(
                     "AWS asked to confirm a different code than the one this run issued; not confirming it"
