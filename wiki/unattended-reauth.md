@@ -130,6 +130,11 @@ browser-driven target. So:
 - **The confirm click verifies the user code.** `Confirm and continue` is
   pressed only when the page shows the code the CLI issued. A different code
   fails the run (the message omits both codes); no code yet means wait.
+  The click script re-checks the host (`new URL(page.url())`; `location` does
+  not exist in Playwright's execution context) and the code in the page itself,
+  because the probe that led to it may be stale. Residual, accepted: hyphenated
+  copy right after the prompt can fail closed, and the recheck-to-click gap is
+  milliseconds. Tagged 636b.
 - **Windows MCP sign-in is not built.** Requested, deferred: `windows-mcp`
   returned 502 on 2026-12-19/20 and the backend has no MCP-client path to it.
   Whether MCAS conditional access is why a managed device is wanted is
