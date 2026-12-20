@@ -628,6 +628,11 @@ enum Step {
     StaySignedIn,
     AccountPicker,
     Email,
+    /// Defender for Cloud Apps' hand-off after Entra (`<tenant>.access.mcas.ms`).
+    /// Nothing is submitted to it; it redirects on its own.
+    McasHandoff,
+    /// Any other page served through the Defender for Cloud Apps proxy.
+    McasProxied,
     Unknown,
 }
 
@@ -750,6 +755,25 @@ const NETWORK_ERRORS: &[&str] = &[
 /// Hosts allowed to receive the Entra email, password and one-time code.
 const ENTRA_HOSTS: &[&str] = &["login.microsoftonline.com", "login.microsoft.com"];
 
+/// Suffix Defender for Cloud Apps (MCAS) session control appends to the host
+/// of every page it proxies.
+const MCAS_SUFFIX: &str = ".mcas.ms";
+
+/// The host a page would have without the MCAS proxy: `x.signin.aws.mcas.ms`
+/// is `x.signin.aws`. Hosts that are not MCAS-proxied are returned as is.
+/// Only a whole trailing label sequence matches, so `evilmcas.ms` and
+/// `mcas.ms.evil.example` are left alone.
+pub(crate) fn unproxied_host(host: &str) -> &str {
+    host.strip_suffix(MCAS_SUFFIX)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(host)
+}
+
+/// Whether `host` is served through the MCAS proxy.
+pub(crate) fn is_mcas_host(host: &str) -> bool {
+    unproxied_host(host).len() != host.len()
+}
+
 /// Whether `url` is an HTTPS Entra sign-in origin.
 fn is_entra_origin(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
@@ -767,7 +791,14 @@ fn classify_probe(p: &Probe) -> Step {
     // also visits AWS, gateway and provider pages, and any of them could say
     // "enter password". Only an Entra origin gets Entra handling.
     if !is_entra_origin(&p.url) {
-        return Step::Unknown;
+        let host = p.host();
+        return if host.ends_with(".access.mcas.ms") {
+            Step::McasHandoff
+        } else if is_mcas_host(&host) {
+            Step::McasProxied
+        } else {
+            Step::Unknown
+        };
     }
     classify(&p.txt, p.has_email, p.has_otc)
 }
@@ -885,7 +916,7 @@ pub(crate) async fn drive<T>(
                     ))
                     .await?;
             }
-            Step::Unknown => {}
+            Step::McasHandoff | Step::McasProxied | Step::Unknown => {}
         }
         tokio::time::sleep(STEP_INTERVAL).await;
     }
@@ -1972,6 +2003,47 @@ mod tests {
             };
             assert_eq!(classify_probe(&lookalike), Step::Unknown, "{url}");
         }
+    }
+
+    #[test]
+    fn mcas_hosts_map_to_their_unproxied_equivalent() {
+        assert_eq!(
+            unproxied_host("us-east-1.signin.aws.mcas.ms"),
+            "us-east-1.signin.aws"
+        );
+        assert_eq!(
+            unproxied_host("login.microsoftonline.com"),
+            "login.microsoftonline.com"
+        );
+        for h in ["evilmcas.ms", "mcas.ms.evil.example", ".mcas.ms", "mcas.ms"] {
+            assert!(!is_mcas_host(h), "{h}");
+        }
+        assert!(is_mcas_host("sweetgreen-com.access.mcas.ms"));
+    }
+
+    #[test]
+    fn mcas_pages_are_named_and_never_get_credentials() {
+        let probe = |url: &str| Probe {
+            url: url.into(),
+            txt: "enter password".into(),
+            has_email: true,
+            has_otc: true,
+            has_password: true,
+        };
+        assert_eq!(
+            classify_probe(&probe("https://sweetgreen-com.access.mcas.ms/aad_login")),
+            Step::McasHandoff
+        );
+        assert_eq!(
+            classify_probe(&probe(
+                "https://us-east-1.signin.aws.mcas.ms/platform/d-1/login"
+            )),
+            Step::McasProxied
+        );
+        assert_eq!(
+            classify_probe(&probe("https://login.microsoftonline.com.mcas.ms/x")),
+            Step::McasProxied
+        );
     }
 
     #[test]

@@ -119,6 +119,21 @@ browser-driven target. So:
   `drive` first.
 - AWS approval pages can render on `*.awsapps.com`,
   `device.sso.<region>.amazonaws.com` or regional `<region>.signin.aws`.
+- **MCAS-proxied pages (636b, 2026-12-20).** Defender for Cloud Apps session
+  control serves the AWS sign-in as `<host>.mcas.ms`
+  (`us-east-1.signin.aws.mcas.ms`), after a `<tenant>.access.mcas.ms/aad_login`
+  hand-off. Before this, both read as `Unknown` and the drive idled for 240 s
+  ("sign-in did not finish"). `unproxied_host` maps a proxied host to its real
+  one for the AWS approval check; the transcript names `McasHandoff` and
+  `McasProxied`. MCAS pages never receive Entra credentials (exact-origin rule
+  unchanged).
+- **The confirm click verifies the user code.** `Confirm and continue` is
+  pressed only when the page shows the code the CLI issued. A different code
+  fails the run (the message omits both codes); no code yet means wait.
+- **Windows MCP sign-in is not built.** Requested, deferred: `windows-mcp`
+  returned 502 on 2026-12-19/20 and the backend has no MCP-client path to it.
+  Whether MCAS conditional access is why a managed device is wanted is
+  unverified.
 
 ## Settings card
 

@@ -74,6 +74,8 @@ fn scrub(output: &str) -> String {
 /// (`*.awsapps.com`), the device endpoint (`device.sso.<region>.amazonaws.com`)
 /// and the newer regional sign-in pages (`<region>.signin.aws`).
 fn is_aws_host(host: &str) -> bool {
+    // Defender for Cloud Apps proxies these pages under `<host>.mcas.ms`.
+    let host = entra_mint::unproxied_host(host);
     host.ends_with(".amazonaws.com")
         || host.ends_with(".awsapps.com")
         || host == "signin.aws"
@@ -92,8 +94,49 @@ for (const name of [/confirm and continue/i, /allow access/i, /^\s*allow\s*$/i])
 return null;
 "#;
 
+/// The user code carried by the device URL the CLI printed.
+fn user_code_from_url(url: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    query
+        .split(['&', '#'])
+        .find_map(|kv| kv.strip_prefix("user_code="))
+        .map(|c| c.to_ascii_uppercase())
+}
+
+/// Outcome of comparing the code on AWS's confirm page with the issued one.
+#[derive(Debug, PartialEq, Eq)]
+enum CodeCheck {
+    /// The issued code is on the page.
+    Match,
+    /// The page names a different code. Never confirm it.
+    Mismatch,
+    /// No code rendered yet (or the page does not show one): wait.
+    NotShown,
+}
+
+/// Compare the code AWS asks the user to confirm with `expected`. `txt` is the
+/// lower-cased page text; nothing here is logged.
+fn check_user_code(txt: &str, expected: &str) -> CodeCheck {
+    let upper = txt.to_uppercase();
+    if upper.contains(&expected.to_uppercase()) {
+        return CodeCheck::Match;
+    }
+    // Only a code that follows the page's own "confirm this code" copy counts
+    // as the one on offer; other hyphenated words ("user-code") do not.
+    let anchor = ["MATCHES THE ONE", "CONFIRM THIS CODE"]
+        .iter()
+        .filter_map(|a| upper.find(a))
+        .min();
+    match anchor.and_then(|i| user_code_re().find(&upper[i..])) {
+        Some(_) => CodeCheck::Mismatch,
+        None => CodeCheck::NotShown,
+    }
+}
+
 /// What to do on an AWS page (Entra pages are left to the driver).
-pub(crate) fn aws_page_verdict(p: &Probe) -> PageVerdict<()> {
+/// `expected_code` is the user code the CLI issued; the confirm button is only
+/// pressed when the page shows that code.
+pub(crate) fn aws_page_verdict(p: &Probe, expected_code: Option<&str>) -> PageVerdict<()> {
     if !is_aws_host(&p.host()) {
         return PageVerdict::Continue;
     }
@@ -106,7 +149,21 @@ pub(crate) fn aws_page_verdict(p: &Probe) -> PageVerdict<()> {
     {
         return PageVerdict::Fail("AWS reported the device authorization expired".to_string());
     }
-    if p.txt.contains("confirm and continue") || p.txt.contains("allow") {
+    if p.txt.contains("confirm and continue") {
+        match expected_code.map(|c| check_user_code(&p.txt, c)) {
+            Some(CodeCheck::Match) => return PageVerdict::Run(APPROVE_JS.to_string()),
+            Some(CodeCheck::Mismatch) => {
+                return PageVerdict::Fail(
+                    "AWS asked to confirm a different code than the one this run issued; not confirming it"
+                        .to_string(),
+                );
+            }
+            Some(CodeCheck::NotShown) => return PageVerdict::Continue,
+            // No issued code known: there is nothing to verify against.
+            None => return PageVerdict::Fail("no issued user code to verify".to_string()),
+        }
+    }
+    if p.txt.contains("allow") {
         return PageVerdict::Run(APPROVE_JS.to_string());
     }
     PageVerdict::Continue
@@ -278,6 +335,7 @@ async fn attempt(
             entra_mint::redact_url(&url),
             cfg.browser_profile
         ));
+        let expected_code = user_code_from_url(&url);
         let driven = async {
             session.navigate(&url).await?;
             entra_mint::drive(cfg, &session, progress, DRIVE_TIMEOUT, |p| {
@@ -287,7 +345,7 @@ async fn attempt(
                     Some(false) => return PageVerdict::Fail("aws sso login exited".into()),
                     None => {}
                 }
-                aws_page_verdict(p)
+                aws_page_verdict(p, expected_code.as_deref())
             })
             .await
         }
@@ -379,25 +437,34 @@ mod tests {
     fn approval_pages_are_clicked_and_completion_is_detected() {
         let device = "https://device.sso.us-east-1.amazonaws.com/";
         assert!(matches!(
-            aws_page_verdict(&page(
-                device,
-                "authorization requested confirm and continue"
-            )),
+            aws_page_verdict(
+                &page(
+                    device,
+                    "authorization requested confirm and continue wxyz-1234"
+                ),
+                Some("WXYZ-1234")
+            ),
             PageVerdict::Run(_)
         ));
         assert!(matches!(
-            aws_page_verdict(&page(
-                "https://sweetgreen.awsapps.com/start/#/device",
-                "allow botocore-client-x to access your data? allow access"
-            )),
+            aws_page_verdict(
+                &page(
+                    "https://sweetgreen.awsapps.com/start/#/device",
+                    "allow botocore-client-x to access your data? allow access"
+                ),
+                Some("WXYZ-1234")
+            ),
             PageVerdict::Run(_)
         ));
         assert!(matches!(
-            aws_page_verdict(&page(device, "request approved you can close this window")),
+            aws_page_verdict(
+                &page(device, "request approved you can close this window"),
+                None
+            ),
             PageVerdict::Done(())
         ));
         assert!(matches!(
-            aws_page_verdict(&page(device, "your request has expired")),
+            aws_page_verdict(&page(device, "your request has expired"), None),
             PageVerdict::Fail(_)
         ));
     }
@@ -405,14 +472,17 @@ mod tests {
     #[test]
     fn regional_signin_hosts_are_aws_pages() {
         assert!(matches!(
-            aws_page_verdict(&page(
-                "https://us-east-1.signin.aws/platform/login",
-                "authorization requested confirm and continue"
-            )),
+            aws_page_verdict(
+                &page(
+                    "https://us-east-1.signin.aws/platform/login",
+                    "authorization requested confirm and continue wxyz-1234"
+                ),
+                Some("WXYZ-1234")
+            ),
             PageVerdict::Run(_)
         ));
         assert!(matches!(
-            aws_page_verdict(&page("https://evil.signin.aws.example/", "allow")),
+            aws_page_verdict(&page("https://evil.signin.aws.example/", "allow"), None),
             PageVerdict::Continue
         ));
     }
@@ -421,15 +491,87 @@ mod tests {
     fn non_aws_pages_are_left_to_the_entra_driver() {
         // Entra's "allow" copy must never trigger an AWS click.
         assert!(matches!(
-            aws_page_verdict(&page(
-                "https://login.microsoftonline.com/t/saml2",
-                "allow access? stay signed in"
-            )),
+            aws_page_verdict(
+                &page(
+                    "https://login.microsoftonline.com/t/saml2",
+                    "allow access? stay signed in"
+                ),
+                None
+            ),
             PageVerdict::Continue
         ));
         assert!(matches!(
-            aws_page_verdict(&page("https://evil-amazonaws.com.example/", "allow")),
+            aws_page_verdict(&page("https://evil-amazonaws.com.example/", "allow"), None),
             PageVerdict::Continue
         ));
+    }
+
+    const MCAS_CONFIRM: &str = "authorization request confirm this code matches the one given to you. \
+        wxyz-1234 confirm and continue cancel";
+
+    #[test]
+    fn mcas_proxied_aws_pages_are_recognised() {
+        let url = "https://us-east-1.signin.aws.mcas.ms/platform/d-90676194a8/login";
+        assert!(matches!(
+            aws_page_verdict(&page(url, MCAS_CONFIRM), Some("WXYZ-1234")),
+            PageVerdict::Run(_)
+        ));
+        assert!(matches!(
+            aws_page_verdict(&page(url, "request approved"), Some("WXYZ-1234")),
+            PageVerdict::Done(())
+        ));
+        for evil in [
+            "https://signin.aws.mcas.ms.evil.example/",
+            "https://evilmcas.ms/",
+            "https://evil.mcas.ms/",
+        ] {
+            assert!(
+                matches!(
+                    aws_page_verdict(&page(evil, MCAS_CONFIRM), Some("WXYZ-1234")),
+                    PageVerdict::Continue
+                ),
+                "{evil}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreign_or_missing_code_is_never_confirmed() {
+        let url = "https://us-east-1.signin.aws/platform/login";
+        let other = MCAS_CONFIRM.replace("wxyz-1234", "abcd-efgh");
+        match aws_page_verdict(&page(url, &other), Some("WXYZ-1234")) {
+            PageVerdict::Fail(m) => {
+                assert!(!m.to_uppercase().contains("ABCD-EFGH"), "{m}");
+                assert!(!m.to_uppercase().contains("WXYZ-1234"), "{m}");
+            }
+            _ => panic!("expected a failure"),
+        }
+        assert!(matches!(
+            aws_page_verdict(
+                &page(
+                    url,
+                    "confirm this code matches the one given to you. confirm and continue"
+                ),
+                Some("WXYZ-1234")
+            ),
+            PageVerdict::Continue
+        ));
+        // Hyphenated words are not codes.
+        assert!(matches!(
+            aws_page_verdict(
+                &page(url, "user-code help confirm and continue"),
+                Some("WXYZ-1234")
+            ),
+            PageVerdict::Continue
+        ));
+    }
+
+    #[test]
+    fn the_issued_code_is_read_from_the_device_url() {
+        assert_eq!(
+            user_code_from_url("https://x.example/?user_code=wxyz-1234").as_deref(),
+            Some("WXYZ-1234")
+        );
+        assert_eq!(user_code_from_url("https://x.example/"), None);
     }
 }
