@@ -82,9 +82,21 @@ fn is_aws_host(host: &str) -> bool {
         || host.ends_with(".signin.aws")
 }
 
-/// Clicks the first visible AWS approval button, in the order AWS shows them.
-const APPROVE_JS: &str = r#"
-for (const name of [/confirm and continue/i, /allow access/i, /^\s*allow\s*$/i]) {
+/// Presses *Confirm and continue*, and nothing else. Only the code-verified
+/// branch may run it.
+const CONFIRM_JS: &str = r#"
+const b = page.getByRole('button', { name: /confirm and continue/i });
+if (await b.count() && await b.first().isVisible().catch(() => false)) {
+  await b.first().click();
+  return 'confirm';
+}
+return null;
+"#;
+
+/// Presses the consent button that follows the confirmation. It never touches
+/// *Confirm and continue*, so it cannot bypass the user-code check.
+const ALLOW_JS: &str = r#"
+for (const name of [/allow access/i, /^\s*allow\s*$/i]) {
   const b = page.getByRole('button', { name });
   if (await b.count() && await b.first().isVisible().catch(() => false)) {
     await b.first().click();
@@ -101,6 +113,8 @@ fn user_code_from_url(url: &str) -> Option<String> {
         .split(['&', '#'])
         .find_map(|kv| kv.strip_prefix("user_code="))
         .map(|c| c.to_ascii_uppercase())
+        // A truncated or empty value must never match a page.
+        .filter(|c| user_code_re().find(c).is_some_and(|m| m.as_str() == c))
 }
 
 /// Outcome of comparing the code on AWS's confirm page with the issued one.
@@ -118,16 +132,15 @@ enum CodeCheck {
 /// lower-cased page text; nothing here is logged.
 fn check_user_code(txt: &str, expected: &str) -> CodeCheck {
     let upper = txt.to_uppercase();
-    if upper.contains(&expected.to_uppercase()) {
-        return CodeCheck::Match;
-    }
-    // Only a code that follows the page's own "confirm this code" copy counts
-    // as the one on offer; other hyphenated words ("user-code") do not.
+    // Only the code that follows the page's own "confirm this code" copy is
+    // the one on offer; a matching string elsewhere on the page, or another
+    // hyphenated word ("user-code"), does not count.
     let anchor = ["MATCHES THE ONE", "CONFIRM THIS CODE"]
         .iter()
         .filter_map(|a| upper.find(a))
         .min();
     match anchor.and_then(|i| user_code_re().find(&upper[i..])) {
+        Some(shown) if shown.as_str() == expected.to_uppercase() => CodeCheck::Match,
         Some(_) => CodeCheck::Mismatch,
         None => CodeCheck::NotShown,
     }
@@ -151,7 +164,7 @@ pub(crate) fn aws_page_verdict(p: &Probe, expected_code: Option<&str>) -> PageVe
     }
     if p.txt.contains("confirm and continue") {
         match expected_code.map(|c| check_user_code(&p.txt, c)) {
-            Some(CodeCheck::Match) => return PageVerdict::Run(APPROVE_JS.to_string()),
+            Some(CodeCheck::Match) => return PageVerdict::Run(CONFIRM_JS.to_string()),
             Some(CodeCheck::Mismatch) => {
                 return PageVerdict::Fail(
                     "AWS asked to confirm a different code than the one this run issued; not confirming it"
@@ -164,7 +177,7 @@ pub(crate) fn aws_page_verdict(p: &Probe, expected_code: Option<&str>) -> PageVe
         }
     }
     if p.txt.contains("allow") {
-        return PageVerdict::Run(APPROVE_JS.to_string());
+        return PageVerdict::Run(ALLOW_JS.to_string());
     }
     PageVerdict::Continue
 }
@@ -440,7 +453,7 @@ mod tests {
             aws_page_verdict(
                 &page(
                     device,
-                    "authorization requested confirm and continue wxyz-1234"
+                    "authorization requested confirm this code matches the one given to you wxyz-1234 confirm and continue"
                 ),
                 Some("WXYZ-1234")
             ),
@@ -475,7 +488,7 @@ mod tests {
             aws_page_verdict(
                 &page(
                     "https://us-east-1.signin.aws/platform/login",
-                    "authorization requested confirm and continue wxyz-1234"
+                    "authorization requested confirm this code matches the one given to you wxyz-1234 confirm and continue"
                 ),
                 Some("WXYZ-1234")
             ),
@@ -556,6 +569,18 @@ mod tests {
             ),
             PageVerdict::Continue
         ));
+        // The expected code elsewhere on the page does not excuse another one
+        // being offered for confirmation.
+        assert!(matches!(
+            aws_page_verdict(
+                &page(
+                    url,
+                    "confirm this code matches the one given to you abcd-efgh confirm and continue wxyz-1234"
+                ),
+                Some("WXYZ-1234")
+            ),
+            PageVerdict::Fail(_)
+        ));
         // Hyphenated words are not codes.
         assert!(matches!(
             aws_page_verdict(
@@ -573,5 +598,10 @@ mod tests {
             Some("WXYZ-1234")
         );
         assert_eq!(user_code_from_url("https://x.example/"), None);
+        assert_eq!(user_code_from_url("https://x.example/?user_code="), None);
+        assert_eq!(
+            user_code_from_url("https://x.example/?user_code=WXYZ-12"),
+            None
+        );
     }
 }
