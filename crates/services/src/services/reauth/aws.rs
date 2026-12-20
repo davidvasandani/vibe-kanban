@@ -87,12 +87,12 @@ fn is_aws_host(host: &str) -> bool {
 /// led here may be stale). `__CODE__` is replaced with the JSON-quoted code.
 const CONFIRM_JS: &str = r#"
 const expected = __CODE__;
-let host = location.hostname.toLowerCase();
+let host = new URL(page.url()).hostname.toLowerCase();
 if (host.endsWith('.mcas.ms')) host = host.slice(0, -'.mcas.ms'.length);
 const aws = host.endsWith('.amazonaws.com') || host.endsWith('.awsapps.com')
   || host === 'signin.aws' || host.endsWith('.signin.aws');
 if (!aws) return null;
-const text = (await page.locator('body').innerText().catch(() => '')).toUpperCase();
+const text = (await page.locator('body').innerText().catch(() => '')).toUpperCase().replace(/\s*-\s*/g, '-');
 const at = text.search(/MATCHES THE ONE[^A-Z0-9]*(GIVEN TO YOU)?/);
 if (at < 0) return null;
 const window = text.slice(at, at + 160);
@@ -119,6 +119,12 @@ for (const name of [/allow access/i, /^\s*allow\s*$/i]) {
 return null;
 "#;
 
+/// Whitespace around a hyphen, which pages may render inside a code.
+fn hyphen_ws_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*-\s*").expect("valid regex"))
+}
+
 /// The user code carried by the device URL the CLI printed.
 fn user_code_from_url(url: &str) -> Option<String> {
     let query = url.split_once('?')?.1;
@@ -144,7 +150,9 @@ enum CodeCheck {
 /// Compare the code AWS asks the user to confirm with `expected`. `txt` is the
 /// lower-cased page text; nothing here is logged.
 fn check_user_code(txt: &str, expected: &str) -> CodeCheck {
-    let upper = txt.to_uppercase();
+    let upper = hyphen_ws_re()
+        .replace_all(&txt.to_uppercase(), "-")
+        .into_owned();
     // The code on offer is the one right after the page's own "confirm this
     // code matches the one given to you" copy. A matching string elsewhere,
     // or a hyphenated word further down ("user-code"), does not count.
@@ -598,6 +606,17 @@ mod tests {
                 Some("WXYZ-1234")
             ),
             PageVerdict::Fail(_)
+        ));
+        // A code split by whitespace around the hyphen still matches.
+        assert!(matches!(
+            aws_page_verdict(
+                &page(
+                    url,
+                    "confirm this code matches the one given to you. wxyz - 1234 confirm and continue"
+                ),
+                Some("WXYZ-1234")
+            ),
+            PageVerdict::Run(_)
         ));
         // Hyphenated words are not codes.
         assert!(matches!(
