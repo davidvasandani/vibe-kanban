@@ -47,8 +47,13 @@ pub async fn stream_workspace_diff_ws(
     State(deployment): State<DeploymentImpl>,
 ) -> impl IntoResponse {
     let _ = deployment.container().touch(&workspace).await;
-    // Someone opened this workspace: treat it as visible for diff-stat refresh.
-    services::services::workspace_diff_stats::WORKSPACE_DIFF_STATS.touch_viewed(workspace.id);
+    // Someone opened this workspace: treat it as visible and refresh its summary
+    // stats in the background (picks up edits the fingerprint cannot see).
+    services::services::workspace_diff_stats::note_workspace_opened(
+        &deployment.db().pool,
+        deployment.git(),
+        &workspace,
+    );
     let stats_only = params.stats_only;
     ws.on_upgrade(move |socket| async move {
         if let Err(e) = handle_workspace_diff_ws(socket, deployment, workspace, stats_only).await {

@@ -126,6 +126,20 @@ pub fn note_workspace_changed(
     );
 }
 
+/// A client opened this workspace (its diff stream): see
+/// [`DiffStatsCache::note_opened`].
+pub fn note_workspace_opened(
+    pool: &sqlx::SqlitePool,
+    git: &git::GitService,
+    workspace: &db::models::workspace::Workspace,
+) {
+    if workspace.container_ref.is_some() {
+        WORKSPACE_DIFF_STATS.note_opened(workspace.id, || {
+            refresh_work(pool.clone(), git.clone(), workspace.clone())
+        });
+    }
+}
+
 pub static WORKSPACE_DIFF_STATS: LazyLock<DiffStatsCache> =
     LazyLock::new(|| DiffStatsCache::new(BULK_DIFF_STATS_CONCURRENCY));
 
@@ -310,8 +324,14 @@ pub fn decide(view: &SlotView, running: bool) -> Action {
             Priority::Dirty
         });
     }
+    // Bounds that hold even for a running workspace: a fingerprint-blind edit
+    // is picked up by the safety TTL, and a failed or partial result is retried
+    // once its backoff expires (an unchanged fingerprint must not hide it).
+    if due(view.since_full, SAFETY_TTL) {
+        return Action::Recompute(Priority::SafetyTtl);
+    }
     let incomplete_due = view.incomplete && due(view.since_full, INCOMPLETE_RETRY_AFTER);
-    if incomplete_due {
+    if incomplete_due || view.since_failed.is_some() {
         // A partial result is retried even while the workspace runs: with an
         // unchanged fingerprint it would otherwise stay partial until exit.
         return Action::Recompute(if visible {
@@ -336,9 +356,6 @@ pub fn decide(view: &SlotView, running: bool) -> Action {
         } else {
             Priority::Dirty
         });
-    }
-    if due(view.since_full, SAFETY_TTL) {
-        return Action::Recompute(Priority::SafetyTtl);
     }
     let every = if visible {
         VISIBLE_FINGERPRINT_EVERY
@@ -672,6 +689,26 @@ impl DiffStatsCache {
         self.enqueue(workspace_id, Action::Recompute(priority), work);
     }
 
+    /// A client opened the workspace: mark it viewed and, unless it was
+    /// computed in the last 30 s, queue a recompute. Opening is the point where
+    /// a fingerprint-blind edit (in place, outside VK) is picked up.
+    pub fn note_opened(&self, workspace_id: Uuid, work: impl FnOnce() -> RefreshWork) {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        slot.meta().last_viewed = Some(Instant::now());
+        let view = slot.view(Instant::now());
+        if !view.refreshing
+            && view
+                .since_full
+                .is_none_or(|ago| ago >= RUNNING_RECHECK_EVERY)
+        {
+            self.enqueue(
+                workspace_id,
+                Action::Recompute(Priority::VisibleDirty),
+                work(),
+            );
+        }
+    }
+
     /// The request path. Marks the workspace viewed, returns the last known
     /// stats immediately and queues whatever refresh the policy asks for.
     /// Never awaits git or a slot lock.
@@ -689,9 +726,15 @@ impl DiffStatsCache {
         if action != Action::Skip {
             self.enqueue(workspace_id, action, work());
         }
+        let queued = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .contains_key(&workspace_id);
         StatsSnapshot {
             stats: slot.last_known(),
-            stale: view.refreshing || action != Action::Skip,
+            stale: view.refreshing || queued || action != Action::Skip,
         }
     }
 
@@ -1318,6 +1361,58 @@ mod tests {
             ..partial
         };
         assert_eq!(decide(&fresh_partial, true), Action::Skip);
+    }
+
+    #[test]
+    fn decide_safety_ttl_and_expired_failures_apply_while_running() {
+        let old = SlotView {
+            since_full: Some(SAFETY_TTL),
+            ..view()
+        };
+        assert_eq!(decide(&old, true), Action::Recompute(Priority::SafetyTtl));
+        let failed = SlotView {
+            dirty: true,
+            since_failed: Some(INCOMPLETE_RETRY_AFTER),
+            ..view()
+        };
+        assert_eq!(
+            decide(&failed, true),
+            Action::Recompute(Priority::VisibleDirty)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_workspace_refreshes_unless_computed_moments_ago() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        cache.note_opened(id, || work(&calls, &fp, 2, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "just computed");
+        tokio::time::advance(Duration::from_secs(31)).await;
+        cache.note_opened(id, || work(&calls, &fp, 2, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_refresh_is_reported_stale() {
+        let cache = DiffStatsCache::new(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let (busy, queued) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.note_changed(busy, work(&calls, &fp, 1, Duration::from_secs(60)));
+        settle().await;
+        cache.plan_for_request(queued, false, || work(&calls, &fp, 1, Duration::ZERO));
+        cache.plan_for_request(queued, true, || work(&calls, &fp, 1, Duration::ZERO));
+        assert!(
+            cache
+                .plan_for_request(queued, false, || work(&calls, &fp, 1, Duration::ZERO))
+                .stale
+        );
     }
 
     #[test]
