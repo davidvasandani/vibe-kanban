@@ -3237,8 +3237,9 @@ impl LocalContainerService {
                 // The process may have changed the worktree: mark the workspace's
                 // cached diff stats dirty and queue a background refresh. A coding
                 // agent exit with a remote client computes the same stats right
-                // below for remote sync, so there only mark dirty (the next
-                // summaries poll queues the refresh) instead of running git twice.
+                // below for remote sync and publishes them to the cache
+                // (`compute_and_publish`), so there only mark dirty instead of
+                // running git twice.
                 if matches!(
                     &ctx.execution_process.run_reason,
                     ExecutionProcessRunReason::CodingAgent
@@ -3255,7 +3256,7 @@ impl LocalContainerService {
                     ExecutionProcessRunReason::CodingAgent
                 ) && let Some(client) = &container.remote_client
                 {
-                    let stats = diff_stream::compute_diff_stats(
+                    let stats = services::services::workspace_diff_stats::compute_and_publish(
                         &container.db.pool,
                         &container.git,
                         &ctx.workspace,

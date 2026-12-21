@@ -2081,6 +2081,9 @@ pub trait ContainerService {
         self.try_stop(&workspace, false).await;
         ExecutionProcess::drop_at_and_after(pool, session_id, target_process_id).await?;
 
+        // The reset rewrote the worktree without starting a process.
+        crate::services::workspace_diff_stats::note_workspace_changed(pool, self.git(), &workspace);
+
         Ok(())
     }
 

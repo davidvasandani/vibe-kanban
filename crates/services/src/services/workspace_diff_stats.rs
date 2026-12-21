@@ -126,6 +126,22 @@ pub fn note_workspace_changed(
     );
 }
 
+/// Compute a workspace's diff stats once, for a caller that needs the numbers
+/// itself (remote sync), and publish them to the cache so the same git work
+/// serves the sidebar too. Generation-aware: an invalidation during the
+/// computation prevents publication.
+pub async fn compute_and_publish(
+    pool: &sqlx::SqlitePool,
+    git: &git::GitService,
+    workspace: &db::models::workspace::Workspace,
+) -> Option<DiffStats> {
+    let generation = WORKSPACE_DIFF_STATS.generation(workspace.id);
+    let fingerprint = super::workspace_fingerprint::compute_for_workspace(pool, workspace).await;
+    let outcome = super::diff_stream::compute_diff_stats_outcome(pool, git, workspace).await?;
+    WORKSPACE_DIFF_STATS.store_if_current(workspace.id, generation, &outcome, fingerprint);
+    Some(outcome.stats)
+}
+
 /// A client opened this workspace (its diff stream): see
 /// [`DiffStatsCache::note_opened`].
 pub fn note_workspace_opened(
@@ -659,6 +675,33 @@ impl DiffStatsCache {
         }
     }
 
+    /// The slot's current generation; read it before a computation that will be
+    /// published with [`Self::store_if_current`].
+    pub fn generation(&self, workspace_id: Uuid) -> u64 {
+        self.slots
+            .get(&workspace_id)
+            .map_or(0, |slot| slot.generation.load(Ordering::Acquire))
+    }
+
+    /// Publish a computation made elsewhere (the remote-sync path), unless an
+    /// invalidation landed since `generation` was read.
+    pub fn store_if_current(
+        &self,
+        workspace_id: Uuid,
+        generation: u64,
+        outcome: &DiffStatsOutcome,
+        fingerprint: Option<Fingerprint>,
+    ) {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        if slot.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if let Ok(mut last) = slot.last_known.lock() {
+            *last = Some(outcome.stats.clone());
+        }
+        slot.record_published(generation, outcome, fingerprint);
+    }
+
     /// Mark every listed workspace dirty (e.g. their diff target moved).
     pub fn invalidate_many(&self, workspace_ids: impl IntoIterator<Item = Uuid>) {
         for id in workspace_ids {
@@ -723,15 +766,20 @@ impl DiffStatsCache {
         slot.meta().last_viewed = Some(Instant::now());
         let view = slot.view(Instant::now());
         let action = decide(&view, running);
-        if action != Action::Skip {
+        let (queued, in_flight) = {
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                queue.pending.contains_key(&workspace_id),
+                queue.in_flight.contains(&workspace_id),
+            )
+        };
+        // A poll never queues a follow-up behind a refresh that is already
+        // running (two requests could both see `refreshing == false` before the
+        // worker marks it); a genuine mutation does, through `note_changed`.
+        if action != Action::Skip && !in_flight {
             self.enqueue(workspace_id, action, work());
         }
-        let queued = self
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .contains_key(&workspace_id);
+        let queued = queued || in_flight;
         StatsSnapshot {
             stats: slot.last_known(),
             stale: view.refreshing || queued || action != Action::Skip,
@@ -1396,6 +1444,35 @@ mod tests {
         cache.note_opened(id, || work(&calls, &fp, 2, Duration::ZERO));
         settle().await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn store_if_current_publishes_unless_invalidated() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let fp = Some(Fingerprint::for_test(1));
+        let generation = cache.generation(id);
+        cache.store_if_current(id, generation, &outcome(5, true), fp.clone());
+        let snapshot = cache.plan_for_request(id, false, unreachable_work);
+        assert_eq!(snapshot.stats.unwrap().files_changed, 5);
+        assert!(!snapshot.stale);
+
+        // An invalidation after the generation was read blocks publication.
+        let stale_generation = cache.generation(id);
+        cache.invalidate(id);
+        cache.store_if_current(id, stale_generation, &outcome(9, true), fp);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 6, Duration::ZERO));
+        assert_eq!(snapshot.stats.unwrap().files_changed, 5);
+        assert!(snapshot.stale);
+    }
+
+    fn unreachable_work() -> RefreshWork {
+        RefreshWork {
+            fingerprint: Box::new(|| Box::pin(async { panic!("no refresh expected") })),
+            compute: Box::new(|| Box::pin(async { panic!("no refresh expected") })),
+        }
     }
 
     #[tokio::test(start_paused = true)]
