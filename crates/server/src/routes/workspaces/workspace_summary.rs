@@ -4,42 +4,23 @@ use axum::{Json, extract::State, response::Json as ResponseJson};
 use chrono::{DateTime, Duration, Utc};
 use db::models::{
     coding_agent_turn::CodingAgentTurn,
-    execution_process::{ExecutionProcess, ExecutionProcessStatus, LatestProcessInfo},
+    execution_process::{ExecutionProcess, ExecutionProcessStatus},
     merge::MergeStatus,
     pull_request::PullRequest,
     worker_node::WorkerNode,
     workspace::{Workspace, WorkspacePlacement, WorkspacePlacementState},
 };
 use deployment::Deployment;
-use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use services::services::{
     pr_poll::{idle_after, last_workspace_activity},
-    workspace_diff_stats::{DiffStatsFreshness, WORKSPACE_DIFF_STATS},
+    workspace_diff_stats::{WORKSPACE_DIFF_STATS, refresh_work},
 };
 use ts_rs::TS;
 use utils::response::ApiResponse;
 use uuid::Uuid;
 
 use crate::{DeploymentImpl, error::ApiError};
-
-/// Maximum number of concurrent `git status --porcelain` / diff-stat jobs.
-/// Keeps I/O load bounded when many active workspaces are polled at once.
-const MAX_CONCURRENT_GIT_STATUS: usize = 4;
-
-/// Request-wide budget for the diff-stat phase. Every other summary field is a
-/// cheap bulk read and must not wait on NFS-bound git work: a workspace whose
-/// fresh stats are not ready by then reports its last known stats (or none),
-/// and its computation keeps running and publishes for the next poll.
-const SUMMARY_DIFF_STATS_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Time left before `deadline`, zero once it has passed.
-fn remaining_budget(
-    deadline: tokio::time::Instant,
-    now: tokio::time::Instant,
-) -> std::time::Duration {
-    deadline.saturating_duration_since(now)
-}
 
 /// Skip bulk `git status` for workspaces whose last real activity is older than this.
 /// Filesystem mtime is not used: the worktree poller keeps those timestamps fresh.
@@ -61,6 +42,8 @@ pub struct WorkspaceSummary {
     pub latest_session_id: Option<Uuid>,
     /// Is a tool approval currently pending?
     pub has_pending_approval: bool,
+    /// The diff counts below may be out of date: a refresh is queued or running.
+    pub stats_stale: bool,
     /// Number of files with changes
     pub files_changed: Option<usize>,
     /// Total lines added across all files
@@ -135,14 +118,6 @@ pub struct DiffStats {
     pub lines_removed: usize,
 }
 
-/// Staleness bound for a workspace's bulk diff stats (see `DiffStatsFreshness`).
-fn diff_stats_freshness(archived: bool, latest: Option<&LatestProcessInfo>) -> DiffStatsFreshness {
-    DiffStatsFreshness::for_workspace(
-        archived,
-        latest.is_some_and(|info| info.status == ExecutionProcessStatus::Running),
-    )
-}
-
 fn should_skip_idle_git_status(last_activity: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now.signed_duration_since(last_activity) > git_status_idle_after()
 }
@@ -209,62 +184,46 @@ pub async fn get_workspace_summaries(
         .map(|worker| (worker.id, worker.hostname))
         .collect();
 
-    // 8. Compute diff stats for each workspace (bounded concurrency), within
-    // SUMMARY_DIFF_STATS_BUDGET for the whole phase.
-    // Skip workspaces idle > 14 days so the sidebar poll does not `git status`
-    // every stale worktree. On-demand single-workspace status is unchanged.
-    // Stats come from the process-wide single-flight cache, so every client's
-    // poll shares one computation per workspace per freshness window and git
-    // work is bounded across all requests, not per request.
+    // 8. Diff stats: never computed in this request. Each workspace reads the
+    // process-wide cache (last known stats plus a stale flag) and the policy in
+    // `workspace_diff_stats::decide` queues any refresh on the bounded
+    // background queue. Workspaces idle > 14 days or without a container are
+    // not refreshed; a failed or never-run refresh never keeps a row "stale".
     let now = Utc::now();
-    let diff_deadline = tokio::time::Instant::now() + SUMMARY_DIFF_STATS_BUDGET;
-    let diff_futures: Vec<_> = workspaces
-        .iter()
-        .map(|ws| {
-            let workspace = ws.clone();
-            let deployment = deployment.clone();
-            let latest = latest_processes.get(&ws.id);
-            let skip_idle = should_skip_idle_git_status(
-                last_workspace_activity(ws.updated_at, latest, now),
-                now,
+    let mut diff_stats: HashMap<Uuid, (DiffStats, bool)> = HashMap::new();
+    let mut stale_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for ws in &workspaces {
+        let latest = latest_processes.get(&ws.id);
+        let skip_idle =
+            should_skip_idle_git_status(last_workspace_activity(ws.updated_at, latest, now), now);
+        if ws.container_ref.is_none() || skip_idle {
+            continue;
+        }
+        let running = latest.is_some_and(|info| info.status == ExecutionProcessStatus::Running);
+        let snapshot = WORKSPACE_DIFF_STATS.plan_for_request(ws.id, running, || {
+            refresh_work(
+                deployment.db().pool.clone(),
+                deployment.git().clone(),
+                ws.clone(),
+            )
+        });
+        if snapshot.stale {
+            stale_ids.insert(ws.id);
+        }
+        if let Some(stats) = snapshot.stats {
+            diff_stats.insert(
+                ws.id,
+                (
+                    DiffStats {
+                        files_changed: stats.files_changed,
+                        lines_added: stats.lines_added,
+                        lines_removed: stats.lines_removed,
+                    },
+                    snapshot.stale,
+                ),
             );
-            let max_age = diff_stats_freshness(ws.archived, latest).max_age();
-            async move {
-                if workspace.container_ref.is_some() && !skip_idle {
-                    let workspace_id = workspace.id;
-                    let pool = deployment.db().pool.clone();
-                    let git = deployment.git().clone();
-                    let budget = remaining_budget(diff_deadline, tokio::time::Instant::now());
-                    WORKSPACE_DIFF_STATS
-                        .get_within(workspace_id, max_age, budget, async move {
-                            services::services::diff_stream::compute_diff_stats_outcome(
-                                &pool, &git, &workspace,
-                            )
-                            .await
-                        })
-                        .await
-                        .map(|stats| {
-                            (
-                                workspace_id,
-                                DiffStats {
-                                    files_changed: stats.files_changed,
-                                    lines_added: stats.lines_added,
-                                    lines_removed: stats.lines_removed,
-                                },
-                            )
-                        })
-                } else {
-                    None
-                }
-            }
-        })
-        .collect();
-
-    let diff_stats: HashMap<Uuid, DiffStats> = stream::iter(diff_futures)
-        .buffer_unordered(MAX_CONCURRENT_GIT_STATUS)
-        .filter_map(|opt| async move { opt })
-        .collect()
-        .await;
+        }
+    }
 
     // 9. Assemble response
     let summaries: Vec<WorkspaceSummary> = workspaces
@@ -275,7 +234,7 @@ pub async fn get_workspace_summaries(
             let has_pending = latest
                 .map(|p| pending_approval_eps.contains(&p.execution_process_id))
                 .unwrap_or(false);
-            let stats = diff_stats.get(&id);
+            let stats = diff_stats.get(&id).map(|(stats, _)| stats);
             let placement = placements.get(&id);
             let placement_state = placement
                 .map(|placement| placement.placement_state)
@@ -289,6 +248,7 @@ pub async fn get_workspace_summaries(
                 workspace_id: id,
                 latest_session_id: latest.map(|p| p.session_id),
                 has_pending_approval: has_pending,
+                stats_stale: stale_ids.contains(&id),
                 files_changed: stats.map(|s| s.files_changed),
                 lines_added: stats.map(|s| s.lines_added),
                 lines_removed: stats.map(|s| s.lines_removed),
@@ -326,12 +286,10 @@ mod tests {
         execution_process::{ExecutionProcessStatus, LatestProcessInfo},
         workspace::{WorkspacePlacement, WorkspacePlacementState},
     };
-    use services::services::workspace_diff_stats::DiffStatsFreshness;
     use uuid::Uuid;
 
     use super::{
-        WorkspaceAffinityKind, affinity_kind, diff_stats_freshness, last_workspace_activity,
-        remaining_budget, should_skip_idle_git_status,
+        WorkspaceAffinityKind, affinity_kind, last_workspace_activity, should_skip_idle_git_status,
     };
 
     fn placement(
@@ -361,45 +319,6 @@ mod tests {
             status,
             completed_at,
         }
-    }
-
-    #[test]
-    fn remaining_budget_saturates_at_zero_after_the_deadline() {
-        let start = tokio::time::Instant::now();
-        let deadline = start + std::time::Duration::from_secs(3);
-
-        assert_eq!(
-            remaining_budget(deadline, start),
-            std::time::Duration::from_secs(3)
-        );
-        assert_eq!(
-            remaining_budget(deadline, start + std::time::Duration::from_secs(2)),
-            std::time::Duration::from_secs(1)
-        );
-        assert_eq!(
-            remaining_budget(deadline, start + std::time::Duration::from_secs(5)),
-            std::time::Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn diff_stats_freshness_follows_archive_and_running_state() {
-        let running = latest_process(ExecutionProcessStatus::Running, None);
-        let done = latest_process(ExecutionProcessStatus::Completed, Some(Utc::now()));
-
-        assert_eq!(
-            diff_stats_freshness(false, Some(&running)),
-            DiffStatsFreshness::Running
-        );
-        assert_eq!(
-            diff_stats_freshness(false, Some(&done)),
-            DiffStatsFreshness::Idle
-        );
-        assert_eq!(diff_stats_freshness(false, None), DiffStatsFreshness::Idle);
-        assert_eq!(
-            diff_stats_freshness(true, Some(&running)),
-            DiffStatsFreshness::Archived
-        );
     }
 
     #[test]

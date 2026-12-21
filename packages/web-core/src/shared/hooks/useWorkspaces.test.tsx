@@ -53,6 +53,7 @@ function summary(overrides: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
     workspace_id: 'one',
     latest_session_id: 'session',
     has_pending_approval: true,
+    stats_stale: false,
     files_changed: 3,
     lines_added: 20,
     lines_removed: 4,

@@ -22,13 +22,21 @@
 //! - **Failures are not cached; partial results are retried soon.** A `None`
 //!   result is returned but not stored. An incomplete result (a repo was
 //!   skipped) is returned and kept for at most [`INCOMPLETE_RETRY_AFTER`].
+//! - **Change-driven refresh.** Beyond the time-based `get_*` API, each slot
+//!   tracks `dirty`, a stat [`Fingerprint`] and when it was last viewed. The
+//!   request path only calls [`DiffStatsCache::plan_for_request`], which returns
+//!   the last known stats at once and enqueues a refresh chosen by the pure
+//!   [`decide`] policy. Refreshes run on a small prioritized queue
+//!   ([`COORDINATOR_REFRESH_CONCURRENCY`] workers): they never run in a request.
 //! - **Deadline-bounded reads.** [`DiffStatsCache::get_within`] waits at most
 //!   a caller-supplied deadline. When the fresh value is not ready in time it
 //!   returns the slot's last known stats (a display fallback, never "fresh"),
 //!   while the leader keeps running and publishes for the next caller.
 
 use std::{
+    collections::HashMap,
     future::Future,
+    pin::Pin,
     sync::{
         Arc, LazyLock, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
@@ -43,7 +51,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::diff_stream::{DiffStats, DiffStatsOutcome};
+use super::{
+    diff_stream::{DiffStats, DiffStatsOutcome},
+    workspace_fingerprint::Fingerprint,
+};
 
 /// Process-wide cap on concurrent bulk diff-stat computations.
 pub const BULK_DIFF_STATS_CONCURRENCY: usize = 4;
@@ -54,10 +65,96 @@ pub const BULK_DIFF_STATS_CONCURRENCY: usize = 4;
 /// worktree does not re-run git on every poll of every client.
 pub const INCOMPLETE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// Slots whose entry is older than this (the longest tier) and that nobody is
-/// using are dropped, so retained state tracks recently requested workspaces.
+/// The longest legacy tier (archived workspaces).
 const PRUNE_AFTER: Duration = Duration::from_secs(60 * 60);
+/// Slots untouched (neither viewed nor computed) for this long and not in use
+/// are dropped. Longer than [`SAFETY_TTL`] so a clean entry is not forgotten
+/// (and then recomputed from scratch) before its safety recompute is due.
+const SLOT_RETENTION: Duration = Duration::from_secs(8 * 60 * 60);
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
+
+/// Concurrent coordinator-side refreshes. This, not any pressure signal, is the
+/// real bound on NFS-bound git work (`/proc/pressure/io` misses NFS waits).
+pub const COORDINATOR_REFRESH_CONCURRENCY: usize = 2;
+/// A workspace is "visible" if a client asked for it this recently.
+pub const VISIBLE_WINDOW: Duration = Duration::from_secs(2 * 60);
+/// A running, visible workspace is rechecked at most this often.
+pub const RUNNING_RECHECK_EVERY: Duration = Duration::from_secs(30);
+/// Fingerprint check cadence for visible and for other workspaces.
+pub const VISIBLE_FINGERPRINT_EVERY: Duration = Duration::from_secs(2 * 60);
+pub const IDLE_FINGERPRINT_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Full recompute at most this often even if nothing looks changed.
+pub const SAFETY_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The refresh work for one workspace: fingerprint its worktrees, and compute
+/// its diff stats against the target branches.
+pub fn refresh_work(
+    pool: sqlx::SqlitePool,
+    git: git::GitService,
+    workspace: db::models::workspace::Workspace,
+) -> RefreshWork {
+    let fp_pool = pool.clone();
+    let fp_workspace = workspace.clone();
+    RefreshWork {
+        fingerprint: Box::new(move || {
+            Box::pin(async move {
+                super::workspace_fingerprint::compute_for_workspace(&fp_pool, &fp_workspace).await
+            })
+        }),
+        compute: Box::new(move || {
+            Box::pin(async move {
+                super::diff_stream::compute_diff_stats_outcome(&pool, &git, &workspace).await
+            })
+        }),
+    }
+}
+
+/// A Vibe Kanban event wrote to this workspace's worktree (process exit, git
+/// operation, archive): mark its stats dirty and queue a background refresh.
+pub fn note_workspace_changed(
+    pool: &sqlx::SqlitePool,
+    git: &git::GitService,
+    workspace: &db::models::workspace::Workspace,
+) {
+    if workspace.container_ref.is_none() {
+        WORKSPACE_DIFF_STATS.invalidate(workspace.id);
+        return;
+    }
+    WORKSPACE_DIFF_STATS.note_changed(
+        workspace.id,
+        refresh_work(pool.clone(), git.clone(), workspace.clone()),
+    );
+}
+
+/// Compute a workspace's diff stats once, for a caller that needs the numbers
+/// itself (remote sync), and publish them to the cache so the same git work
+/// serves the sidebar too. Generation-aware: an invalidation during the
+/// computation prevents publication.
+pub async fn compute_and_publish(
+    pool: &sqlx::SqlitePool,
+    git: &git::GitService,
+    workspace: &db::models::workspace::Workspace,
+) -> Option<DiffStats> {
+    let generation = WORKSPACE_DIFF_STATS.generation(workspace.id);
+    let fingerprint = super::workspace_fingerprint::compute_for_workspace(pool, workspace).await;
+    let outcome = super::diff_stream::compute_diff_stats_outcome(pool, git, workspace).await?;
+    WORKSPACE_DIFF_STATS.store_if_current(workspace.id, generation, &outcome, fingerprint);
+    Some(outcome.stats)
+}
+
+/// A client opened this workspace (its diff stream): see
+/// [`DiffStatsCache::note_opened`].
+pub fn note_workspace_opened(
+    pool: &sqlx::SqlitePool,
+    git: &git::GitService,
+    workspace: &db::models::workspace::Workspace,
+) {
+    if workspace.container_ref.is_some() {
+        WORKSPACE_DIFF_STATS.note_opened(workspace.id, || {
+            refresh_work(pool.clone(), git.clone(), workspace.clone())
+        });
+    }
+}
 
 pub static WORKSPACE_DIFF_STATS: LazyLock<DiffStatsCache> =
     LazyLock::new(|| DiffStatsCache::new(BULK_DIFF_STATS_CONCURRENCY));
@@ -114,10 +211,30 @@ impl Entry {
     }
 }
 
+/// Change-tracking state of one slot. Sync mutex: read while a leader holds
+/// `state` for a whole computation.
+#[derive(Default)]
+struct Meta {
+    /// Something wrote to the worktree since the last published computation.
+    dirty: bool,
+    /// A refresh job for this slot is running.
+    refreshing: bool,
+    /// Whether the last published result was partial.
+    incomplete: bool,
+    /// Fingerprint captured before the last published computation.
+    fingerprint: Option<Fingerprint>,
+    last_viewed: Option<Instant>,
+    last_fp_check: Option<Instant>,
+    /// When a computation last published; `None` = never computed.
+    last_full: Option<Instant>,
+    last_failed: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Slot {
     state: Arc<Mutex<Option<Entry>>>,
     generation: AtomicU64,
+    meta: StdMutex<Meta>,
     /// Stats of the latest successful computation, whatever its generation.
     /// Readable while a leader holds `state`; only `get_within` serves it,
     /// and only when a fresh value misses the caller's deadline.
@@ -128,21 +245,316 @@ impl Slot {
     fn last_known(&self) -> Option<DiffStats> {
         self.last_known.lock().ok().and_then(|last| last.clone())
     }
+
+    fn meta(&self) -> std::sync::MutexGuard<'_, Meta> {
+        self.meta.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn view(&self, now: Instant) -> SlotView {
+        let meta = self.meta();
+        let since = |at: Option<Instant>| at.map(|at| now.saturating_duration_since(at));
+        SlotView {
+            never_computed: meta.last_full.is_none(),
+            dirty: meta.dirty,
+            refreshing: meta.refreshing,
+            incomplete: meta.incomplete,
+            since_full: since(meta.last_full),
+            since_fp_check: since(meta.last_fp_check),
+            since_failed: since(meta.last_failed),
+            viewed_ago: since(meta.last_viewed),
+        }
+    }
+
+    /// Record a published computation (any path) made at `generation`.
+    fn record_published(
+        &self,
+        generation: u64,
+        outcome: &DiffStatsOutcome,
+        fp: Option<Fingerprint>,
+    ) {
+        let mut meta = self.meta();
+        let now = Instant::now();
+        meta.last_full = Some(now);
+        meta.last_failed = None;
+        meta.incomplete = !outcome.complete;
+        if self.generation.load(Ordering::Acquire) == generation {
+            meta.dirty = false;
+            meta.fingerprint = fp;
+            meta.last_fp_check = Some(now);
+        }
+    }
+}
+
+/// What the refresh policy sees of one slot, as ages (pure, testable).
+#[derive(Debug, Clone, Default)]
+pub struct SlotView {
+    pub never_computed: bool,
+    pub dirty: bool,
+    pub refreshing: bool,
+    pub incomplete: bool,
+    pub since_full: Option<Duration>,
+    pub since_fp_check: Option<Duration>,
+    pub since_failed: Option<Duration>,
+    pub viewed_ago: Option<Duration>,
+}
+
+/// Refresh urgency; later variants are served first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    SafetyTtl,
+    Dirty,
+    VisibleDirty,
+    VisibleRunning,
+}
+
+/// What to do for one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Skip,
+    /// Recompute without consulting the fingerprint.
+    Recompute(Priority),
+    /// Recompute only if the fingerprint changed since the last computation.
+    CheckFingerprint(Priority),
+}
+
+/// The refresh policy. `running`: a process is running in the workspace.
+/// Callers have already excluded workspaces that are idle > 14 days or have no
+/// container.
+pub fn decide(view: &SlotView, running: bool) -> Action {
+    if view.refreshing {
+        return Action::Skip;
+    }
+    if view
+        .since_failed
+        .is_some_and(|ago| ago < INCOMPLETE_RETRY_AFTER)
+    {
+        return Action::Skip;
+    }
+    let visible = view.viewed_ago.is_some_and(|ago| ago <= VISIBLE_WINDOW);
+    let due = |since: Option<Duration>, every: Duration| since.is_none_or(|ago| ago >= every);
+
+    if view.never_computed {
+        return Action::Recompute(if visible {
+            Priority::VisibleDirty
+        } else {
+            Priority::Dirty
+        });
+    }
+    // Bounds that hold even for a running workspace: a fingerprint-blind edit
+    // is picked up by the safety TTL, and a failed or partial result is retried
+    // once its backoff expires (an unchanged fingerprint must not hide it).
+    if due(view.since_full, SAFETY_TTL) {
+        return Action::Recompute(Priority::SafetyTtl);
+    }
+    let incomplete_due = view.incomplete && due(view.since_full, INCOMPLETE_RETRY_AFTER);
+    if incomplete_due || view.since_failed.is_some() {
+        // A partial result is retried even while the workspace runs: with an
+        // unchanged fingerprint it would otherwise stay partial until exit.
+        return Action::Recompute(if visible {
+            Priority::VisibleDirty
+        } else {
+            Priority::Dirty
+        });
+    }
+    if running {
+        // The start event dirties the slot but must not force a recompute: a
+        // running workspace is re-checked on a short fingerprint-gated cadence,
+        // and the exit event (not running any more) triggers the final one.
+        return if visible && due(view.since_fp_check, RUNNING_RECHECK_EVERY) {
+            Action::CheckFingerprint(Priority::VisibleRunning)
+        } else {
+            Action::Skip
+        };
+    }
+    if view.dirty {
+        return Action::Recompute(if visible {
+            Priority::VisibleDirty
+        } else {
+            Priority::Dirty
+        });
+    }
+    let every = if visible {
+        VISIBLE_FINGERPRINT_EVERY
+    } else {
+        IDLE_FINGERPRINT_EVERY
+    };
+    if due(view.since_fp_check, every) {
+        return Action::CheckFingerprint(if visible {
+            Priority::VisibleDirty
+        } else {
+            Priority::SafetyTtl
+        });
+    }
+    Action::Skip
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The git-touching work of one refresh, built by the caller so this module
+/// stays independent of the database and git service.
+pub struct RefreshWork {
+    pub fingerprint: Box<dyn FnOnce() -> BoxFuture<Option<Fingerprint>> + Send>,
+    pub compute: Box<dyn FnOnce() -> BoxFuture<Option<DiffStatsOutcome>> + Send>,
+}
+
+/// What `/summaries` serves for one workspace.
+#[derive(Debug, Clone, Default)]
+pub struct StatsSnapshot {
+    pub stats: Option<DiffStats>,
+    /// A refresh is running or has been queued: the counts may be out of date.
+    pub stale: bool,
+}
+
+struct Pending {
+    action: Action,
+    seq: u64,
+    work: RefreshWork,
+}
+
+fn priority_of(action: Action) -> Priority {
+    match action {
+        Action::Recompute(p) | Action::CheckFingerprint(p) => p,
+        Action::Skip => Priority::SafetyTtl,
+    }
+}
+
+impl Pending {
+    fn priority(&self) -> Priority {
+        priority_of(self.action)
+    }
+}
+
+/// Worker: take the most urgent queued job (oldest first within a priority)
+/// until the queue is empty. The worker count is decremented under the queue
+/// lock, so a job enqueued concurrently always finds a worker or starts one.
+async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Queue>>) {
+    loop {
+        let job = {
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let next = queue
+                .pending
+                .iter()
+                .filter(|(id, _)| !queue.in_flight.contains(id))
+                .max_by_key(|(_, job)| (job.priority(), std::cmp::Reverse(job.seq)))
+                .map(|(id, _)| *id);
+            match next.and_then(|id| queue.pending.remove(&id).map(|job| (id, job))) {
+                Some((id, job)) => {
+                    queue.in_flight.insert(id);
+                    (id, job)
+                }
+                None => {
+                    queue.workers -= 1;
+                    return;
+                }
+            }
+        };
+        let (workspace_id, job) = job;
+        let slot = slots.entry(workspace_id).or_default().clone();
+        run_job(workspace_id, slot, job).await;
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .remove(&workspace_id);
+    }
+}
+
+/// Execute one refresh. The fingerprint is taken *before* the computation, so
+/// a write that lands during it is seen as a change by the next check.
+async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
+    slot.meta().refreshing = true;
+    let work = job.work;
+    let fingerprint = (work.fingerprint)().await;
+    if matches!(job.action, Action::CheckFingerprint(_)) {
+        let mut meta = slot.meta();
+        meta.last_fp_check = Some(Instant::now());
+        // A check is only scheduled for a clean slot or a running workspace
+        // (whose start event dirtied it), so `dirty` must not defeat it; a real
+        // mutation queues its own recompute.
+        let unchanged =
+            fingerprint.is_some() && meta.fingerprint == fingerprint && meta.last_full.is_some();
+        if unchanged {
+            meta.refreshing = false;
+            tracing::trace!(%workspace_id, "diff stats fingerprint unchanged; no recompute");
+            return;
+        }
+    }
+
+    // Single-flight with every other path on this slot.
+    let mut state = slot.state.clone().lock_owned().await;
+    let generation = slot.generation.load(Ordering::Acquire);
+    let result = (work.compute)().await;
+    match &result {
+        Some(outcome) => {
+            if let Ok(mut last) = slot.last_known.lock() {
+                *last = Some(outcome.stats.clone());
+            }
+            if slot.generation.load(Ordering::Acquire) == generation {
+                slot.record_published(generation, outcome, fingerprint);
+                *state = Some(Entry {
+                    outcome: outcome.clone(),
+                    computed_at: Instant::now(),
+                    generation,
+                });
+                tracing::debug!(%workspace_id, complete = outcome.complete, "diff stats refreshed");
+            } else {
+                // Invalidated mid-flight: the result is shown as a fallback but
+                // the slot stays dirty so the next poll refreshes again.
+                *state = None;
+                slot.record_published(generation, outcome, None);
+                slot.meta().dirty = true;
+            }
+        }
+        None => {
+            // A failed compute can mean the worktree is gone: old numbers mislead.
+            if let Ok(mut last) = slot.last_known.lock() {
+                *last = None;
+            }
+            {
+                let mut meta = slot.meta();
+                meta.last_failed = Some(Instant::now());
+                // Retry after the backoff even if the fingerprint is unchanged.
+                meta.dirty = true;
+            }
+            tracing::debug!(%workspace_id, "diff stats refresh failed; not cached");
+        }
+    }
+    slot.meta().refreshing = false;
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: HashMap<Uuid, Pending>,
+    /// Workspaces a worker is refreshing now. A follow-up job for one of them
+    /// stays queued until it finishes, so two workers never block on one slot.
+    in_flight: std::collections::HashSet<Uuid>,
+    workers: usize,
+    seq: u64,
 }
 
 pub struct DiffStatsCache {
-    slots: DashMap<Uuid, Arc<Slot>>,
+    slots: Arc<DashMap<Uuid, Arc<Slot>>>,
     permits: Arc<Semaphore>,
     last_prune: StdMutex<Option<Instant>>,
+    queue: Arc<StdMutex<Queue>>,
+    refresh_concurrency: usize,
 }
 
 impl DiffStatsCache {
     pub fn new(concurrency: usize) -> Self {
         Self {
-            slots: DashMap::new(),
+            slots: Arc::new(DashMap::new()),
             permits: Arc::new(Semaphore::new(concurrency)),
             last_prune: StdMutex::new(None),
+            queue: Arc::default(),
+            refresh_concurrency: COORDINATOR_REFRESH_CONCURRENCY,
         }
+    }
+
+    #[cfg(test)]
+    fn with_refresh_concurrency(mut self, n: usize) -> Self {
+        self.refresh_concurrency = n;
+        self
     }
 
     /// Return cached stats no older than `max_age`, or compute them once.
@@ -186,6 +598,7 @@ impl DiffStatsCache {
 
             match &result {
                 Some(outcome) if slot.generation.load(Ordering::Acquire) == generation => {
+                    slot.record_published(generation, outcome, None);
                     *state = Some(Entry {
                         outcome: outcome.clone(),
                         computed_at: Instant::now(),
@@ -258,6 +671,174 @@ impl DiffStatsCache {
     pub fn invalidate(&self, workspace_id: Uuid) {
         if let Some(slot) = self.slots.get(&workspace_id) {
             slot.generation.fetch_add(1, Ordering::AcqRel);
+            slot.meta().dirty = true;
+        }
+    }
+
+    /// The slot's current generation; read it before a computation that will be
+    /// published with [`Self::store_if_current`].
+    pub fn generation(&self, workspace_id: Uuid) -> u64 {
+        // Create the slot so an invalidation during the computation advances
+        // the generation that `store_if_current` later checks.
+        self.slots
+            .entry(workspace_id)
+            .or_default()
+            .generation
+            .load(Ordering::Acquire)
+    }
+
+    /// Publish a computation made elsewhere (the remote-sync path), unless an
+    /// invalidation landed since `generation` was read.
+    pub fn store_if_current(
+        &self,
+        workspace_id: Uuid,
+        generation: u64,
+        outcome: &DiffStatsOutcome,
+        fingerprint: Option<Fingerprint>,
+    ) {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        if slot.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if let Ok(mut last) = slot.last_known.lock() {
+            *last = Some(outcome.stats.clone());
+        }
+        slot.record_published(generation, outcome, fingerprint);
+    }
+
+    /// Mark every listed workspace dirty (e.g. their diff target moved).
+    pub fn invalidate_many(&self, workspace_ids: impl IntoIterator<Item = Uuid>) {
+        for id in workspace_ids {
+            self.invalidate(id);
+        }
+    }
+
+    /// Record that a client is looking at this workspace.
+    pub fn touch_viewed(&self, workspace_id: Uuid) {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        slot.meta().last_viewed = Some(Instant::now());
+    }
+
+    /// An event wrote to the workspace (process exit, VK git op): mark it
+    /// dirty and queue a recompute. Does nothing else; never awaits git.
+    pub fn note_changed(&self, workspace_id: Uuid, work: RefreshWork) {
+        self.invalidate(workspace_id);
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        let visible = slot
+            .view(Instant::now())
+            .viewed_ago
+            .is_some_and(|ago| ago <= VISIBLE_WINDOW);
+        let priority = if visible {
+            Priority::VisibleDirty
+        } else {
+            Priority::Dirty
+        };
+        self.enqueue(workspace_id, Action::Recompute(priority), work);
+    }
+
+    /// A client opened the workspace: mark it viewed and, unless it was
+    /// computed in the last 30 s, queue a recompute. Opening is the point where
+    /// a fingerprint-blind edit (in place, outside VK) is picked up.
+    pub fn note_opened(&self, workspace_id: Uuid, work: impl FnOnce() -> RefreshWork) {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        slot.meta().last_viewed = Some(Instant::now());
+        let view = slot.view(Instant::now());
+        if !view.refreshing
+            && view
+                .since_full
+                .is_none_or(|ago| ago >= RUNNING_RECHECK_EVERY)
+        {
+            self.enqueue(
+                workspace_id,
+                Action::Recompute(Priority::VisibleDirty),
+                work(),
+            );
+        }
+    }
+
+    /// The request path. Marks the workspace viewed, returns the last known
+    /// stats immediately and queues whatever refresh the policy asks for.
+    /// Never awaits git or a slot lock.
+    pub fn plan_for_request(
+        &self,
+        workspace_id: Uuid,
+        running: bool,
+        work: impl FnOnce() -> RefreshWork,
+    ) -> StatsSnapshot {
+        self.maybe_prune();
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        slot.meta().last_viewed = Some(Instant::now());
+        let view = slot.view(Instant::now());
+        let action = decide(&view, running);
+        let (queued, in_flight) = {
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                queue.pending.contains_key(&workspace_id),
+                queue.in_flight.contains(&workspace_id),
+            )
+        };
+        // A poll never queues a follow-up behind a refresh that is already
+        // running (checked under the queue lock, so two racing polls cannot
+        // both slip a job in); a genuine mutation does, through `note_changed`.
+        if action != Action::Skip && !in_flight {
+            self.enqueue_with(workspace_id, action, work(), true);
+        }
+        let queued = queued || in_flight;
+        StatsSnapshot {
+            stats: slot.last_known(),
+            stale: view.refreshing || queued || action != Action::Skip,
+        }
+    }
+
+    /// Queue a job (one entry per workspace: a repeat keeps the stronger kind
+    /// and the higher priority) and start workers up to the bound.
+    fn enqueue(&self, workspace_id: Uuid, action: Action, work: RefreshWork) {
+        self.enqueue_with(workspace_id, action, work, false);
+    }
+
+    /// `skip_if_in_flight`: poll-originated jobs are dropped when the workspace
+    /// is being refreshed right now.
+    fn enqueue_with(
+        &self,
+        workspace_id: Uuid,
+        action: Action,
+        work: RefreshWork,
+        skip_if_in_flight: bool,
+    ) {
+        let spawn_worker = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if skip_if_in_flight && queue.in_flight.contains(&workspace_id) {
+                return;
+            }
+            queue.seq += 1;
+            let seq = queue.seq;
+            match queue.pending.get_mut(&workspace_id) {
+                Some(existing) => {
+                    let priority = existing.priority().max(priority_of(action));
+                    let recompute = matches!(existing.action, Action::Recompute(_))
+                        || matches!(action, Action::Recompute(_));
+                    existing.action = if recompute {
+                        Action::Recompute(priority)
+                    } else {
+                        Action::CheckFingerprint(priority)
+                    };
+                    existing.work = work;
+                }
+                None => {
+                    queue
+                        .pending
+                        .insert(workspace_id, Pending { action, seq, work });
+                }
+            }
+            if queue.workers < self.refresh_concurrency {
+                queue.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_worker {
+            tokio::spawn(run_worker(self.slots.clone(), self.queue.clone()));
         }
     }
 
@@ -277,12 +858,15 @@ impl DiffStatsCache {
             if Arc::strong_count(slot) > 1 {
                 return true;
             }
-            match slot.state.try_lock() {
-                Ok(state) => state
-                    .as_ref()
-                    .is_some_and(|entry| now.duration_since(entry.computed_at) <= PRUNE_AFTER),
-                Err(_) => true,
+            let meta = slot.meta();
+            if meta.refreshing {
+                return true;
             }
+            let last_touch = [meta.last_full, meta.last_viewed]
+                .into_iter()
+                .flatten()
+                .max();
+            last_touch.is_some_and(|at| now.duration_since(at) <= SLOT_RETENTION)
         });
     }
 
@@ -577,7 +1161,7 @@ mod tests {
                 counted(&calls, 1, NOW),
             )
             .await;
-        tokio::time::advance(PRUNE_AFTER + PRUNE_EVERY + Duration::from_secs(1)).await;
+        tokio::time::advance(SLOT_RETENTION + PRUNE_EVERY + Duration::from_secs(1)).await;
         cache
             .get_or_compute(
                 Uuid::new_v4(),
@@ -733,6 +1317,516 @@ mod tests {
             .await;
         assert_eq!(published.unwrap().files_changed, 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    // ---- change-driven refresh -------------------------------------------
+
+    fn view() -> SlotView {
+        SlotView {
+            never_computed: false,
+            since_full: Some(Duration::from_secs(10)),
+            since_fp_check: Some(Duration::from_secs(10)),
+            viewed_ago: Some(Duration::from_secs(5)),
+            ..SlotView::default()
+        }
+    }
+
+    #[test]
+    fn decide_never_computed_visible_recomputes_now() {
+        let v = SlotView {
+            never_computed: true,
+            since_full: None,
+            since_fp_check: None,
+            ..view()
+        };
+        assert_eq!(decide(&v, false), Action::Recompute(Priority::VisibleDirty));
+        let hidden = SlotView {
+            viewed_ago: None,
+            ..v
+        };
+        assert_eq!(decide(&hidden, false), Action::Recompute(Priority::Dirty));
+    }
+
+    #[test]
+    fn decide_dirty_visible_is_urgent_and_dirty_hidden_is_background() {
+        let dirty = SlotView {
+            dirty: true,
+            ..view()
+        };
+        assert_eq!(
+            decide(&dirty, false),
+            Action::Recompute(Priority::VisibleDirty)
+        );
+        let hidden = SlotView {
+            viewed_ago: Some(Duration::from_secs(600)),
+            ..dirty
+        };
+        assert_eq!(decide(&hidden, false), Action::Recompute(Priority::Dirty));
+    }
+
+    #[test]
+    fn decide_running_dirty_is_not_recomputed_by_the_start_event() {
+        // The start event marks the slot dirty; a running workspace must still
+        // wait for the fingerprint-gated 30s cadence.
+        let started = SlotView {
+            dirty: true,
+            ..view()
+        };
+        assert_eq!(decide(&started, true), Action::Skip);
+        let due = SlotView {
+            dirty: true,
+            since_fp_check: Some(RUNNING_RECHECK_EVERY),
+            ..view()
+        };
+        assert_eq!(
+            decide(&due, true),
+            Action::CheckFingerprint(Priority::VisibleRunning)
+        );
+        // Once it exits (not running) the dirty slot is recomputed.
+        assert_eq!(
+            decide(&started, false),
+            Action::Recompute(Priority::VisibleDirty)
+        );
+    }
+
+    #[test]
+    fn decide_clean_entry_is_checked_by_fingerprint_not_recomputed() {
+        let visible = SlotView {
+            since_fp_check: Some(VISIBLE_FINGERPRINT_EVERY),
+            ..view()
+        };
+        assert_eq!(
+            decide(&visible, false),
+            Action::CheckFingerprint(Priority::VisibleDirty)
+        );
+        let hidden = SlotView {
+            viewed_ago: None,
+            since_fp_check: Some(IDLE_FINGERPRINT_EVERY),
+            ..view()
+        };
+        assert_eq!(
+            decide(&hidden, false),
+            Action::CheckFingerprint(Priority::SafetyTtl)
+        );
+        assert_eq!(decide(&view(), false), Action::Skip);
+    }
+
+    #[test]
+    fn decide_retries_partial_results_even_while_running() {
+        let partial = SlotView {
+            incomplete: true,
+            since_full: Some(INCOMPLETE_RETRY_AFTER),
+            since_fp_check: Some(Duration::from_secs(1)),
+            ..view()
+        };
+        assert_eq!(
+            decide(&partial, true),
+            Action::Recompute(Priority::VisibleDirty)
+        );
+        let fresh_partial = SlotView {
+            since_full: Some(Duration::from_secs(5)),
+            ..partial
+        };
+        assert_eq!(decide(&fresh_partial, true), Action::Skip);
+    }
+
+    #[test]
+    fn decide_safety_ttl_and_expired_failures_apply_while_running() {
+        let old = SlotView {
+            since_full: Some(SAFETY_TTL),
+            ..view()
+        };
+        assert_eq!(decide(&old, true), Action::Recompute(Priority::SafetyTtl));
+        let failed = SlotView {
+            dirty: true,
+            since_failed: Some(INCOMPLETE_RETRY_AFTER),
+            ..view()
+        };
+        assert_eq!(
+            decide(&failed, true),
+            Action::Recompute(Priority::VisibleDirty)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_workspace_refreshes_unless_computed_moments_ago() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        cache.note_opened(id, || work(&calls, &fp, 2, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "just computed");
+        tokio::time::advance(Duration::from_secs(31)).await;
+        cache.note_opened(id, || work(&calls, &fp, 2, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn store_if_current_publishes_unless_invalidated() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let fp = Some(Fingerprint::for_test(1));
+        let generation = cache.generation(id);
+        cache.store_if_current(id, generation, &outcome(5, true), fp.clone());
+        let snapshot = cache.plan_for_request(id, false, unreachable_work);
+        assert_eq!(snapshot.stats.unwrap().files_changed, 5);
+        assert!(!snapshot.stale);
+
+        // An invalidation after the generation was read blocks publication.
+        let stale_generation = cache.generation(id);
+        cache.invalidate(id);
+        cache.store_if_current(id, stale_generation, &outcome(9, true), fp);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 6, Duration::ZERO));
+        assert_eq!(snapshot.stats.unwrap().files_changed, 5);
+        assert!(snapshot.stale);
+    }
+
+    fn unreachable_work() -> RefreshWork {
+        RefreshWork {
+            fingerprint: Box::new(|| Box::pin(async { panic!("no refresh expected") })),
+            compute: Box::new(|| Box::pin(async { panic!("no refresh expected") })),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_refresh_is_reported_stale() {
+        let cache = DiffStatsCache::new(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let (busy, queued) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.note_changed(busy, work(&calls, &fp, 1, Duration::from_secs(60)));
+        settle().await;
+        cache.plan_for_request(queued, false, || work(&calls, &fp, 1, Duration::ZERO));
+        cache.plan_for_request(queued, true, || work(&calls, &fp, 1, Duration::ZERO));
+        assert!(
+            cache
+                .plan_for_request(queued, false, || work(&calls, &fp, 1, Duration::ZERO))
+                .stale
+        );
+    }
+
+    #[test]
+    fn decide_safety_ttl_and_failure_backoff() {
+        let old = SlotView {
+            since_full: Some(SAFETY_TTL),
+            ..view()
+        };
+        assert_eq!(decide(&old, false), Action::Recompute(Priority::SafetyTtl));
+        let failed = SlotView {
+            dirty: true,
+            since_failed: Some(Duration::from_secs(5)),
+            ..view()
+        };
+        assert_eq!(decide(&failed, false), Action::Skip);
+        let refreshing = SlotView {
+            dirty: true,
+            refreshing: true,
+            ..view()
+        };
+        assert_eq!(decide(&refreshing, false), Action::Skip);
+    }
+
+    /// Work whose fingerprint is `fp` and whose compute counts runs.
+    fn work(
+        calls: &Arc<AtomicUsize>,
+        fp: &Arc<AtomicUsize>,
+        files: usize,
+        delay: Duration,
+    ) -> RefreshWork {
+        let calls = calls.clone();
+        let fp = fp.clone();
+        RefreshWork {
+            fingerprint: Box::new(move || {
+                Box::pin(async move {
+                    let n = fp.load(Ordering::SeqCst);
+                    Some(Fingerprint::for_test(n))
+                })
+            }),
+            compute: Box::new(move || {
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    Some(outcome(files, true))
+                })
+            }),
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_request_path_never_awaits_git() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+
+        // The compute hangs for an hour; the (synchronous) request path must
+        // still return at once, flagged stale with no stats yet.
+        let snapshot = cache.plan_for_request(id, false, || {
+            work(&calls, &fp, 1, Duration::from_secs(3600))
+        });
+        assert!(snapshot.stats.is_none());
+        assert!(snapshot.stale);
+
+        // A second poll while the refresh is in flight does not block or start another.
+        settle().await;
+        let again = cache.plan_for_request(id, false, || work(&calls, &fp, 9, Duration::ZERO));
+        assert!(again.stale);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_publishes_and_clears_stale() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+
+        cache.plan_for_request(id, false, || work(&calls, &fp, 3, Duration::from_secs(1)));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 9, Duration::ZERO));
+        assert_eq!(snapshot.stats.unwrap().files_changed, 3);
+        assert!(!snapshot.stale);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_mark_dirty_and_recompute_each_kind() {
+        // Process exit, VK git operation and target-ref move all reach the cache
+        // as `note_changed` (exit/git op) or `invalidate_many` (target move).
+        let cache = DiffStatsCache::new(4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let (exit, git_op, moved) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for id in [exit, git_op, moved] {
+            cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        }
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        cache.note_changed(exit, work(&calls, &fp, 2, Duration::ZERO));
+        cache.note_changed(git_op, work(&calls, &fp, 2, Duration::ZERO));
+        cache.invalidate_many([moved]);
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 5, "exit and git op recompute");
+
+        let view = |id| cache.slots.get(&id).unwrap().view(Instant::now());
+        assert!(view(moved).dirty, "target move marks dirty");
+        let snapshot =
+            cache.plan_for_request(moved, false, || work(&calls, &fp, 2, Duration::ZERO));
+        assert!(snapshot.stale, "dirty entry is served stale and refreshed");
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(!view(moved).dirty);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_fingerprint_is_not_recomputed() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(7));
+
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Two fingerprint checks with the same fingerprint: no recompute.
+        for _ in 0..2 {
+            tokio::time::advance(VISIBLE_FINGERPRINT_EVERY + Duration::from_secs(1)).await;
+            cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+            settle().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The fingerprint changes: the next check recomputes.
+        fp.store(8, Ordering::SeqCst);
+        tokio::time::advance(VISIBLE_FINGERPRINT_EVERY + Duration::from_secs(1)).await;
+        cache.plan_for_request(id, false, || work(&calls, &fp, 5, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_visible_running_workspace_recomputes_at_most_once_per_30s() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+
+        cache.plan_for_request(id, true, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The tree changes on every poll, polled every 5s for 60s.
+        for _ in 0..12 {
+            fp.fetch_add(1, Ordering::SeqCst);
+            tokio::time::advance(Duration::from_secs(5)).await;
+            cache.plan_for_request(id, true, || work(&calls, &fp, 1, Duration::ZERO));
+            settle().await;
+        }
+        // 1 initial + at most one per 30s window (2 windows in 60s).
+        let total = calls.load(Ordering::SeqCst);
+        assert!((2..=3).contains(&total), "got {total}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_event_does_not_defeat_the_running_fingerprint_gate() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A read-only turn starts (dirty) and runs for ten minutes, polled every 15s.
+        cache.invalidate(id);
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            cache.plan_for_request(id, true, || work(&calls, &fp, 1, Duration::ZERO));
+            settle().await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "unchanged tree: no recompute"
+        );
+
+        // It exits: one recompute.
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_is_retried_after_backoff_even_if_the_fingerprint_is_unchanged() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+
+        cache.invalidate(id);
+        let failing = || RefreshWork {
+            fingerprint: Box::new(|| Box::pin(async { Some(Fingerprint::for_test(0)) })),
+            compute: Box::new(|| Box::pin(async { None })),
+        };
+        cache.plan_for_request(id, false, failing);
+        settle().await;
+        assert!(cache.plan_for_request(id, false, failing).stats.is_none());
+
+        tokio::time::advance(INCOMPLETE_RETRY_AFTER + Duration::from_secs(1)).await;
+        let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 4, Duration::ZERO));
+        assert!(snapshot.stale);
+        settle().await;
+        let after = cache.plan_for_request(id, false, || work(&calls, &fp, 9, Duration::ZERO));
+        assert_eq!(after.stats.unwrap().files_changed, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_up_for_an_in_flight_workspace_does_not_occupy_a_second_worker() {
+        let cache = DiffStatsCache::new(4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let (busy, other) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.note_changed(busy, work(&calls, &fp, 1, Duration::from_secs(10)));
+        settle().await;
+        // A mutation lands mid-refresh, then an unrelated workspace is queued.
+        cache.note_changed(busy, work(&calls, &fp, 2, Duration::ZERO));
+        cache.note_changed(other, work(&calls, &fp, 3, Duration::ZERO));
+        settle().await;
+        let seen = |id| {
+            cache
+                .slots
+                .get(&id)
+                .unwrap()
+                .last_known()
+                .map(|s| s.files_changed)
+        };
+        assert_eq!(seen(other), Some(3), "the second worker stays free");
+        assert_eq!(seen(busy), None, "the first refresh is still running");
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_eq!(
+            seen(busy),
+            Some(2),
+            "the follow-up ran after the first finished"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidation_mid_refresh_keeps_the_slot_dirty() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cache.invalidate(id);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 2, Duration::ZERO));
+        assert!(
+            snapshot.stale,
+            "the stale result must not be treated as fresh"
+        );
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_concurrency_is_bounded_and_visible_goes_first() {
+        let cache = DiffStatsCache::new(4).with_refresh_concurrency(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(StdMutex::new(Vec::new()));
+        let tagged = |tag: &'static str, delay: Duration| {
+            let order = order.clone();
+            let calls = calls.clone();
+            RefreshWork {
+                fingerprint: Box::new(|| Box::pin(async { None })),
+                compute: Box::new(move || {
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        order.lock().unwrap().push(tag);
+                        tokio::time::sleep(delay).await;
+                        Some(outcome(1, true))
+                    })
+                }),
+            }
+        };
+        let _ = &fp;
+        let (first, hidden, visible) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        cache.touch_viewed(visible);
+        cache.enqueue(
+            first,
+            Action::Recompute(Priority::Dirty),
+            tagged("first", Duration::from_secs(1)),
+        );
+        settle().await;
+        cache.enqueue(
+            hidden,
+            Action::Recompute(Priority::Dirty),
+            tagged("hidden", Duration::ZERO),
+        );
+        cache.enqueue(
+            visible,
+            Action::Recompute(Priority::VisibleDirty),
+            tagged("visible", Duration::ZERO),
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*order.lock().unwrap(), vec!["first", "visible", "hidden"]);
     }
 
     #[test]

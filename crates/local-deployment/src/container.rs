@@ -84,7 +84,7 @@ use services::services::{
     queued_message::QueuedMessageService,
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
-    workspace_diff_stats::WORKSPACE_DIFF_STATS,
+    workspace_diff_stats::{WORKSPACE_DIFF_STATS, note_workspace_changed},
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -3234,9 +3234,21 @@ impl LocalContainerService {
                     })));
                 }
 
-                // The process may have changed the worktree: drop the workspace's
-                // cached bulk diff stats so the next summaries poll recomputes them.
-                WORKSPACE_DIFF_STATS.invalidate(ctx.workspace.id);
+                // The process may have changed the worktree: mark the workspace's
+                // cached diff stats dirty and queue a background refresh. A coding
+                // agent exit with a remote client computes the same stats right
+                // below for remote sync and publishes them to the cache
+                // (`compute_and_publish`), so there only mark dirty instead of
+                // running git twice.
+                if matches!(
+                    &ctx.execution_process.run_reason,
+                    ExecutionProcessRunReason::CodingAgent
+                ) && container.remote_client.is_some()
+                {
+                    WORKSPACE_DIFF_STATS.invalidate(ctx.workspace.id);
+                } else {
+                    note_workspace_changed(&container.db.pool, &container.git, &ctx.workspace);
+                }
 
                 // Sync workspace to remote after CodingAgent execution
                 if matches!(
@@ -3244,7 +3256,7 @@ impl LocalContainerService {
                     ExecutionProcessRunReason::CodingAgent
                 ) && let Some(client) = &container.remote_client
                 {
-                    let stats = diff_stream::compute_diff_stats(
+                    let stats = services::services::workspace_diff_stats::compute_and_publish(
                         &container.db.pool,
                         &container.git,
                         &ctx.workspace,
@@ -4311,9 +4323,10 @@ impl LocalContainerService {
                 self.finalize_task(&ctx).await;
             }
             self.drain_after_parallel_setup(&ctx).await;
-            // Remote processes edit the shared worktree from a worker; invalidate
-            // the coordinator's cached bulk diff stats for this workspace.
-            WORKSPACE_DIFF_STATS.invalidate(ctx.workspace.id);
+            // Remote processes edit the shared worktree from a worker (the main
+            // path on the cluster); mark the coordinator's cached diff stats dirty
+            // and queue a refresh.
+            note_workspace_changed(&self.db.pool, &self.git, &ctx.workspace);
             self.update_after_head_commits(execution_id).await;
             // Publish settled ownership before releasing admission. Dropping
             // this task's handle detaches it; the remaining tail only closes logs.

@@ -1269,6 +1269,10 @@ latest_session_id: string | null,
  */
 has_pending_approval: boolean, 
 /**
+ * The diff counts below may be out of date: a refresh is queued or running.
+ */
+stats_stale: boolean, 
+/**
  * Number of files with changes
  */
 files_changed: number | null, 

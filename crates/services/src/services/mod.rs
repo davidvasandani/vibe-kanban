@@ -44,5 +44,6 @@ pub mod remote_sync;
 pub mod repo;
 pub mod speckit;
 pub mod workspace_diff_stats;
+pub mod workspace_fingerprint;
 
 pub mod github_app;
