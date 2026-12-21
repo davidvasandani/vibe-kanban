@@ -1,0 +1,5 @@
+- [x] T1 ensure_available cache + test (crates/git/src/cli.rs)
+- [x] T2 ConfigSnapshot + thread through resolution (pr_discovery.rs)
+- [x] T3 Fingerprint + ResolutionCache + tests
+- [x] T4 wire into PrMonitorService
+- [x] T5 format, clippy, tests

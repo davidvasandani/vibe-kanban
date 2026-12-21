@@ -33,6 +33,32 @@ use utils::{
 
 use super::Commit;
 
+/// Whether `git --version` has succeeded in this process. Held across the
+/// probe so concurrent first callers probe once.
+static GIT_AVAILABLE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+/// Number of `git --version` probes run (observed by tests).
+static GIT_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn probe_git() -> Result<(), GitCliError> {
+    use utils::command_ext::NoWindowExt;
+    GIT_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let git = resolve_executable_path_blocking("git").ok_or(GitCliError::NotAvailable)?;
+    let out = Command::new(&git)
+        .arg("--version")
+        .no_window()
+        .output()
+        .map_err(|_| GitCliError::NotAvailable)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(GitCliError::NotAvailable)
+    }
+}
+
+fn forget_git_available() {
+    *GIT_AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+}
+
 #[derive(Debug, Error)]
 pub enum GitCliError {
     #[error("git executable not found or not runnable")]
@@ -1373,20 +1399,17 @@ impl GitCli {
         }
     }
 
-    /// Ensure `git` is available on PATH
+    /// Ensure `git` is available on PATH. The `git --version` probe runs once
+    /// per process; a failed probe is retried, and a later spawn that fails
+    /// with ENOENT forgets a cached success (see `git_impl_full`).
     fn ensure_available(&self) -> Result<(), GitCliError> {
-        use utils::command_ext::NoWindowExt;
-        let git = resolve_executable_path_blocking("git").ok_or(GitCliError::NotAvailable)?;
-        let out = Command::new(&git)
-            .arg("--version")
-            .no_window()
-            .output()
-            .map_err(|_| GitCliError::NotAvailable)?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(GitCliError::NotAvailable)
+        let mut available = GIT_AVAILABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if *available {
+            return Ok(());
         }
+        probe_git()?;
+        *available = true;
+        Ok(())
     }
 
     /// Run `git -C <repo_path> <args...>` and return stdout bytes on success.
@@ -1475,10 +1498,13 @@ impl GitCli {
         );
 
         use utils::command_ext::NoWindowExt;
-        let mut child = cmd
-            .no_window()
-            .spawn()
-            .map_err(|e| GitCliError::CommandFailed(e.to_string()))?;
+        let mut child = cmd.no_window().spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                // git went away since it was probed: probe again next time.
+                forget_git_available();
+            }
+            GitCliError::CommandFailed(e.to_string())
+        })?;
 
         let stdin_write_result = if let Some(input) = stdin
             && let Some(mut child_stdin) = child.stdin.take()
@@ -1726,4 +1752,22 @@ struct PreparedNetwork {
     url: String,
     envs: Vec<(OsString, OsString)>,
     removed: Vec<OsString>,
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    #[test]
+    fn ensure_available_probes_git_once() {
+        let cli = GitCli::new();
+        for _ in 0..25 {
+            cli.ensure_available().unwrap();
+        }
+        // Other tests in this process share the probe, so at most one probe
+        // ever ran, however many calls were made.
+        assert_eq!(GIT_PROBES.load(Ordering::SeqCst), 1);
+    }
 }
