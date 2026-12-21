@@ -6,7 +6,7 @@
 //!
 //! - the worktree's gitdir `index` and `HEAD` (stage, commit, branch switch),
 //! - the checked-out branch's ref (loose file) and `packed-refs`,
-//! - the diff target's refs (`refs/remotes/origin/<target>`, `refs/heads/<target>`),
+//! - the diff target's refs (`refs/heads/<t>`, `refs/remotes/<t>`, `refs/remotes/origin/<t>`),
 //!   so a fetch that moves the target changes the fingerprint,
 //! - the worktree root directory (a file created or deleted at the top level).
 //!
@@ -101,9 +101,12 @@ pub fn compute(probes: &[RepoProbe]) -> Fingerprint {
             });
         stamps.push(branch_ref.and_then(|name| stamp(&common.join(name))));
         stamps.push(stamp(&common.join("packed-refs")));
-        let target = probe.target_branch.trim_start_matches("origin/");
-        stamps.push(stamp(&common.join("refs/remotes/origin").join(target)));
+        // The target may be local (`main`), remote-qualified (`origin/main`,
+        // `upstream/main`) or a bare name resolved against `origin`.
+        let target = probe.target_branch.as_str();
         stamps.push(stamp(&common.join("refs/heads").join(target)));
+        stamps.push(stamp(&common.join("refs/remotes").join(target)));
+        stamps.push(stamp(&common.join("refs/remotes/origin").join(target)));
     }
     Fingerprint(stamps)
 }

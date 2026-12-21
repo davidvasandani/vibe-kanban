@@ -392,10 +392,14 @@ async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Qu
             let next = queue
                 .pending
                 .iter()
+                .filter(|(id, _)| !queue.in_flight.contains(id))
                 .max_by_key(|(_, job)| (job.priority(), std::cmp::Reverse(job.seq)))
                 .map(|(id, _)| *id);
             match next.and_then(|id| queue.pending.remove(&id).map(|job| (id, job))) {
-                Some(job) => job,
+                Some((id, job)) => {
+                    queue.in_flight.insert(id);
+                    (id, job)
+                }
                 None => {
                     queue.workers -= 1;
                     return;
@@ -405,6 +409,11 @@ async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Qu
         let (workspace_id, job) = job;
         let slot = slots.entry(workspace_id).or_default().clone();
         run_job(workspace_id, slot, job).await;
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .remove(&workspace_id);
     }
 }
 
@@ -417,10 +426,11 @@ async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
     if matches!(job.action, Action::CheckFingerprint(_)) {
         let mut meta = slot.meta();
         meta.last_fp_check = Some(Instant::now());
-        let unchanged = fingerprint.is_some()
-            && meta.fingerprint == fingerprint
-            && !meta.dirty
-            && meta.last_full.is_some();
+        // A check is only scheduled for a clean slot or a running workspace
+        // (whose start event dirtied it), so `dirty` must not defeat it; a real
+        // mutation queues its own recompute.
+        let unchanged =
+            fingerprint.is_some() && meta.fingerprint == fingerprint && meta.last_full.is_some();
         if unchanged {
             meta.refreshing = false;
             tracing::trace!(%workspace_id, "diff stats fingerprint unchanged; no recompute");
@@ -458,7 +468,12 @@ async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
             if let Ok(mut last) = slot.last_known.lock() {
                 *last = None;
             }
-            slot.meta().last_failed = Some(Instant::now());
+            {
+                let mut meta = slot.meta();
+                meta.last_failed = Some(Instant::now());
+                // Retry after the backoff even if the fingerprint is unchanged.
+                meta.dirty = true;
+            }
             tracing::debug!(%workspace_id, "diff stats refresh failed; not cached");
         }
     }
@@ -468,6 +483,9 @@ async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
 #[derive(Default)]
 struct Queue {
     pending: HashMap<Uuid, Pending>,
+    /// Workspaces a worker is refreshing now. A follow-up job for one of them
+    /// stays queued until it finishes, so two workers never block on one slot.
+    in_flight: std::collections::HashSet<Uuid>,
     workers: usize,
     seq: u64,
 }
@@ -1442,6 +1460,91 @@ mod tests {
         // 1 initial + at most one per 30s window (2 windows in 60s).
         let total = calls.load(Ordering::SeqCst);
         assert!((2..=3).contains(&total), "got {total}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_event_does_not_defeat_the_running_fingerprint_gate() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A read-only turn starts (dirty) and runs for ten minutes, polled every 15s.
+        cache.invalidate(id);
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            cache.plan_for_request(id, true, || work(&calls, &fp, 1, Duration::ZERO));
+            settle().await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "unchanged tree: no recompute"
+        );
+
+        // It exits: one recompute.
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_is_retried_after_backoff_even_if_the_fingerprint_is_unchanged() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::ZERO));
+        settle().await;
+
+        cache.invalidate(id);
+        let failing = || RefreshWork {
+            fingerprint: Box::new(|| Box::pin(async { Some(Fingerprint::for_test(0)) })),
+            compute: Box::new(|| Box::pin(async { None })),
+        };
+        cache.plan_for_request(id, false, failing);
+        settle().await;
+        assert!(cache.plan_for_request(id, false, failing).stats.is_none());
+
+        tokio::time::advance(INCOMPLETE_RETRY_AFTER + Duration::from_secs(1)).await;
+        let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 4, Duration::ZERO));
+        assert!(snapshot.stale);
+        settle().await;
+        let after = cache.plan_for_request(id, false, || work(&calls, &fp, 9, Duration::ZERO));
+        assert_eq!(after.stats.unwrap().files_changed, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_up_for_an_in_flight_workspace_does_not_occupy_a_second_worker() {
+        let cache = DiffStatsCache::new(4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let (busy, other) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.note_changed(busy, work(&calls, &fp, 1, Duration::from_secs(10)));
+        settle().await;
+        // A mutation lands mid-refresh, then an unrelated workspace is queued.
+        cache.note_changed(busy, work(&calls, &fp, 2, Duration::ZERO));
+        cache.note_changed(other, work(&calls, &fp, 3, Duration::ZERO));
+        settle().await;
+        let seen = |id| {
+            cache
+                .slots
+                .get(&id)
+                .unwrap()
+                .last_known()
+                .map(|s| s.files_changed)
+        };
+        assert_eq!(seen(other), Some(3), "the second worker stays free");
+        assert_eq!(seen(busy), None, "the first refresh is still running");
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_eq!(
+            seen(busy),
+            Some(2),
+            "the follow-up ran after the first finished"
+        );
     }
 
     #[tokio::test(start_paused = true)]
