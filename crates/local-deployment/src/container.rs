@@ -84,7 +84,7 @@ use services::services::{
     queued_message::QueuedMessageService,
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
-    workspace_diff_stats::note_workspace_changed,
+    workspace_diff_stats::{WORKSPACE_DIFF_STATS, note_workspace_changed},
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -3235,8 +3235,19 @@ impl LocalContainerService {
                 }
 
                 // The process may have changed the worktree: mark the workspace's
-                // cached diff stats dirty and queue a background refresh.
-                note_workspace_changed(&container.db.pool, &container.git, &ctx.workspace);
+                // cached diff stats dirty and queue a background refresh. A coding
+                // agent exit with a remote client computes the same stats right
+                // below for remote sync, so there only mark dirty (the next
+                // summaries poll queues the refresh) instead of running git twice.
+                if matches!(
+                    &ctx.execution_process.run_reason,
+                    ExecutionProcessRunReason::CodingAgent
+                ) && container.remote_client.is_some()
+                {
+                    WORKSPACE_DIFF_STATS.invalidate(ctx.workspace.id);
+                } else {
+                    note_workspace_changed(&container.db.pool, &container.git, &ctx.workspace);
+                }
 
                 // Sync workspace to remote after CodingAgent execution
                 if matches!(

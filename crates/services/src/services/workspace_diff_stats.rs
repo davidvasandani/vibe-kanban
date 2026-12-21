@@ -310,6 +310,16 @@ pub fn decide(view: &SlotView, running: bool) -> Action {
             Priority::Dirty
         });
     }
+    let incomplete_due = view.incomplete && due(view.since_full, INCOMPLETE_RETRY_AFTER);
+    if incomplete_due {
+        // A partial result is retried even while the workspace runs: with an
+        // unchanged fingerprint it would otherwise stay partial until exit.
+        return Action::Recompute(if visible {
+            Priority::VisibleDirty
+        } else {
+            Priority::Dirty
+        });
+    }
     if running {
         // The start event dirties the slot but must not force a recompute: a
         // running workspace is re-checked on a short fingerprint-gated cadence,
@@ -320,8 +330,7 @@ pub fn decide(view: &SlotView, running: bool) -> Action {
             Action::Skip
         };
     }
-    let incomplete_due = view.incomplete && due(view.since_full, INCOMPLETE_RETRY_AFTER);
-    if view.dirty || incomplete_due {
+    if view.dirty {
         return Action::Recompute(if visible {
             Priority::VisibleDirty
         } else {
@@ -682,7 +691,7 @@ impl DiffStatsCache {
         }
         StatsSnapshot {
             stats: slot.last_known(),
-            stale: view.refreshing || matches!(action, Action::Recompute(_)),
+            stale: view.refreshing || action != Action::Skip,
         }
     }
 
@@ -1290,6 +1299,25 @@ mod tests {
             Action::CheckFingerprint(Priority::SafetyTtl)
         );
         assert_eq!(decide(&view(), false), Action::Skip);
+    }
+
+    #[test]
+    fn decide_retries_partial_results_even_while_running() {
+        let partial = SlotView {
+            incomplete: true,
+            since_full: Some(INCOMPLETE_RETRY_AFTER),
+            since_fp_check: Some(Duration::from_secs(1)),
+            ..view()
+        };
+        assert_eq!(
+            decide(&partial, true),
+            Action::Recompute(Priority::VisibleDirty)
+        );
+        let fresh_partial = SlotView {
+            since_full: Some(Duration::from_secs(5)),
+            ..partial
+        };
+        assert_eq!(decide(&fresh_partial, true), Action::Skip);
     }
 
     #[test]
