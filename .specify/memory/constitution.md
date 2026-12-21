@@ -1776,3 +1776,13 @@ consumer (`apply_overrides`) that accepts it. Otherwise the selection is
 dropped silently. The deployed-CLI ship gate from the `vk/b1ec` review still
 applies: Codex 0.171.0 rejects the model, so merging waits on an
 operator-approved homelab Codex upgrade.
+
+### XVII. Request paths never wait on worktree git work
+Coordinator worktrees live on NFS, where every `lstat` is a round trip, so git work
+scales with open clients unless it is shared and bounded. A request handler MUST NOT
+await git/NFS-bound computation: it reads cached state, reports it as stale when
+unsure, and enqueues the refresh. Refreshes are driven by events that write to a
+worktree (process start/exit, VK git operations, target-ref moves) and by a cheap
+stat fingerprint, never by a bare timer; they are single-flight per workspace, bounded
+in concurrency process-wide, and invalidation always beats an in-flight result.
+Direct safety checks (e.g. archive cleanliness) keep calling git directly.
