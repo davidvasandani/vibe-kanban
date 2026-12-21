@@ -93,8 +93,55 @@ per-request `git push` into the operator checkout: 44 concurrent pushes and a
 load of 127. See [[source-checkout-mirror]] for the bounded, single-flight
 rewrite and the process-group fencing rules.
 
+## Change-driven diff stats (VAS-1352, 2026-12-21)
+
+The timer-based tiers above still cost ~4,000 statuses/hour against ~9 workspaces
+that actually changed. `/summaries` no longer computes anything:
+
+- **Request path is non-blocking.** `DiffStatsCache::plan_for_request` returns
+  `last_known` plus `stats_stale` at once and queues whatever `decide()` asks for.
+  The old 3 s budget and `get_within` call are gone from the route (the legacy
+  `get_or_compute`/`get_within` API remains for tests and other callers).
+- **Per-slot `Meta`** (sync mutex): `dirty`, `refreshing`, stat `Fingerprint`,
+  `last_viewed`, `last_fp_check`, `last_full`, `last_failed`. A never-computed slot
+  is treated as needing a recompute.
+- **`decide()` is a pure function** (table-tested): visible (<=2 min) + dirty/never
+  -> recompute now; running + visible -> fingerprint check at most every 30 s (the
+  start event dirties the slot but must NOT force a recompute; the exit event gives
+  the final one); visible clean -> fingerprint check every 2 min; hidden clean ->
+  hourly; safety TTL 6 h; failures back off 60 s.
+- **One prioritized queue, 2 workers** (`COORDINATOR_REFRESH_CONCURRENCY`): visible
+  running > visible dirty > dirty > safety TTL, one entry per workspace. No PSI
+  gate: `/proc/pressure/io` misses NFS waits (see above), so the worker bound is
+  the real limit.
+- **Fingerprint** (`workspace_fingerprint.rs`): `(mtime,size)` of gitdir `index`
+  and `HEAD`, the branch ref, `packed-refs`, the target refs
+  (`refs/remotes/origin/<target>`, `refs/heads/<target>`) and the worktree root,
+  about 5 ms over NFS. Captured *before* a compute so a write during it shows as a
+  change next time. Known limit: an in-place edit of a tracked file outside VK that
+  touches neither index nor root dir waits for the 6 h TTL or opening the workspace.
+- **Events.** Process start -> `invalidate` only. Process exit (local exit monitor and
+  `finalize_remote_execution`, the main path on the cluster) -> `note_workspace_changed`
+  (dirty + queued refresh). VK git ops, PR merge, repo changes and workspace
+  update/archive/delete -> one middleware (`note_worktree_mutation`) on the workspace
+  router. A fetch that moves `origin/<target>` is seen through the fingerprint (every
+  fetch path writes that ref: `get_remote_branch_status`, the background target
+  fetch, `rebase_branch`), not through per-site hooks. Opening the diff stream
+  marks the workspace viewed.
+- **Prune** is by last touch with an 8 h retention (longer than the 6 h TTL, else a
+  clean entry is forgotten and fully recomputed).
+- **Gotcha:** invalidation mid-refresh publishes the result as `last_known` only and
+  leaves the slot dirty, so the next poll refreshes again.
+- **Build gotcha:** do not put `CARGO_TARGET_DIR` on the NFS share when linking test
+  binaries; rustc got SIGBUS. Use a local dir, e.g. `/var/tmp`.
+
+Not done here: worker-computed stats shipped with the completion event, websocket
+push of new summaries (the UI keeps its 15 s poll, so updates land on the next
+poll), and `core.untrackedCache` (needs a measurement on think2).
+
 ## Contributed by
 
 - vk/78a5-analyze-and-redu
 - vk/b923-workspaces-loadi
 - vk/2b38-vas-1140-seriali
+- vk/86c6-vas-1352-event-d

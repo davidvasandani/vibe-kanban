@@ -2988,6 +2988,10 @@ pub trait ContainerService {
             &repo_states,
         )
         .await?;
+        // A process is about to write to the worktree (any run reason). Only mark
+        // the stats dirty: a running workspace is re-checked on the
+        // fingerprint-gated cadence and recomputed once more when it exits.
+        crate::services::workspace_diff_stats::WORKSPACE_DIFF_STATS.invalidate(workspace.id);
         if *run_reason != ExecutionProcessRunReason::ArchiveScript {
             self.activate_workspace(workspace.id).await?;
         }

@@ -1,20 +1,29 @@
 # Tasks (VAS-1352)
 
-## Layer 1 (foundations, parallel)
-- [ ] T001 [P] Fingerprint module + tests: `crates/services/src/services/workspace_fingerprint.rs`, `crates/services/src/services/mod.rs`
-- [ ] T002 [P] Frontend `refetchInterval` fn (60s / 2s while stale, bounded): `packages/web-core/src/shared/hooks/useWorkspaces.ts`
+Revised after the issue-thread reply: UI poll stays 15s (no frontend change); PSI gate dropped; remote exits hooked via `finalize_remote_execution`.
 
-## Layer 2 (cache core)
-- [ ] T003 Slot meta, `snapshot`, `store`, `touch_viewed`, `mark_dirty(_many)`: `crates/services/src/services/workspace_diff_stats.rs`
-- [ ] T004 Pure `decide` policy + tests: `crates/services/src/services/workspace_diff_stats.rs`
-- [ ] T005 `DiffStatsRefresher` queue (priority, dedupe, 2 workers, PSI gate) + tests: `crates/services/src/services/workspace_diff_stats.rs`
+## Layer 1
+- [x] T001 [P] Fingerprint module + tests: `crates/services/src/services/workspace_fingerprint.rs`, `mod.rs`
+- [x] T002 [P] ~~Frontend refetchInterval~~ — dropped: UI keeps its 15s poll; updates land on the next poll (no ws push, FR-012 deferred)
 
-## Layer 3 (wiring, parallel)
-- [ ] T006 [P] `/summaries` non-blocking + `stats_stale`: `crates/server/src/routes/workspaces/workspace_summary.rs`, `shared/types.ts` (regen)
-- [ ] T007 [P] Process start/exit events: `crates/services/src/services/container.rs`, `crates/local-deployment/src/container.rs`
-- [ ] T008 [P] Git-op/archive/PR-merge/target-move events: `crates/server/src/routes/workspaces/git.rs`, `core.rs`, `pr.rs`
-- [ ] T009 [P] Diff stream write-through + touch_viewed: `crates/services/src/services/diff_stream.rs`, `crates/server/src/routes/workspaces/streams.rs`
+## Layer 2 (cache core, `crates/services/src/services/workspace_diff_stats.rs`)
+- [x] T003 Slot `Meta`, `plan_for_request`, `touch_viewed`, `note_changed`, `invalidate_many`
+- [x] T004 Pure `decide` + tests (incl. running-vs-dirty: start event must not force recompute)
+- [x] T005 Prioritized refresh queue (2 workers, dedupe, priority order) + tests
+
+## Layer 3 (wiring)
+- [x] T006 [P] `/summaries` non-blocking + `stats_stale`: `workspace_summary.rs`, `shared/types.ts`
+- [x] T007 [P] Process start (`services/container.rs`) and exit: local monitor AND `finalize_remote_execution` (`local-deployment/container.rs`)
+- [x] T008 [P] Git ops / PR merge / repos / archive via `note_worktree_mutation` middleware: `routes/workspaces/mod.rs`. Fetch-path finding: there are several writers of `origin/<target>` (`get_remote_branch_status`, background target fetch, `rebase_branch`, workspace-manager creation), so target moves are detected through the fingerprint (target refs + packed-refs), plus `/git/target-branch` via the middleware
+- [x] T009 [P] Diff stream open -> `touch_viewed`: `routes/workspaces/streams.rs` (stats write-through deferred)
+
+## Explicit tests (required by the issue)
+- [x] T012 event invalidation: exit, git op, target move each mark dirty (`events_mark_dirty_and_recompute_each_kind`)
+- [x] T013 unchanged fingerprint => no recompute (`an_unchanged_fingerprint_is_not_recomputed`)
+- [x] T014 visible running workspace recomputed at most once per 30s (`a_visible_running_workspace_recomputes_at_most_once_per_30s`)
+- [x] T015 request path never awaits git (`the_request_path_never_awaits_git`)
+- [x] T016 `decide`: running workspace + start-event dirty is not recomputed
 
 ## Layer 4
-- [ ] T010 Docs: `wiki/coordinator-nfs-load.md`
-- [ ] T011 `cargo test`, clippy, `pnpm run check`, `pnpm run format`
+- [x] T010 Docs: `wiki/coordinator-nfs-load.md`
+- [x] T011 `cargo test`, clippy, `pnpm run generate-types`, `pnpm run check`, `pnpm run format`
