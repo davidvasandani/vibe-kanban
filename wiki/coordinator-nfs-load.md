@@ -130,6 +130,18 @@ that actually changed. `/summaries` no longer computes anything:
   marks the workspace viewed.
 - **Prune** is by last touch with an 8 h retention (longer than the 6 h TTL, else a
   clean entry is forgotten and fully recomputed).
+- **Review lessons (five Codex rounds).** (1) Dedupe must be by *in-flight*, not just
+  pending: a job popped from `pending` is no longer visible there, so a follow-up for the
+  same workspace occupied the second worker blocking on the slot lock. `Queue.in_flight`
+  keeps follow-ups queued, and polls skip enqueue under the same queue lock. (2) The
+  policy order matters: never-computed, then safety TTL and expired failure/partial
+  backoff, only then the running fingerprint gate, otherwise a long agent turn
+  hides a failure or a fingerprint-blind edit until it exits. (3) A failed compute must
+  leave the slot dirty or an unchanged fingerprint skips the retry forever. (4) A start
+  event dirties the slot, so a fingerprint check must not require `!dirty`. (5) The
+  generation read for `store_if_current` must create the slot, or an invalidation
+  during the compute is lost. (6) `codex review --base main` against a stale local
+  `main` reviews unrelated history: use `origin/main`.
 - **Gotcha:** invalidation mid-refresh publishes the result as `last_known` only and
   leaves the slot dirty, so the next poll refreshes again.
 - **Build gotcha:** do not put `CARGO_TARGET_DIR` on the NFS share when linking test

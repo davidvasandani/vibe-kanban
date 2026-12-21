@@ -678,9 +678,13 @@ impl DiffStatsCache {
     /// The slot's current generation; read it before a computation that will be
     /// published with [`Self::store_if_current`].
     pub fn generation(&self, workspace_id: Uuid) -> u64 {
+        // Create the slot so an invalidation during the computation advances
+        // the generation that `store_if_current` later checks.
         self.slots
-            .get(&workspace_id)
-            .map_or(0, |slot| slot.generation.load(Ordering::Acquire))
+            .entry(workspace_id)
+            .or_default()
+            .generation
+            .load(Ordering::Acquire)
     }
 
     /// Publish a computation made elsewhere (the remote-sync path), unless an
@@ -774,10 +778,10 @@ impl DiffStatsCache {
             )
         };
         // A poll never queues a follow-up behind a refresh that is already
-        // running (two requests could both see `refreshing == false` before the
-        // worker marks it); a genuine mutation does, through `note_changed`.
+        // running (checked under the queue lock, so two racing polls cannot
+        // both slip a job in); a genuine mutation does, through `note_changed`.
         if action != Action::Skip && !in_flight {
-            self.enqueue(workspace_id, action, work());
+            self.enqueue_with(workspace_id, action, work(), true);
         }
         let queued = queued || in_flight;
         StatsSnapshot {
@@ -789,8 +793,23 @@ impl DiffStatsCache {
     /// Queue a job (one entry per workspace: a repeat keeps the stronger kind
     /// and the higher priority) and start workers up to the bound.
     fn enqueue(&self, workspace_id: Uuid, action: Action, work: RefreshWork) {
+        self.enqueue_with(workspace_id, action, work, false);
+    }
+
+    /// `skip_if_in_flight`: poll-originated jobs are dropped when the workspace
+    /// is being refreshed right now.
+    fn enqueue_with(
+        &self,
+        workspace_id: Uuid,
+        action: Action,
+        work: RefreshWork,
+        skip_if_in_flight: bool,
+    ) {
         let spawn_worker = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if skip_if_in_flight && queue.in_flight.contains(&workspace_id) {
+                return;
+            }
             queue.seq += 1;
             let seq = queue.seq;
             match queue.pending.get_mut(&workspace_id) {
