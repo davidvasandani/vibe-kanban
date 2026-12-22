@@ -435,6 +435,7 @@ pub struct StatsSnapshot {
 }
 
 struct Pending {
+    slot: Arc<Slot>,
     generation: u64,
     action: Action,
     seq: u64,
@@ -457,7 +458,7 @@ impl Pending {
 /// Worker: take the most urgent queued job (oldest first within a priority)
 /// until the queue is empty. The worker count is decremented under the queue
 /// lock, so a job enqueued concurrently always finds a worker or starts one.
-async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Queue>>) {
+async fn run_worker(queue: Arc<StdMutex<Queue>>) {
     loop {
         let job = {
             let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,8 +480,7 @@ async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Qu
             }
         };
         let (workspace_id, job) = job;
-        let slot = slots.entry(workspace_id).or_default().clone();
-        run_job(workspace_id, slot, job).await;
+        run_job(workspace_id, job).await;
         queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -491,7 +491,8 @@ async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Qu
 
 /// Execute one refresh. The fingerprint is taken *before* the computation, so
 /// a write that lands during it is seen as a change by the next check.
-async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
+async fn run_job(workspace_id: Uuid, job: Pending) {
+    let slot = job.slot;
     let generation = job.generation;
     {
         let mut meta = slot.meta();
@@ -913,6 +914,7 @@ impl DiffStatsCache {
                     queue.pending.insert(
                         workspace_id,
                         Pending {
+                            slot,
                             generation,
                             action,
                             seq,
@@ -929,7 +931,7 @@ impl DiffStatsCache {
             }
         };
         if spawn_worker {
-            tokio::spawn(run_worker(self.slots.clone(), self.queue.clone()));
+            tokio::spawn(run_worker(self.queue.clone()));
         }
     }
 
@@ -1724,6 +1726,30 @@ mod tests {
             ));
             assert_ne!(generation, cache.generation(id));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_fallback_survives_pruning_an_unviewed_slot() {
+        let cache = DiffStatsCache::new(1).with_refresh_concurrency(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.note_changed(Uuid::new_v4(), work(&calls, &fp, 1, PRUNE_EVERY * 2));
+        settle().await;
+        let id = Uuid::new_v4();
+        let turn = cache.begin_worker_turn(id, true);
+        cache.note_changed(id, work(&calls, &fp, 2, Duration::ZERO));
+        drop(turn);
+        tokio::time::advance(PRUNE_EVERY).await;
+        cache.maybe_prune();
+        tokio::time::sleep(PRUNE_EVERY * 2).await;
+        assert_eq!(
+            cache
+                .plan_for_request(id, false, unreachable_work)
+                .stats
+                .unwrap()
+                .files_changed,
+            2
+        );
     }
 
     fn unreachable_work() -> RefreshWork {

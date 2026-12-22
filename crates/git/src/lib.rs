@@ -491,19 +491,23 @@ impl GitService {
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
     ) -> Result<Vec<Diff>, GitServiceError> {
-        self.get_diffs_with_status(worktree_path, base_commit, path_filter, None)
-            .map(|(diffs, _)| diffs)
+        let mut diffs = Vec::new();
+        self.visit_diffs(worktree_path, base_commit, path_filter, None, |diff| {
+            diffs.push(diff)
+        })?;
+        Ok(diffs)
     }
 
-    /// Return target diffs and whether the worktree differs from HEAD, using
-    /// one status scan. An optional deadline covers the whole CLI sequence.
-    pub fn get_diffs_with_status(
+    /// Visit each diff separately so stats-only callers retain no file
+    /// contents. Return whether this worktree is eligible for auto-commit.
+    pub fn visit_diffs(
         &self,
         worktree_path: &Path,
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
         deadline: Option<std::time::Instant>,
-    ) -> Result<(Vec<Diff>, bool), GitServiceError> {
+        mut visit: impl FnMut(Diff),
+    ) -> Result<bool, GitServiceError> {
         // Use Git CLI to compute diff vs base to avoid sparse false deletions
         let repo = Repository::open(worktree_path)?;
         if deadline.is_some()
@@ -531,11 +535,13 @@ impl GitService {
         let (entries, dirty) = git
             .diff_status_with_changes(worktree_path, base_commit, cli_opts)
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
-        let diffs = entries
-            .into_iter()
-            .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e))
-            .collect();
-        Ok((diffs, dirty))
+        for entry in entries {
+            if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                return Err(GitCliError::CommandFailed("diff deadline exceeded".into()).into());
+            }
+            visit(Self::status_entry_to_diff(&repo, &base_tree, entry));
+        }
+        Ok(dirty)
     }
 
     /// Returns file paths that differ from base commit, without loading content.

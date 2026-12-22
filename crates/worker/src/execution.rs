@@ -1938,16 +1938,15 @@ impl TurnDiff {
         for ((name, target), probe) in self.targets.into_iter().zip(probes) {
             let path = probe.worktree;
             let base = git.get_diff_base_commit(&path, &target).ok()?;
-            let (diffs, dirty) = git
-                .get_diffs_with_status(&path, &base, None, Some(deadline))
+            let dirty = git
+                .visit_diffs(&path, &base, None, Some(deadline), |diff| {
+                    stats.files_changed += 1;
+                    stats.lines_added += diff.additions.unwrap_or_default();
+                    stats.lines_removed += diff.deletions.unwrap_or_default();
+                })
                 .ok()?;
             if dirty {
                 stats.dirty_repos.push(name);
-            }
-            stats.files_changed += diffs.len();
-            for diff in diffs {
-                stats.lines_added += diff.additions.unwrap_or_default();
-                stats.lines_removed += diff.deletions.unwrap_or_default();
             }
         }
         Some(stats)
@@ -1983,9 +1982,27 @@ async fn finish_executor_result(
 
 async fn finish_exit(job: &WorkerJob, mut evidence: TerminalEvidence, diff: Option<TurnDiff>) {
     if let Some(diff) = diff
-        && evidence.state != TerminalState::Killed
+        && matches!(
+            evidence.state,
+            TerminalState::Completed | TerminalState::Failed
+        )
         && !job.state().await.is_terminal()
     {
+        // Recovery replays the retained outcome at the next sequence.
+        // Checkpoint it before optional work without publishing a second
+        // terminal event or changing live inventory while the scan runs.
+        if let Some(store) = &job.recovery_store {
+            let mut checkpoint = job.summary().await;
+            checkpoint.state = match evidence.state {
+                TerminalState::Completed => JobState::Completed,
+                TerminalState::Failed => JobState::Failed,
+                _ => unreachable!("only ordinary exits request stats"),
+            };
+            checkpoint.terminal = Some(evidence.clone());
+            if let Err(error) = store.save(&checkpoint).await {
+                tracing::error!(execution_id = %job.execution_id, %error, "Could not checkpoint worker exit");
+            }
+        }
         evidence.diff_stats = diff.compute().await;
         if evidence.diff_stats.is_none() {
             tracing::debug!(execution_id = %job.execution_id, "Worker diff unavailable, using coordinator fallback");
@@ -3135,7 +3152,16 @@ mod tests {
 
     #[tokio::test]
     async fn turn_diff_keeps_an_observed_exit_authoritative_during_finalization() {
-        let (_temp, supervisor, workspace) = fixture();
+        let (temp, _, workspace) = fixture();
+        let store = RecoveryStore::new(temp.path().join("state")).await.unwrap();
+        let supervisor = ExecutionSupervisor::with_recovery(
+            PathAuthority::new(temp.path().join("shared")).unwrap(),
+            store.clone(),
+            temp.path().join("state/mcp-config"),
+            reqwest::Url::parse("http://coordinator:3334").unwrap(),
+        )
+        .await
+        .unwrap();
         let mut request = dispatch(
             &workspace,
             "late-cancel",
@@ -3155,14 +3181,12 @@ mod tests {
         fs::write(workspace.join("go"), "").unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if job
-                    .child
-                    .lock()
-                    .await
-                    .as_mut()
-                    .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
-                    && job.cancellation.try_lock().is_err()
+                if let Some(summary) = store.load().await.unwrap().pop()
+                    && summary.state == JobState::Completed
                 {
+                    let evidence = summary.terminal.unwrap();
+                    assert_eq!(evidence.exit_code, Some(0));
+                    assert!(evidence.diff_stats.is_none());
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
