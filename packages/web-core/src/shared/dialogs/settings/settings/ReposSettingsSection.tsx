@@ -77,9 +77,11 @@ function repoToFormState(repo: Repo): RepoScriptsFormState {
     copy_files: repo.copy_files ?? '',
     local_pipeline_artifacts: repo.local_pipeline_artifacts,
     dev_server_script: repo.dev_server_script ?? '',
-    resource_class: repo.resource_class,
+    // An older backend omits the resource fields; treat them as defaults.
+    resource_class:
+      (repo as Partial<Repo>).resource_class ?? RepoResourceClass.normal,
     expected_peak_memory_gib: peakBytesToGibInput(
-      repo.expected_peak_memory_bytes
+      (repo as Partial<Repo>).expected_peak_memory_bytes ?? null
     ),
   };
 }
@@ -349,6 +351,10 @@ export function ReposSettingsSection({
 
     if (hasUnsavedChanges) return;
 
+    // Refresh the saved baseline with the draft: edit detection compares
+    // against it, so a stale baseline after a refetch (e.g. a class changed
+    // through MCP) would make a real edit look unchanged.
+    setSelectedRepo(nextRepo);
     setDraft(repoToFormState(nextRepo));
   }, [repos, selectedRepoId, hasUnsavedChanges]);
 
@@ -360,21 +366,19 @@ export function ReposSettingsSection({
     setSuccess(false);
 
     try {
-      // Send the peak only when its text was edited: the field shows a
-      // rounded GiB value, and re-sending it would rewrite the stored bytes.
-      const classEdited = draft.resource_class !== selectedRepo.resource_class;
+      // Send resource fields only when edited here: the peak field shows a
+      // rounded GiB value (re-sending it would rewrite the stored bytes), and
+      // an unrelated save must not revert values saved elsewhere.
+      const baseline = repoToFormState(selectedRepo);
+      const classEdited = draft.resource_class !== baseline.resource_class;
       // The peak field is only shown (and only meaningful) for heavy repos;
       // a stale draft value behind a hidden field must not block saving.
       const peakEdited =
         draft.resource_class === RepoResourceClass.heavy &&
-        draft.expected_peak_memory_gib !==
-          peakBytesToGibInput(selectedRepo.expected_peak_memory_bytes);
+        draft.expected_peak_memory_gib !== baseline.expected_peak_memory_gib;
       const peak = peakEdited
         ? parseGibInput(draft.expected_peak_memory_gib)
-        : ({
-            ok: true,
-            bytes: selectedRepo.expected_peak_memory_bytes,
-          } as const);
+        : ({ ok: true, bytes: null } as const);
       if (!peak.ok) {
         setError(t('settings.repos.resourceClass.peak.invalid'));
         return;
