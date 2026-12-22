@@ -24,7 +24,7 @@ worktrees costs round trips, not CPU. Full numbers:
 
 ## Root cause found (2026-09-26)
 
-`useWorkspaces` polls `POST /api/workspaces/summaries` for **both** the active
+`useWorkspaces` originally polled `POST /api/workspaces/summaries` for **both** the active
 and the archived scope every 15 s on every client. Each workspace ran
 `GitCli::diff_status` (read-tree, status, add, diff) plus blob reads. A
 request took 34–43 s, longer than the poll interval, so each open tab kept two
@@ -149,8 +149,8 @@ that actually changed. `/summaries` no longer computes anything:
 ## Worker completion counts (vk/bf7d-worker-computes, 2026-12-22)
 
 This completes VAS-1352 FR-011 and changes the remote exit path described
-above. A successful worker scan supplies the next `/summaries` poll directly.
-The sidebar still polls every 15 seconds.
+above. A successful worker scan populates the same cache that feeds
+the workspace stream and the next `/summaries` read.
 
 - The coordinator pins the workspace cache generation at dispatch and sends
   optional `diff_targets` keyed by repository directory. They do not change
@@ -186,6 +186,26 @@ test checks counts and commit selection across two repositories. The
 `worker_completion` and `workspace_diff_stats` tests cover next-poll publication
 and the queue races.
 
+## Live sidebar counts (VAS-1458, 2026-12-22)
+
+VAS-1352 FR-012 uses the existing workspaces WebSocket. Accepted worker
+results and coordinator refreshes notify subscribers by workspace ID through
+a bounded broadcast. Each stream subscribes before reading its initial list,
+then reads the latest cached counts only for members of that list. Archive
+moves transfer the row and its cached counts. No subscriber runs Git.
+
+To diagnose a delay, first check whether the turn produced an accepted
+publication. A superseded scan cannot publish. Then inspect the active or
+archived stream for a JSON Patch at `/summary_stats/{workspace_id}`. This
+patch carries the file and line counts, freshness and a revision. The
+sidebar keeps approval, PR and poller data from HTTP.
+
+`useWorkspaces` reads both lists on initialization and polls every 60 seconds
+to recover missed updates. Focus and explicit invalidation can refresh sooner.
+Compare `stats_revision` for the same workspace within one `stats_epoch` only.
+A coordinator restart changes the epoch. This lets a fresh push beat a delayed
+response from the previous process even when its counter starts lower.
+
 ## Contributed by
 
 - vk/78a5-analyze-and-redu
@@ -193,3 +213,4 @@ and the queue races.
 - vk/2b38-vas-1140-seriali
 - vk/86c6-vas-1352-event-d
 - vk/bf7d-worker-computes
+- VAS-1458 (`vk/72af-push-workspace-s`)

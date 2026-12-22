@@ -248,8 +248,8 @@ The Polling group takes its signal from
 `WorkspaceSummary.has_running_poller`, mapped to `hasRunningPoller` by
 `useWorkspaces`. The summary query joins executions through **all sessions**
 of each workspace; inspecting only the latest session loses older live loops.
-It reuses the existing 15-second summary refresh rather than adding one
-execution subscription per sidebar row.
+Poller state uses the bulk HTTP refresh every 60 seconds and on invalidation.
+Live diff-count patches leave that state intact.
 
 A poller is a running `backgroundhelper` whose root action is
 `ScriptRequest` with object-valued `typ.poller` metadata. A sleeping interval
@@ -565,3 +565,5 @@ the first had stopped seeing.
 - vk/603d-prevent-stuck-jo
 
 - vk/5ae4-pollers-add-a-ti
+
+- VAS-1458 (`vk/72af-push-workspace-s`)
