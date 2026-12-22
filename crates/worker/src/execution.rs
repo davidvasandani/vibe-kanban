@@ -1199,6 +1199,18 @@ impl ExecutionSupervisor {
         summaries
     }
 
+    /// Heartbeats repeat all retained jobs. Keep the one-shot diff payload
+    /// in terminal events, recovery records and explicit inventory only.
+    pub(crate) async fn heartbeat_inventory(&self) -> Vec<JobSummary> {
+        let mut jobs = self.inventory().await;
+        for job in &mut jobs {
+            if let Some(terminal) = &mut job.terminal {
+                terminal.diff_stats = None;
+            }
+        }
+        jobs
+    }
+
     pub async fn active_execution_count(&self) -> u32 {
         let jobs = self.jobs.read().await.values().cloned().collect::<Vec<_>>();
         let mut active = 0_u32;
@@ -3219,6 +3231,13 @@ mod tests {
             (2, 2, 1)
         );
         assert_eq!(stats.dirty_repos, ["dirty"]);
+        let heartbeat = serde_json::to_value(supervisor.heartbeat_inventory().await).unwrap();
+        assert!(heartbeat[0]["terminal"].get("diff_stats").is_none());
+        assert_eq!(heartbeat[0]["terminal"]["exit_code"], 0);
+        assert_eq!(
+            supervisor.inventory().await[0].terminal.as_ref(),
+            Some(terminal)
+        );
     }
 
     #[tokio::test]

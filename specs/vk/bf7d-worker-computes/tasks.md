@@ -28,5 +28,7 @@
 
 - [x] T016 Skip advisory work on failed exit checkpoints and compare Git status settings including case matching and global attributes.
 
+- [x] T017 Omit per-turn stats from recurring heartbeat copies while retaining evidence for explicit replay and recovery.
+
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.
