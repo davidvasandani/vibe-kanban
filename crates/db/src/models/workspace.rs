@@ -207,9 +207,9 @@ impl WorkspacePlacement {
 
     /// Heavy workspaces currently counted against each worker (VAS-1460).
     ///
-    /// Claimed affinity migrations older than
-    /// [`AFFINITY_CLAIM_ABANDONED_MINUTES`] that the affinity route would
-    /// expire are not counted.
+    /// Claimed affinity migrations that the affinity route would expire as
+    /// abandoned ([`AFFINITY_CLAIM_ABANDONED_MINUTES`]) are not counted;
+    /// restart migrations awaiting recovery are counted until they commit.
     ///
     /// A workspace counts when it is not archived and its stored
     /// `placement_constraints` say `heavy`, and either
@@ -261,13 +261,14 @@ impl WorkspacePlacement {
               JOIN workspaces w ON w.id = op.workspace_id
               WHERE op.status = 'claimed'
                 AND op.selected_worker_node_id IS NOT NULL
-                -- A claim the affinity route would expire as abandoned
-                -- (same rule as its `expire_abandoned_operations`) reserves
-                -- nothing, and no claim reserves beyond the activity window.
-                AND julianday(op.updated_at) >= julianday(?1)
-                AND NOT (
-                  (op.restart_running = 0 OR op.source_execution_id IS NULL)
-                  AND op.updated_at <= datetime('now', ?3 || ' minutes')
+                -- A restart migration with a source execution never expires:
+                -- it waits for recovery to commit its target, so it reserves
+                -- that target until then. Any other claim the affinity route
+                -- would expire as abandoned (same rule as its
+                -- `expire_abandoned_operations`) reserves nothing.
+                AND (
+                  (op.restart_running = 1 AND op.source_execution_id IS NOT NULL)
+                  OR op.updated_at > datetime('now', ?3 || ' minutes')
                 )
                 AND w.archived = FALSE
                 AND json_extract(
@@ -2281,11 +2282,12 @@ mod tests {
         )
         .await
         .unwrap();
+        let execution_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO execution_processes (id, session_id, run_reason, status, started_at)
              VALUES (?, ?, 'codingagent', 'running', datetime('now', '-4 hours'))",
         )
-        .bind(Uuid::new_v4())
+        .bind(execution_id)
         .bind(session_id)
         .execute(&pool)
         .await
@@ -2386,6 +2388,38 @@ mod tests {
                 .unwrap()
                 .get(&target_id),
             None
+        );
+
+        // A restart migration awaiting recovery keeps reserving its target
+        // however long recovery takes.
+        sqlx::query(
+            "UPDATE workspace_affinity_operations
+             SET restart_running = 1, source_execution_id = NULL,
+                 updated_at = datetime('now', '-5 hours')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                .await
+                .unwrap()
+                .get(&target_id),
+            None,
+            "a restart claim without a source execution can be expired"
+        );
+        sqlx::query("UPDATE workspace_affinity_operations SET source_execution_id = ?")
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                .await
+                .unwrap()
+                .get(&target_id),
+            Some(&1),
+            "a restart claim awaiting recovery reserves its target"
         );
 
         // Legacy placements get their scheduled demand recorded on a

@@ -549,6 +549,14 @@ async fn replay_operation(
     }
 }
 
+/// What the scheduler decided for this move, recorded with the claim so heavy
+/// counts and recovery see the same demand and explanation (VAS-1460).
+#[derive(Clone, Copy, Default)]
+struct ClaimedSchedule<'a> {
+    constraints: Option<&'a serde_json::Value>,
+    reason: Option<&'a str>,
+}
+
 async fn claim_operation(
     pool: &sqlx::SqlitePool,
     operation_id: Uuid,
@@ -556,14 +564,14 @@ async fn claim_operation(
     request: &UpdateWorkspaceAffinityRequest,
     source_execution_id: Option<Uuid>,
     selected_worker_node_id: Option<Uuid>,
-    placement_constraints: Option<&serde_json::Value>,
+    scheduled: ClaimedSchedule<'_>,
 ) -> Result<(), ApiError> {
     let inserted = sqlx::query(
         r#"INSERT OR IGNORE INTO workspace_affinity_operations
            (operation_id, workspace_id, source_execution_id, requested_worker_node_id,
             run_on_coordinator, restart_running, selected_worker_node_id,
-            placement_constraints)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+            placement_constraints, placement_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(operation_id)
     .bind(workspace_id)
@@ -572,7 +580,8 @@ async fn claim_operation(
     .bind(request.run_on_coordinator)
     .bind(request.restart_running)
     .bind(selected_worker_node_id)
-    .bind(placement_constraints.map(sqlx::types::Json))
+    .bind(scheduled.constraints.map(sqlx::types::Json))
+    .bind(scheduled.reason)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -686,6 +695,7 @@ pub async fn update_workspace_affinity(
     let mut resuming_operation_id = None;
     let mut resumed_target_worker_id = None;
     let mut resumed_constraints: Option<serde_json::Value> = None;
+    let mut resumed_reason: Option<String> = None;
     if let Some((
         active_operation_id,
         stored_worker_id,
@@ -695,6 +705,7 @@ pub async fn update_workspace_affinity(
         selected_worker_node_id,
         stale,
         claimed_constraints,
+        claimed_reason,
     )) = sqlx::query_as::<
         _,
         (
@@ -706,12 +717,13 @@ pub async fn update_workspace_affinity(
             Option<Uuid>,
             bool,
             Option<sqlx::types::Json<serde_json::Value>>,
+            Option<String>,
         ),
     >(
         r#"SELECT operation_id, requested_worker_node_id, run_on_coordinator,
                   restart_running, source_execution_id, selected_worker_node_id,
                   updated_at <= datetime('now', '-10 minutes'),
-                  placement_constraints
+                  placement_constraints, placement_reason
            FROM workspace_affinity_operations
            WHERE workspace_id = ? AND status = 'claimed'"#,
     )
@@ -737,6 +749,7 @@ pub async fn update_workspace_affinity(
             resuming_operation_id = Some(active_operation_id);
             resumed_target_worker_id = selected_worker_node_id;
             resumed_constraints = claimed_constraints.map(|value| value.0);
+            resumed_reason = claimed_reason;
         } else {
             return Err(ApiError::Conflict(
                 "A server affinity migration is already in progress for this workspace".into(),
@@ -878,11 +891,13 @@ pub async fn update_workspace_affinity(
                 now,
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        // A resumed operation keeps the target it already claimed; a fresh
-        // decision's reason could name a different worker.
-        if resumed_target_worker_id.is_none() {
-            scheduled_reason = Some(decision.reason);
-        }
+        // A resumed operation keeps the target it already claimed and the
+        // reason recorded with it; a fresh decision could name another worker.
+        scheduled_reason = if resumed_target_worker_id.is_some() {
+            resumed_reason.clone()
+        } else {
+            Some(decision.reason)
+        };
         scheduled_demand = Some(demand);
         Some(decision.worker.id)
     };
@@ -994,7 +1009,10 @@ pub async fn update_workspace_affinity(
             &request,
             running.first().map(|process| process.id),
             target_worker_node_id,
-            scheduled_constraints.as_ref(),
+            ClaimedSchedule {
+                constraints: scheduled_constraints.as_ref(),
+                reason: scheduled_reason.as_deref(),
+            },
         )
         .await?;
     }
