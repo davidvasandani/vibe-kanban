@@ -113,15 +113,14 @@ pub async fn start_review(
         None,
     );
 
-    let execution_process = deployment
-        .container()
-        .start_execution(
-            &workspace,
-            &session,
-            &action,
-            &ExecutionProcessRunReason::CodingAgent,
-        )
-        .await?;
+    let execution_process = super::start_if_idle(
+        &deployment,
+        &workspace,
+        &session,
+        &action,
+        ExecutionProcessRunReason::CodingAgent,
+    )
+    .await?;
 
     deployment
         .track_if_analytics_allowed(

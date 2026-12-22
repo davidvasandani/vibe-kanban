@@ -401,6 +401,8 @@
       "send": "Enviar",
       "sending": "Enviando",
       "queue": "Poner en cola",
+      "interrupt": "Interrumpir y enviar",
+      "interrupting": "Interrumpiendo…",
       "cancelQueue": "Cancelar cola",
       "requestChanges": "Solicitar cambios",
       "approve": "Aprobar",

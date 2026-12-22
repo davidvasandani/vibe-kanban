@@ -140,6 +140,8 @@
       "send": "Envoyer",
       "sending": "Envoi en cours",
       "queue": "File d'attente",
+      "interrupt": "Interrompre et envoyer",
+      "interrupting": "Interruption…",
       "cancelQueue": "Annuler la file",
       "requestChanges": "Demander des modifications",
       "approve": "Approuver",

@@ -1834,3 +1834,10 @@ worktree (process start/exit, VK git operations, target-ref moves) and by a chea
 stat fingerprint, never by a bare timer; they are single-flight per workspace, bounded
 in concurrency process-wide, and invalidation always beats an in-flight result.
 Direct safety checks (e.g. archive cleanliness) keep calling git directly.
+
+## Review for vk/ee9d-support-queue-or
+
+Applied `/speckit.constitution`. II, III, IV, XII and XVIII cover this
+feature. Test both delivery choices in the shared composer. Keep the
+interruption scoped to the selected execution and require confirmed
+settlement before submitting a replacement turn. Existing principles suffice.

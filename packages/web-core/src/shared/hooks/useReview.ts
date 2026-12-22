@@ -26,6 +26,8 @@ interface ReviewContextType {
   updateComment: (id: string, text: string) => void;
   deleteComment: (id: string) => void;
   clearComments: () => void;
+  /** Removes the unchanged comments from the render that began the send. */
+  clearSubmittedComments: () => void;
   setDraft: (key: string, draft: ReviewDraft | null) => void;
   generateReviewMarkdown: () => string;
 }

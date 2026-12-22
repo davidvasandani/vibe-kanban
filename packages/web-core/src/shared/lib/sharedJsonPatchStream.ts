@@ -366,6 +366,16 @@ export function acquireSharedJsonPatchStream<T extends object>(
   return created;
 }
 
+/** A completed write can precede its WebSocket event. New subscribers
+ * need a fresh snapshot. Existing subscribers keep their socket until they
+ * unsubscribe, at which point the usual linger timer closes it. */
+export function invalidateSharedJsonPatchStream(
+  endpoint: string,
+  hostId: string | null
+) {
+  registry.delete(sharedJsonPatchStreamKey(endpoint, undefined, hostId));
+}
+
 /** Close and forget every shared stream. Tests only. */
 export function resetSharedJsonPatchStreamsForTests() {
   for (const stream of registry.values()) {
