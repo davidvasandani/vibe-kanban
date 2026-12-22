@@ -202,11 +202,17 @@ impl WorkspacePlacement {
 
     /// Heavy workspaces currently counted against each worker (VAS-1460).
     ///
-    /// A workspace counts when it is not archived, is still assigned to the
-    /// worker in a live placement state, its stored `placement_constraints`
-    /// say `heavy`, and it was placed since `since`, has a running (or
-    /// indeterminate) execution, or had an execution start or finish since
-    /// `since`. `exclude` leaves out a workspace being re-placed so it does
+    /// A workspace counts when it is not archived and its stored
+    /// `placement_constraints` say `heavy`, and either
+    /// - it is assigned to the worker in a live placement state and was placed
+    ///   since `since`, has a running (or indeterminate) execution, or had an
+    ///   execution start or finish since `since`; or
+    /// - a claimed affinity migration is moving it to the worker. That target
+    ///   is durable before the old execution is stopped, so a placement made
+    ///   meanwhile already sees the incoming workspace.
+    ///
+    /// A workspace mid-migration counts on both workers, which errs toward
+    /// headroom. `exclude` leaves out a workspace being re-placed so it does
     /// not count against itself.
     pub async fn heavy_counts_by_worker(
         pool: &SqlitePool,
@@ -217,28 +223,40 @@ impl WorkspacePlacement {
         // value is RFC 3339; `julianday` compares both formats correctly.
         let rows: Vec<(Uuid, i64)> = sqlx::query_as(
             r#"
-            SELECT w.worker_node_id, COUNT(*)
-            FROM workspaces w
-            WHERE w.archived = FALSE
-              AND w.worker_node_id IS NOT NULL
-              AND w.placement_state IN ('reserved', 'provisioning', 'ready')
-              AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
-              AND (?2 IS NULL OR w.id != ?2)
-              AND (
-                julianday(w.placed_at) >= julianday(?1)
-                OR EXISTS (
-                  SELECT 1
-                  FROM sessions s
-                  JOIN execution_processes ep ON ep.session_id = s.id
-                  WHERE s.workspace_id = w.id
-                    AND (
-                      ep.status IN ('running', 'indeterminate')
-                      OR julianday(ep.started_at) >= julianday(?1)
-                      OR julianday(ep.completed_at) >= julianday(?1)
-                    )
+            SELECT worker_node_id, COUNT(DISTINCT workspace_id)
+            FROM (
+              SELECT w.id AS workspace_id, w.worker_node_id AS worker_node_id
+              FROM workspaces w
+              WHERE w.archived = FALSE
+                AND w.worker_node_id IS NOT NULL
+                AND w.placement_state IN ('reserved', 'provisioning', 'ready')
+                AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
+                AND (?2 IS NULL OR w.id != ?2)
+                AND (
+                  julianday(w.placed_at) >= julianday(?1)
+                  OR EXISTS (
+                    SELECT 1
+                    FROM sessions s
+                    JOIN execution_processes ep ON ep.session_id = s.id
+                    WHERE s.workspace_id = w.id
+                      AND (
+                        ep.status IN ('running', 'indeterminate')
+                        OR julianday(ep.started_at) >= julianday(?1)
+                        OR julianday(ep.completed_at) >= julianday(?1)
+                      )
+                  )
                 )
-              )
-            GROUP BY w.worker_node_id
+              UNION
+              SELECT w.id, op.selected_worker_node_id
+              FROM workspace_affinity_operations op
+              JOIN workspaces w ON w.id = op.workspace_id
+              WHERE op.status = 'claimed'
+                AND op.selected_worker_node_id IS NOT NULL
+                AND w.archived = FALSE
+                AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
+                AND (?2 IS NULL OR w.id != ?2)
+            )
+            GROUP BY worker_node_id
             "#,
         )
         .bind(since)
@@ -251,6 +269,28 @@ impl WorkspacePlacement {
                 (worker_node_id, u32::try_from(count).unwrap_or(u32::MAX))
             })
             .collect())
+    }
+
+    /// Record the demand used to place a workspace that predates
+    /// VAS-1460 (no stored constraints), so later heavy counts and the
+    /// placement view see it. Existing constraints are left untouched.
+    pub async fn record_constraints_if_missing(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+        constraints: &serde_json::Value,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET placement_constraints = ?
+            WHERE id = ? AND placement_constraints IS NULL
+            "#,
+        )
+        .bind(Json(constraints))
+        .bind(workspace_id)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn reserve(
@@ -2256,6 +2296,80 @@ mod tests {
                 .copied(),
             Some(1)
         );
+
+        // A claimed affinity migration counts on its target worker too.
+        let target_id = Uuid::new_v4();
+        WorkerNode::upsert_heartbeat(
+            &pool,
+            &UpsertWorkerNode {
+                id: target_id,
+                hostname: "think1".into(),
+                worker_version: "1".into(),
+                vibe_version: "1".into(),
+                capabilities: serde_json::json!({}),
+                resource_snapshot: serde_json::json!({}),
+                labels: serde_json::json!({}),
+                mount_status: WorkerMountStatus::Healthy,
+                mount_message: None,
+                heartbeat_at: now,
+                lease_expires_at: now + chrono::Duration::seconds(30),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_affinity_operations
+               (operation_id, workspace_id, restart_running, selected_worker_node_id)
+             VALUES (?, ?, 0, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fresh)
+        .bind(target_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let counts = WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+            .await
+            .unwrap();
+        assert_eq!(counts.get(&target_id), Some(&1));
+        assert_eq!(counts.get(&worker_id), Some(&2));
+
+        // Legacy placements get their derived demand recorded once.
+        let legacy = place(serde_json::Value::Null).await;
+        sqlx::query("UPDATE workspaces SET placement_constraints = NULL WHERE id = ?")
+            .bind(legacy)
+            .execute(&pool)
+            .await
+            .unwrap();
+        WorkspacePlacement::record_constraints_if_missing(&pool, legacy, &heavy)
+            .await
+            .unwrap();
+        WorkspacePlacement::record_constraints_if_missing(
+            &pool,
+            legacy,
+            &serde_json::json!({"resource_class": "normal"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            WorkspacePlacement::find(&pool, legacy)
+                .await
+                .unwrap()
+                .unwrap()
+                .placement_constraints
+                .map(|value| value.0),
+            Some(heavy.clone())
+        );
+        assert_eq!(count().await, 3);
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(legacy)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workspace_affinity_operations SET status = 'completed'")
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Archived workspaces never count.
         sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")

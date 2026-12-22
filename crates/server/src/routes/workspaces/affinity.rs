@@ -25,7 +25,7 @@ use executors::{
 };
 use serde::{Deserialize, Serialize};
 use services::services::{
-    cluster::{PlacementDemand, demand::HEAVY_ACTIVITY_WINDOW},
+    cluster::{PLACEMENT_LOCK, PlacementDemand, demand::HEAVY_ACTIVITY_WINDOW},
     container::ContainerService,
 };
 use ts_rs::TS;
@@ -811,6 +811,17 @@ pub async fn update_workspace_affinity(
         .map(executor_config)
         .transpose()?;
     let mut scheduled_reason = None;
+    let mut scheduled_demand = None;
+    // A new (not resumed) move to a worker selects and then durably claims
+    // its target under the placement lock, the same lock creation uses, so a
+    // concurrent placement counts this workspace on its new worker. Released
+    // right after the claim: never held across process teardown or dispatch.
+    let placement_guard =
+        if intent != AffinityIntent::Coordinator && resuming_operation_id.is_none() {
+            Some(PLACEMENT_LOCK.lock().await)
+        } else {
+            None
+        };
     let scheduled_target_worker_node_id = if intent == AffinityIntent::Coordinator {
         None
     } else {
@@ -854,7 +865,12 @@ pub async fn update_workspace_affinity(
                 now,
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        scheduled_reason = Some(decision.reason);
+        // A resumed operation keeps the target it already claimed; a fresh
+        // decision's reason could name a different worker.
+        if resumed_target_worker_id.is_none() {
+            scheduled_reason = Some(decision.reason);
+        }
+        scheduled_demand = Some(demand);
         Some(decision.worker.id)
     };
     let target_worker_node_id = resumed_target_worker_id.or(scheduled_target_worker_node_id);
@@ -954,6 +970,16 @@ pub async fn update_workspace_affinity(
     }
 
     if resuming_operation_id.is_none() {
+        // Placements from before VAS-1460 carry no demand; record the demand
+        // this move was scheduled with so heavy counts include the workspace.
+        if let Some(demand) = scheduled_demand {
+            WorkspacePlacement::record_constraints_if_missing(
+                pool,
+                workspace.id,
+                &demand.to_constraints(),
+            )
+            .await?;
+        }
         claim_operation(
             pool,
             operation_id,
@@ -964,6 +990,7 @@ pub async fn update_workspace_affinity(
         )
         .await?;
     }
+    drop(placement_guard);
 
     let result = async {
         // The claim serializes coordinators, but validation above happened

@@ -359,7 +359,17 @@ export function ReposSettingsSection({
     setSuccess(false);
 
     try {
-      const peak = parseGibInput(draft.expected_peak_memory_gib);
+      // Send the peak only when its text was edited: the field shows a
+      // rounded GiB value, and re-sending it would rewrite the stored bytes.
+      const peakEdited =
+        draft.expected_peak_memory_gib !==
+        peakBytesToGibInput(selectedRepo.expected_peak_memory_bytes);
+      const peak = peakEdited
+        ? parseGibInput(draft.expected_peak_memory_gib)
+        : ({
+            ok: true,
+            bytes: selectedRepo.expected_peak_memory_bytes,
+          } as const);
       if (!peak.ok) {
         setError(t('settings.repos.resourceClass.peak.invalid'));
         return;
@@ -376,7 +386,7 @@ export function ReposSettingsSection({
         parallel_setup_script: draft.parallel_setup_script,
         dev_server_script: draft.dev_server_script.trim() || null,
         resource_class: draft.resource_class,
-        expected_peak_memory_bytes: peak.bytes,
+        ...(peakEdited ? { expected_peak_memory_bytes: peak.bytes } : {}),
       };
 
       if (!machineClient) {

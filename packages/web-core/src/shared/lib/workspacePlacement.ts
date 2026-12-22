@@ -68,9 +68,15 @@ export function formatGib(gib: number): string {
   return String(Math.round(gib * 10) / 10);
 }
 
-/** A repo's stored peak (bytes) as the GiB text shown in settings. */
+/**
+ * A repo's stored peak (bytes) as the GiB text shown in settings. Keeps up
+ * to three decimals; settings only send the peak back when this text was
+ * edited, so display rounding never rewrites a stored value.
+ */
 export function peakBytesToGibInput(bytes: number | null): string {
-  return bytes === null ? '' : formatGib(bytes / BYTES_PER_GIB);
+  return bytes === null
+    ? ''
+    : String(Math.round((bytes / BYTES_PER_GIB) * 1000) / 1000);
 }
 
 /**

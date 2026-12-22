@@ -157,7 +157,21 @@ impl WorkerScheduler {
         };
 
         let peak = peak_bytes as f64;
-        let candidates: Vec<(&WorkerNode, HeavyFit, f64)> = eligible
+        // A worker refusing admission would reject the first dispatch. Rank
+        // memory only among accepting workers when any exist, so a refusing
+        // node cannot win just because it is the only one with headroom; keep
+        // it as a last resort so placement still never fails.
+        let accepting: Vec<&WorkerNode> = eligible
+            .iter()
+            .copied()
+            .filter(|worker| !refusing_admission(worker))
+            .collect();
+        let pool = if accepting.is_empty() {
+            eligible
+        } else {
+            accepting
+        };
+        let candidates: Vec<(&WorkerNode, HeavyFit, f64)> = pool
             .into_iter()
             .map(|worker| {
                 let fit = heavy_fit(worker, peak, heavy_load);
@@ -175,7 +189,7 @@ impl WorkerScheduler {
             return Ok(PlacementDecision {
                 worker,
                 reason: format!(
-                    "heavy workspace (peak {} GiB): {} had the most memory headroom ({} GiB after placement, {} heavy already)",
+                    "heavy workspace (peak {} GiB): placed on {}, the best memory-weighted score among workers with heavy headroom ({} GiB headroom after placement, {} heavy already)",
                     format_gib(peak),
                     worker.hostname,
                     format_gib(fit.headroom_bytes),
@@ -207,8 +221,9 @@ impl WorkerScheduler {
         Ok(PlacementDecision {
             worker,
             reason: format!(
-                "no worker had heavy headroom; placed on largest ({}, {} GiB total, {} heavy already, peak {} GiB)",
+                "no worker had heavy headroom; placed on {}, the least over-committed ({} GiB headroom after placement, {} GiB total, {} heavy already, peak {} GiB)",
                 worker.hostname,
+                format_gib(fit.headroom_bytes),
                 fit.total_memory_bytes
                     .map_or_else(|| "unknown".to_owned(), format_gib),
                 fit.existing,
@@ -233,12 +248,7 @@ impl WorkerScheduler {
         // the workspace's first dispatch; rank it after every other eligible
         // worker, but keep it eligible so placement never fails merely
         // because every node is busy.
-        let refusing = worker
-            .resource_snapshot
-            .get("admission_refusing")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        let penalty = if refusing {
+        let penalty = if refusing_admission(worker) {
             ADMISSION_REFUSING_PENALTY
         } else {
             0.0
@@ -253,6 +263,14 @@ impl WorkerScheduler {
             _ => f64::INFINITY,
         }
     }
+}
+
+fn refusing_admission(worker: &WorkerNode) -> bool {
+    worker
+        .resource_snapshot
+        .get("admission_refusing")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
 }
 
 fn heavy_fit(worker: &WorkerNode, peak: f64, heavy_load: &HashMap<Uuid, u32>) -> HeavyFit {
@@ -819,9 +837,9 @@ mod tests {
             .unwrap();
         assert_eq!(first.worker.id, think1, "{}", first.reason);
         assert!(
-            first.reason.starts_with(
-                "heavy workspace (peak 10.0 GiB): think1 had the most memory headroom"
-            ),
+            first
+                .reason
+                .starts_with("heavy workspace (peak 10.0 GiB): placed on think1,"),
             "{}",
             first.reason
         );
@@ -876,8 +894,8 @@ mod tests {
         assert_eq!(decision.worker.id, workers[0].id);
         assert_eq!(
             decision.reason,
-            "no worker had heavy headroom; placed on largest \
-             (think1, 63.0 GiB total, 4 heavy already, peak 10.0 GiB)"
+            "no worker had heavy headroom; placed on think1, the least over-committed \
+             (-5.9 GiB headroom after placement, 63.0 GiB total, 4 heavy already, peak 10.0 GiB)"
         );
 
         // A peak larger than any node's budget still places.
@@ -977,6 +995,23 @@ mod tests {
             .place(&workers, "codex", None, HEAVY, &HashMap::new(), now)
             .unwrap();
         assert_eq!(decision.worker.id, workers[1].id, "{}", decision.reason);
+
+        // Even when only the refusing worker has heavy headroom, an accepting
+        // worker wins (as the no-fit fallback) over a node that would reject
+        // the first dispatch.
+        let full = HashMap::from([(workers[1].id, 1)]);
+        let decision = scheduler
+            .place(&workers, "codex", None, HEAVY, &full, now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[1].id, "{}", decision.reason);
+        assert!(decision.reason.starts_with("no worker had heavy headroom"));
+
+        // A refusing worker is still used when it is the only one.
+        let only = [workers[0].clone()];
+        let decision = scheduler
+            .place(&only, "codex", None, HEAVY, &HashMap::new(), now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[0].id);
 
         // Two equal large nodes: the one under memory pressure loses.
         let calm = sized(

@@ -60,6 +60,7 @@ describe('peak GiB settings field', () => {
     expect(peakBytesToGibInput(null)).toBe('');
     expect(peakBytesToGibInput(10 * BYTES_PER_GIB)).toBe('10');
     expect(peakBytesToGibInput(1.5 * BYTES_PER_GIB)).toBe('1.5');
+    expect(peakBytesToGibInput(10.25 * BYTES_PER_GIB)).toBe('10.25');
     expect(parseGibInput(' ')).toEqual({ ok: true, bytes: null });
     expect(parseGibInput('12')).toEqual({
       ok: true,

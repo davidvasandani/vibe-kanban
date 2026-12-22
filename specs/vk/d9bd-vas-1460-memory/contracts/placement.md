@@ -17,8 +17,8 @@
 |---|---|
 | Manual | `manual worker selection` (unchanged) |
 | Normal automatic | `automatic scheduler selection` (unchanged) |
-| Heavy, fits | `heavy workspace (peak {P} GiB): {host} had the most memory headroom ({H} GiB after placement, {n} heavy already)` |
-| Heavy, none fits | `no worker had heavy headroom; placed on largest ({host}, {T} GiB total, {n} heavy already, peak {P} GiB)` |
+| Heavy, fits | `heavy workspace (peak {P} GiB): placed on {host}, the best memory-weighted score among workers with heavy headroom ({H} GiB headroom after placement, {n} heavy already)` |
+| Heavy, none fits | `no worker had heavy headroom; placed on {host}, the least over-committed ({H} GiB headroom after placement, {T} GiB total, {n} heavy already, peak {P} GiB)` |
 
 When total memory is unknown, `{T}` reads `unknown`.
 
