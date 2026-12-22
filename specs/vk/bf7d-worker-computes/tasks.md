@@ -24,5 +24,7 @@
 
 - [x] T014 Reject nonregular Git pointers and route repository-specific host ignore rules and conditional includes to fallback.
 
+- [x] T015 Isolate blocking Git library reads in a bounded worker subprocess and cover loose-ref pipes and command-line status overrides.
+
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.

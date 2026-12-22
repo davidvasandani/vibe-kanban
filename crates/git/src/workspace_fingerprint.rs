@@ -124,7 +124,42 @@ fn status_settings(config: &git2::Config, default_ignore: PathBuf) -> Stamp {
     }
 }
 
+// Git's command-line environment takes precedence over config files.
+// Ignore credential routing and safe.directory, which are node-specific
+// in the cluster. Do not include any raw environment values in evidence.
+fn status_override(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "core.",
+        "status.",
+        "diff.",
+        "filter.",
+        "include.",
+        "includeif.",
+        "submodule.",
+        "extensions.",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+}
+
 fn global_status_stamp() -> Stamp {
+    if let Some(parameters) = std::env::var_os("GIT_CONFIG_PARAMETERS")
+        && status_override(parameters.to_str()?)
+    {
+        return None;
+    }
+    if let Some(count) = std::env::var_os("GIT_CONFIG_COUNT") {
+        let count = count.to_str()?.parse::<usize>().ok()?;
+        if count > 1024
+            || (0..count).any(|i| {
+                std::env::var(format!("GIT_CONFIG_KEY_{i}"))
+                    .map_or(true, |key| status_override(&key))
+            })
+        {
+            return None;
+        }
+    }
     // libgit2's default config search doesn't honor these CLI overrides.
     if [
         "GIT_CONFIG_GLOBAL",
@@ -218,6 +253,17 @@ mod tests {
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn environment_override_check_allows_service_routing_only_for_unrelated_keys() {
+        assert!(status_override("STATUS.showUntrackedFiles"));
+        assert!(status_override("'core.excludesFile'='/private/rules'"));
+        assert!(status_override("'includeIf.gitdir:/host/.path=x'"));
+        assert!(!status_override("safe.directory"));
+        assert!(!status_override(
+            "'credential.https://github.com/org.helper='"
+        ));
     }
 
     #[test]

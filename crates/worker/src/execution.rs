@@ -1845,30 +1845,66 @@ async fn set_state(job: &WorkerJob, state: JobState, payload: ExecutionEventPayl
     job.transition(state, payload).await;
 }
 
+#[derive(Deserialize, serde::Serialize)]
 struct TurnDiff {
     shared_root: PathBuf,
     workspace: PathBuf,
     targets: BTreeMap<String, String>,
 }
 
+/// Private worker subprocess mode. Blocking libgit2 reads cannot be
+/// cancelled by dropping a future, so isolate the entire scan.
+pub fn run_turn_diff() -> anyhow::Result<()> {
+    let (diff, budget): (TurnDiff, Duration) = serde_json::from_reader(std::io::stdin().lock())?;
+    let deadline = std::time::Instant::now() + budget.min(TurnDiff::BUDGET);
+    serde_json::to_writer(std::io::stdout().lock(), &diff.scan(deadline))?;
+    Ok(())
+}
+
 impl TurnDiff {
-    /// Hold the permit in the blocking task. A slow filesystem call may
-    /// outlive the timeout, but cannot pile up more scans on this worker.
+    const BUDGET: Duration = Duration::from_secs(15);
+
     async fn compute(self) -> Option<WorkerDiffStats> {
         static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        const BUDGET: Duration = Duration::from_secs(15);
-        let deadline = std::time::Instant::now() + BUDGET;
-        tokio::time::timeout(BUDGET, async move {
-            let permit = SCAN.acquire().await.ok()?;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                self.scan(deadline)
-            })
-            .await
-            .ok()?
+        let deadline = std::time::Instant::now() + Self::BUDGET;
+        tokio::time::timeout(Self::BUDGET, async move {
+            let _permit = SCAN.acquire().await.ok()?;
+            self.isolated_scan(deadline).await
         })
         .await
         .ok()?
+    }
+
+    #[cfg(not(test))]
+    async fn isolated_scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        use tokio::io::AsyncWriteExt;
+        let mut child = Command::new(std::env::current_exe().ok()?)
+            .arg("--worker-turn-diff")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        // Give Git's own process-group timeouts a head start over the
+        // outer timeout, which can also terminate a wedged libgit2 read.
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())?
+            .checked_sub(Duration::from_secs(1))?;
+        let request = serde_json::to_vec(&(self, remaining)).ok()?;
+        child.stdin.take()?.write_all(&request).await.ok()?;
+        let output = child.wait_with_output().await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&output.stdout).ok()?
+    }
+
+    // The unit test executable is a Rust test harness, not the worker binary.
+    #[cfg(test)]
+    async fn isolated_scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        tokio::task::spawn_blocking(move || self.scan(deadline))
+            .await
+            .ok()?
     }
 
     fn worktree(&self, name: &str, deadline: std::time::Instant) -> Option<PathBuf> {
@@ -3280,19 +3316,21 @@ mod tests {
     async fn turn_diff_rejects_fifo_and_releases_the_scan_permit() {
         let (_temp, supervisor, workspace) = fixture();
         fs::create_dir(workspace.join("repo")).unwrap();
-        for script in ["mkfifo repo/.git", "rm repo/.git"] {
-            let mut request = dispatch(&workspace, script, script);
-            request.diff_targets = Some(if script.starts_with("mkfifo") {
-                BTreeMap::from([("repo".into(), "main".into())])
-            } else {
-                BTreeMap::new()
-            });
-            let id = request.execution_id;
-            supervisor.dispatch(request).await.unwrap();
-            let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
-            assert_eq!(terminal.exit_code, Some(0));
-            assert_eq!(terminal.diff_stats.is_none(), script.starts_with("mkfifo"));
-        }
+        let mut request = dispatch(&workspace, "fifo", "mkfifo repo/.git");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+
+        fs::remove_file(workspace.join("repo/.git")).unwrap();
+        let mut request = dispatch(&workspace, "healthy", "exit 0");
+        request.diff_targets = Some(BTreeMap::new());
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert!(terminal.diff_stats.is_some());
     }
 
     #[tokio::test]
