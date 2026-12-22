@@ -212,7 +212,7 @@ impl WorkerScheduler {
             return Ok(PlacementDecision {
                 worker,
                 reason: format!(
-                    "heavy workspace (peak {} GiB): placed on {}, the best memory-weighted score among workers with heavy headroom ({})",
+                    "heavy workspace (peak {} GiB): placed on {}, the best memory-weighted score among workers within the heavy memory budget ({})",
                     format_gib(peak),
                     worker.hostname,
                     fit.describe(),
