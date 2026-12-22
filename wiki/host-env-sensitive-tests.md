@@ -20,6 +20,15 @@ Running checks in a VK turn:
 - `run_in_background` is blocked inside VK turns. Run the command in the
   foreground with `timeout`, or use `spawn_poller`.
 
+Building in a VK turn:
+- The shared NFS `target/` can make rustc or lld die with SIGBUS (signal 7).
+  Use a local `CARGO_TARGET_DIR` under `/tmp` instead.
+- Keep that local target small with `CARGO_PROFILE_DEV_DEBUG=0`,
+  `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_INCREMENTAL=0`. A full debug target
+  reached 36 GB and filled a worker's root disk.
+- Delete the local target when done.
+
 ## Contributed by
 
 - `vk/2e22-disable-agent`
+- `vk/d9bd-vas-1460-memory`
