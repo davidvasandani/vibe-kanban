@@ -587,6 +587,8 @@ mod admission_tests {
             }
             assert!(!queue.is_workspace_mcp_restart(session));
             assert!(!queue.has_mcp_restart(session));
+            // A parallel setup script exits last, without a successful agent turn.
+            assert!(queue.take_for_finalization(session, false).is_none());
             let retry = queue.reserve_mcp_restart(session, data("retry"));
             let message = queue.take_mcp_restart(session, retry).unwrap();
             assert_eq!(message.data.message, "user");

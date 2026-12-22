@@ -357,7 +357,8 @@ use Stop. The insert reports when history owns the prompt so a failed restart
 restores only unrecorded user input. A failed teardown preserves the message
 through delayed killed-turn finalization. Explicit cancellation discards it.
 A finalizer that skips launch after an indeterminate exit must also finish
-the claim so the next restart can use the restored message.
+the claim so the next restart can use the restored message. Parallel setup
+completion alone cannot authorize consuming restored input.
 Test the boundaries in `abandoned_start_tests`, `unlaunched_terminalization_tests`
 and `queued_message::admission_tests`.
 

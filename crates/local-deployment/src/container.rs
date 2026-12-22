@@ -4397,7 +4397,12 @@ impl LocalContainerService {
         self.queued_message_service
             .wait_for_restart_resolution(ctx.session.id)
             .await;
-        if let Some(queued) = self.queued_message_service.take_queued(ctx.session.id) {
+        // Parallel setup finishing does not prove that an indeterminate
+        // agent exited. Leave restored input for an explicit retry.
+        if let Some(queued) = self
+            .queued_message_service
+            .take_for_finalization(ctx.session.id, false)
+        {
             if self.start_queued_follow_up_message(ctx, &queued).await {
                 return;
             }
