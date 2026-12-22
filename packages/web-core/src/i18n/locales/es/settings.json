@@ -739,7 +739,8 @@
           "label": "Memoria máxima esperada (GiB)",
           "helper": "Memoria máxima que necesita un espacio de trabajo de este repositorio. Déjalo vacío para usar el valor predeterminado de 10 GiB.",
           "invalid": "La memoria máxima esperada debe ser un número positivo de GiB."
-        }
+        },
+        "unsupported": "Este servidor no guardó la clase de recursos. Puede que ejecute una versión anterior de Vibe Kanban; actualízalo e inténtalo de nuevo."
       }
     },
     "relay": {

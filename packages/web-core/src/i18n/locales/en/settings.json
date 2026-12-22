@@ -760,7 +760,8 @@
           "label": "Expected peak memory (GiB)",
           "helper": "Peak memory one workspace of this repository needs. Leave empty for the default of 10 GiB.",
           "invalid": "Expected peak memory must be a positive number of GiB."
-        }
+        },
+        "unsupported": "This server did not save the resource class. It may be running an older Vibe Kanban; update it and try again."
       }
     },
     "cliTools": {

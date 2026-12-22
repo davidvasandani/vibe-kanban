@@ -1,4 +1,8 @@
-import type { CreateAndStartWorkspaceRequest } from 'shared/types';
+import type {
+  CreateAndStartWorkspaceRequest,
+  Repo,
+  UpdateRepo,
+} from 'shared/types';
 
 export const AUTOMATIC_PLACEMENT = 'automatic';
 export const COORDINATOR_PLACEMENT = 'coordinator';
@@ -95,4 +99,28 @@ export function parseGibInput(
   const bytes = Math.round(gib * BYTES_PER_GIB);
   if (!Number.isSafeInteger(bytes) || bytes <= 0) return { ok: false };
   return { ok: true, bytes };
+}
+
+/**
+ * Whether the backend saved the resource fields this update sent. A backend
+ * that predates resource classes ignores them and omits them from its reply.
+ */
+export function resourceSettingsSaved(
+  sent: UpdateRepo,
+  saved: Partial<Repo>
+): boolean {
+  if (
+    sent.resource_class !== undefined &&
+    saved.resource_class !== sent.resource_class
+  ) {
+    return false;
+  }
+  if (
+    sent.expected_peak_memory_bytes !== undefined &&
+    (saved.expected_peak_memory_bytes ?? null) !==
+      sent.expected_peak_memory_bytes
+  ) {
+    return false;
+  }
+  return true;
 }

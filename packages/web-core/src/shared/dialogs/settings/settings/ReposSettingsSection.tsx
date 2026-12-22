@@ -16,6 +16,7 @@ import type { Repo, UpdateRepo } from 'shared/types';
 import {
   parseGibInput,
   peakBytesToGibInput,
+  resourceSettingsSaved,
 } from '@/shared/lib/workspacePlacement';
 import { SearchableDropdownContainer } from '@/shared/components/ui-new/containers/SearchableDropdownContainer';
 import { FolderPickerDialog } from '@/shared/dialogs/shared/FolderPickerDialog';
@@ -361,6 +362,7 @@ export function ReposSettingsSection({
     try {
       // Send the peak only when its text was edited: the field shows a
       // rounded GiB value, and re-sending it would rewrite the stored bytes.
+      const classEdited = draft.resource_class !== selectedRepo.resource_class;
       // The peak field is only shown (and only meaningful) for heavy repos;
       // a stale draft value behind a hidden field must not block saving.
       const peakEdited =
@@ -388,7 +390,9 @@ export function ReposSettingsSection({
         local_pipeline_artifacts: draft.local_pipeline_artifacts,
         parallel_setup_script: draft.parallel_setup_script,
         dev_server_script: draft.dev_server_script.trim() || null,
-        resource_class: draft.resource_class,
+        // Like the peak, the class is sent only when edited here, so saving
+        // an unrelated field cannot revert a class set elsewhere (MCP/REST).
+        ...(classEdited ? { resource_class: draft.resource_class } : {}),
         ...(peakEdited ? { expected_peak_memory_bytes: peak.bytes } : {}),
       };
 
@@ -400,6 +404,12 @@ export function ReposSettingsSection({
         selectedRepo.id,
         updateData
       );
+      // A backend that predates resource classes ignores these fields and
+      // answers without them; do not report that as saved.
+      if (!resourceSettingsSaved(updateData, updatedRepo as Partial<Repo>)) {
+        setError(t('settings.repos.resourceClass.unsupported'));
+        return;
+      }
       setSelectedRepo(updatedRepo);
       setDraft(repoToFormState(updatedRepo));
       queryClient.setQueryData(reposQueryKey, (old: Repo[] | undefined) =>

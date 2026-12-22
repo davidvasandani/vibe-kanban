@@ -56,8 +56,30 @@ struct HeavyFit {
     /// that does not report it skips the admission check).
     fits: bool,
     /// Projected memory headroom after placing this workspace, in bytes.
-    /// Negative when over-committed.
+    /// Negative when over-committed. Zero (neutral) when nothing is known.
     headroom_bytes: f64,
+    /// Whether any memory reading backs `headroom_bytes`.
+    headroom_measured: bool,
+}
+
+impl HeavyFit {
+    /// The memory evidence behind a decision, for its placement reason.
+    /// Unknown readings are said to be unknown, never shown as numbers.
+    fn describe(&self) -> String {
+        let headroom = if self.headroom_measured {
+            format!(
+                "{} GiB headroom after placement",
+                format_gib(self.headroom_bytes)
+            )
+        } else {
+            "no memory reading".to_owned()
+        };
+        let budget = match self.total_memory_bytes {
+            Some(total) => format!("{} GiB total", format_gib(total)),
+            None => "total memory unknown, budget check skipped".to_owned(),
+        };
+        format!("{headroom}, {budget}, {} heavy already", self.existing)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,11 +212,10 @@ impl WorkerScheduler {
             return Ok(PlacementDecision {
                 worker,
                 reason: format!(
-                    "heavy workspace (peak {} GiB): placed on {}, the best memory-weighted score among workers with heavy headroom ({} GiB headroom after placement, {} heavy already)",
+                    "heavy workspace (peak {} GiB): placed on {}, the best memory-weighted score among workers with heavy headroom ({})",
                     format_gib(peak),
                     worker.hostname,
-                    format_gib(fit.headroom_bytes),
-                    fit.existing,
+                    fit.describe(),
                 ),
             });
         }
@@ -236,12 +257,9 @@ impl WorkerScheduler {
         Ok(PlacementDecision {
             worker,
             reason: format!(
-                "{scope}; placed on {}, the least over-committed ({} GiB headroom after placement, {} GiB total, {} heavy already, peak {} GiB)",
+                "{scope}; placed on {}, the least over-committed ({}, peak {} GiB)",
                 worker.hostname,
-                format_gib(fit.headroom_bytes),
-                fit.total_memory_bytes
-                    .map_or_else(|| "unknown".to_owned(), format_gib),
-                fit.existing,
+                fit.describe(),
                 format_gib(peak),
             ),
         })
@@ -311,6 +329,7 @@ fn heavy_fit(worker: &WorkerNode, peak: f64, heavy_load: &HashMap<Uuid, u32>) ->
         total_memory_bytes: total,
         fits: budget_headroom.is_none_or(|headroom| headroom >= 0.0),
         headroom_bytes,
+        headroom_measured: budget_headroom.is_some() || available_headroom.is_some(),
     }
 }
 
@@ -967,6 +986,14 @@ mod tests {
             decision.reason
         );
 
+        assert!(
+            decision.reason.contains(
+                "2.0 GiB headroom after placement, total memory unknown, budget check skipped"
+            ),
+            "{}",
+            decision.reason
+        );
+
         // A null total, as a stored older snapshot may read, is unknown too.
         let null_total = sized(
             4,
@@ -979,6 +1006,13 @@ mod tests {
             .unwrap();
         assert!(
             decision.reason.starts_with("heavy workspace"),
+            "{}",
+            decision.reason
+        );
+        assert!(
+            decision
+                .reason
+                .contains("(no memory reading, total memory unknown"),
             "{}",
             decision.reason
         );

@@ -739,7 +739,8 @@
           "label": "Mémoire maximale attendue (Gio)",
           "helper": "Mémoire maximale nécessaire à un espace de travail de ce dépôt. Laisser vide pour la valeur par défaut de 10 Gio.",
           "invalid": "La mémoire maximale attendue doit être un nombre positif de Gio."
-        }
+        },
+        "unsupported": "Ce serveur n'a pas enregistré la classe de ressources. Il exécute peut-être une ancienne version de Vibe Kanban ; mettez-le à jour et réessayez."
       }
     },
     "relay": {

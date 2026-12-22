@@ -6,8 +6,10 @@ import {
   describePlacementConstraints,
   parseGibInput,
   peakBytesToGibInput,
+  resourceSettingsSaved,
   serializeWorkspacePlacement,
 } from './workspacePlacement';
+import { RepoResourceClass } from 'shared/types';
 
 describe('serializeWorkspacePlacement', () => {
   it('keeps automatic placement distinct from coordinator placement', () => {
@@ -72,5 +74,32 @@ describe('peak GiB settings field', () => {
     for (const bad of ['0', '-3', 'abc', 'Infinity', '1e300', '1e-12']) {
       expect(parseGibInput(bad)).toEqual({ ok: false });
     }
+  });
+});
+
+describe('resourceSettingsSaved', () => {
+  it('flags a backend that ignored the resource fields', () => {
+    const sent = {
+      resource_class: RepoResourceClass.heavy,
+      expected_peak_memory_bytes: 12 * BYTES_PER_GIB,
+    };
+    // An older backend replies without the fields at all.
+    expect(resourceSettingsSaved(sent, {})).toBe(false);
+    expect(
+      resourceSettingsSaved(sent, {
+        resource_class: RepoResourceClass.heavy,
+        expected_peak_memory_bytes: 12 * BYTES_PER_GIB,
+      })
+    ).toBe(true);
+  });
+
+  it('accepts updates that did not touch the resource fields', () => {
+    expect(resourceSettingsSaved({ setup_script: 'x' }, {})).toBe(true);
+    expect(
+      resourceSettingsSaved(
+        { expected_peak_memory_bytes: null },
+        { expected_peak_memory_bytes: null }
+      )
+    ).toBe(true);
   });
 });
