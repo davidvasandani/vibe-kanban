@@ -14,7 +14,7 @@ use cluster_protocol::{
     CancellationPhase, CancellationRequest, DispatchReadiness, EventAcknowledgement,
     ExecutionDispatch, ExecutionEventPayload, InteractionRequest, InteractionResponse, JobState,
     JobSummary, McpConfigSnapshot, McpRefreshRequest, PROTOCOL_VERSION, PersistencePolicy,
-    RequestAuthority, TerminalEvidence, TerminalState, WorkerMcpRefreshStatus,
+    RequestAuthority, TerminalEvidence, TerminalState, WorkerDiffStats, WorkerMcpRefreshStatus,
 };
 use command_group::AsyncGroupChild;
 use db::{
@@ -85,7 +85,7 @@ use services::services::{
     queued_message::{QueuedMessageService, RestartAdmission},
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
-    workspace_diff_stats::{WORKSPACE_DIFF_STATS, note_workspace_changed},
+    workspace_diff_stats::{WORKSPACE_DIFF_STATS, WorkerDiffTurn, note_workspace_changed},
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -393,6 +393,41 @@ fn worker_lease_is_turn_evidence(base_executor: Option<BaseCodingAgent>) -> bool
     )
 }
 
+/// Only a live dispatch can attest to the cache generation before the
+/// worker's scan. A reattached tracker uses the regular refresh queue.
+struct PublishedWorkerDiff<'a> {
+    generation: u64,
+    stats: &'a WorkerDiffStats,
+}
+
+fn publish_worker_diff<'a>(
+    turn: Option<&WorkerDiffTurn>,
+    evidence: Option<&'a TerminalEvidence>,
+    fingerprint: git::workspace_fingerprint::Fingerprint,
+) -> Option<PublishedWorkerDiff<'a>> {
+    let turn = turn?;
+    let stats = evidence?.diff_stats.as_ref()?;
+    if fingerprint.0 != stats.fingerprint {
+        return None;
+    }
+    let outcome = diff_stream::DiffStatsOutcome {
+        stats: diff_stream::DiffStats {
+            files_changed: stats.files_changed,
+            lines_added: stats.lines_added,
+            lines_removed: stats.lines_removed,
+        },
+        complete: true,
+    };
+    WORKSPACE_DIFF_STATS
+        .store_if_current(
+            turn.workspace_id,
+            turn.generation,
+            &outcome,
+            Some(fingerprint),
+        )
+        .map(|generation| PublishedWorkerDiff { generation, stats })
+}
+
 #[cfg(test)]
 mod final_output_reconciliation_tests {
     use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -423,6 +458,49 @@ mod final_output_reconciliation_tests {
                 metadata: None,
             },
         ))
+    }
+
+    #[test]
+    fn worker_completion_serves_the_next_poll_and_preserves_commit_selection() {
+        let id = Uuid::new_v4();
+        let cache = &super::WORKSPACE_DIFF_STATS;
+        let turn = cache.begin_worker_turn(id, true);
+        let mut evidence = TerminalEvidence {
+            state: TerminalState::Completed,
+            exit_code: Some(0),
+            signal: None,
+            observed_at: Utc::now(),
+            diff_stats: None,
+        };
+        assert!(
+            super::publish_worker_diff(Some(&turn), Some(&evidence), Default::default()).is_none()
+        );
+        evidence.diff_stats = Some(super::WorkerDiffStats {
+            fingerprint: vec![],
+            files_changed: 0,
+            lines_added: 0,
+            lines_removed: 0,
+            dirty_repos: vec!["reverted".into()],
+        });
+        assert!(super::publish_worker_diff(None, Some(&evidence), Default::default()).is_none());
+        assert!(
+            super::publish_worker_diff(
+                Some(&turn),
+                Some(&evidence),
+                git::workspace_fingerprint::Fingerprint(vec![None])
+            )
+            .is_none()
+        );
+        let published =
+            super::publish_worker_diff(Some(&turn), Some(&evidence), Default::default()).unwrap();
+        assert_eq!(published.stats.dirty_repos, ["reverted"]);
+        let next = cache.plan_for_request(id, false, || panic!("coordinator scan"));
+        assert_eq!(next.stats.unwrap().files_changed, 0);
+        assert!(!next.stale);
+        cache.invalidate(id);
+        assert!(
+            super::publish_worker_diff(Some(&turn), Some(&evidence), Default::default()).is_none()
+        );
     }
 
     #[test]
@@ -529,6 +607,7 @@ mod final_output_reconciliation_tests {
             state: JobState::Completed,
             last_sequence: 10,
             terminal: Some(TerminalEvidence {
+                diff_stats: None,
                 state: TerminalState::Completed,
                 exit_code: Some(0),
                 signal: None,
@@ -669,6 +748,7 @@ mod final_output_reconciliation_tests {
             state: JobState::Interrupted,
             last_sequence: 6,
             terminal: Some(TerminalEvidence {
+                diff_stats: None,
                 state: TerminalState::Interrupted,
                 exit_code: None,
                 signal: None,
@@ -862,6 +942,7 @@ mod final_output_reconciliation_tests {
         use cluster_protocol::DisconnectPolicy;
 
         let evidence = TerminalEvidence {
+            diff_stats: None,
             state: TerminalState::Completed,
             exit_code: Some(0),
             signal: None,
@@ -2858,8 +2939,121 @@ impl LocalContainerService {
         }
     }
 
-    fn commit_repos(&self, repos_with_changes: Vec<(Repo, PathBuf)>, message: &str) -> bool {
-        let mut any_committed = false;
+    /// Check pre-scan stamps for every terminal event, including failed
+    /// jobs and scripts which never run the automatic commit path.
+    async fn verified_worker_diff<'a>(
+        &self,
+        dispatch: Option<&(WorkerDiffTurn, Workspace)>,
+        evidence: Option<&'a TerminalEvidence>,
+    ) -> Option<PublishedWorkerDiff<'a>> {
+        let (turn, workspace) = dispatch?;
+        evidence?.diff_stats.as_ref()?;
+        let current = self.completion_fingerprint(workspace).await?;
+        publish_worker_diff(Some(turn), evidence, current)
+    }
+
+    /// Advisory metadata must not hold session admission on a stuck NFS
+    /// mount. A missing fingerprint invalidates the snapshot for the queue.
+    async fn completion_fingerprint(
+        &self,
+        workspace: &Workspace,
+    ) -> Option<git::workspace_fingerprint::Fingerprint> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            services::services::workspace_fingerprint::compute_for_workspace(
+                &self.db.pool,
+                workspace,
+            ),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn commit_turn_changes(
+        &self,
+        ctx: &ExecutionContext,
+        worker: Option<&PublishedWorkerDiff<'_>>,
+    ) -> Result<Vec<String>, ContainerError> {
+        if !matches!(
+            ctx.execution_process.run_reason,
+            ExecutionProcessRunReason::CodingAgent | ExecutionProcessRunReason::CleanupScript,
+        ) {
+            return Ok(Vec::new());
+        }
+
+        let message = self.get_commit_message(ctx).await;
+
+        let container_ref = ctx
+            .workspace
+            .container_ref
+            .as_ref()
+            .ok_or_else(|| ContainerError::Other(anyhow!("Container reference not found")))?;
+        let workspace_root = PathBuf::from(container_ref);
+
+        // The worker ran the automatic commit preflight at process exit.
+        // Its status, not the stat fingerprint, defines the turn's dirty
+        // set. Later out-of-band writes are not part of that preflight.
+        // Reject it when a known mutation or changed stamp intervened.
+        let worker = if let Some(published) = worker {
+            let current = self.completion_fingerprint(&ctx.workspace).await;
+            WORKSPACE_DIFF_STATS
+                .check_worker_fingerprint(
+                    ctx.workspace.id,
+                    published.generation,
+                    &published.stats.fingerprint,
+                    current.as_ref(),
+                    &[],
+                )
+                .then_some(published)
+        } else {
+            None
+        };
+        let repos_with_changes = match worker {
+            // Only use names to select known repositories. Never construct
+            // a coordinator path from a string returned by the worker.
+            Some(published) => ctx
+                .repos
+                .iter()
+                .filter(|repo| published.stats.dirty_repos.contains(&repo.name))
+                .map(|repo| (repo.clone(), workspace_root.join(&repo.name)))
+                .collect(),
+            None => self.check_repos_for_changes(&workspace_root, &ctx.repos)?,
+        };
+        if repos_with_changes.is_empty() {
+            tracing::debug!("No changes to commit in any repository");
+            return Ok(Vec::new());
+        }
+
+        let committed = self.commit_repos(repos_with_changes, &message, worker.is_some());
+        if !committed.is_empty() {
+            // A clustered workspace's branch reaches the registered checkout
+            // only through the background mirror: ask for it now, without
+            // waiting, rather than on the next request that happens by.
+            if let Ok(Some(store)) = self.shared_repository_store_for(ctx.workspace.id).await {
+                for repo in &ctx.repos {
+                    let outcome = workspace_manager::SourceMirror::global().request(
+                        &store.path_for(repo.id),
+                        &repo.path,
+                        &ctx.workspace.branch,
+                    );
+                    tracing::debug!(
+                        repo = %repo.name,
+                        "post-commit source mirror request: {outcome:?}"
+                    );
+                }
+            }
+        }
+        Ok(committed)
+    }
+
+    fn commit_repos(
+        &self,
+        repos_with_changes: Vec<(Repo, PathBuf)>,
+        message: &str,
+        worker_checked: bool,
+    ) -> Vec<String> {
+        let mut committed = Vec::new();
 
         for (repo, worktree_path) in repos_with_changes {
             tracing::debug!(
@@ -2868,9 +3062,14 @@ impl LocalContainerService {
                 &worktree_path
             );
 
-            match self.git().commit(&worktree_path, message) {
+            let result = if worker_checked {
+                self.git().commit_prechecked(&worktree_path, message)
+            } else {
+                self.git().commit(&worktree_path, message)
+            };
+            match result {
                 Ok(true) => {
-                    any_committed = true;
+                    committed.push(repo.name.clone());
                     tracing::info!("Committed changes in repo '{}'", repo.name);
                     // Diagnostic only: measured off the completion path, on
                     // the commit just made (not whatever HEAD is later).
@@ -2899,7 +3098,7 @@ impl LocalContainerService {
             }
         }
 
-        any_committed
+        committed
     }
 
     /// Spawn a background task that polls the child process for completion and
@@ -3585,7 +3784,13 @@ impl LocalContainerService {
 
         let cursor = u64::try_from(job.last_event_sequence).unwrap_or(0);
         if let Err(error) = self
-            .track_worker_msgs_in_store(process, job.worker_node_id, Some(cursor), replay_through)
+            .track_worker_msgs_in_store(
+                process,
+                job.worker_node_id,
+                Some(cursor),
+                replay_through,
+                None,
+            )
             .await
         {
             self.msg_stores.write().await.remove(&process.id);
@@ -3645,6 +3850,7 @@ impl LocalContainerService {
         worker_node_id: Uuid,
         resume_from: Option<u64>,
         replay_through: Option<u64>,
+        diff_turn: Option<(WorkerDiffTurn, Workspace)>,
     ) -> Result<(), ContainerError> {
         let client = self.worker_client.clone().ok_or_else(|| {
             ContainerError::Other(anyhow!("Cluster worker client is not configured"))
@@ -3771,6 +3977,9 @@ impl LocalContainerService {
                                 None,
                             ),
                         };
+                        let published = container
+                            .verified_worker_diff(diff_turn.as_ref(), evidence.as_ref())
+                            .await;
                         let evidence_json = evidence
                             .as_ref()
                             .map(serde_json::to_value)
@@ -3841,7 +4050,9 @@ impl LocalContainerService {
                                 .finish_replayed_execution(execution_id, &store)
                                 .await;
                         } else {
-                            container.finalize_remote_execution(execution_id).await;
+                            container
+                                .finalize_remote_execution(execution_id, published)
+                                .await;
                         }
                         container.finish_msg_store(&execution_id).await;
                         break;
@@ -3867,7 +4078,9 @@ impl LocalContainerService {
                                 tokio::time::sleep(retry_delay).await;
                                 continue 'poll;
                             }
-                            container.finalize_remote_execution(execution_id).await;
+                            container
+                                .finalize_remote_execution(execution_id, None)
+                                .await;
                             container.finish_msg_store(&execution_id).await;
                             break;
                         }
@@ -3935,7 +4148,9 @@ impl LocalContainerService {
                                 tokio::time::sleep(retry_delay).await;
                                 continue 'poll;
                             }
-                            container.finalize_remote_execution(execution_id).await;
+                            container
+                                .finalize_remote_execution(execution_id, None)
+                                .await;
                             container.finish_msg_store(&execution_id).await;
                             break;
                         }
@@ -4044,7 +4259,9 @@ impl LocalContainerService {
                             // Finalize like every other indeterminate path, so
                             // queued restarts and session restart tracking are
                             // resolved instead of stranded behind this row.
-                            container.finalize_remote_execution(execution_id).await;
+                            container
+                                .finalize_remote_execution(execution_id, None)
+                                .await;
                             container.finish_msg_store(&execution_id).await;
                             return;
                         }
@@ -4110,6 +4327,9 @@ impl LocalContainerService {
                 }
 
                 if let Some((worker_state, process_state, evidence)) = terminal {
+                    let published = container
+                        .verified_worker_diff(diff_turn.as_ref(), Some(&evidence))
+                        .await;
                     let evidence_json = serde_json::to_value(&evidence).ok();
                     let _ = ExecutionWorkerJob::update_state(
                         &db.pool,
@@ -4174,7 +4394,9 @@ impl LocalContainerService {
                             .finish_replayed_execution(execution_id, &store)
                             .await;
                     } else {
-                        container.finalize_remote_execution(execution_id).await;
+                        container
+                            .finalize_remote_execution(execution_id, published)
+                            .await;
                     }
                     // Remove (and cache) from the map before pushing Finished.
                     // Historic replay (`stream_normalized_logs`) reads a
@@ -4269,7 +4491,9 @@ impl LocalContainerService {
                         "Final response arrived without worker terminal evidence; execution state is indeterminate"
                             .into(),
                     ));
-                    container.finalize_remote_execution(execution_id).await;
+                    container
+                        .finalize_remote_execution(execution_id, None)
+                        .await;
                     container.finish_msg_store(&execution_id).await;
                     break;
                 }
@@ -4293,19 +4517,54 @@ impl LocalContainerService {
             .remove(&execution_id);
     }
 
-    async fn finalize_remote_execution(&self, execution_id: Uuid) {
+    async fn finalize_remote_execution(
+        &self,
+        execution_id: Uuid,
+        published: Option<PublishedWorkerDiff<'_>>,
+    ) {
         let Ok(ctx) = ExecutionProcess::load_context(&self.db.pool, execution_id).await else {
             tracing::warn!(%execution_id, "Could not load remote execution context for finalization");
             return;
         };
         services::services::container::with_session_admission(ctx.session.id, async {
             if ctx.execution_process.status == ExecutionProcessStatus::Completed {
-                if let Err(error) = self.try_commit_changes(&ctx).await {
-                    tracing::error!(%execution_id, "Remote execution commit failed: {error}");
+                let committed = self
+                    .commit_turn_changes(&ctx, published.as_ref())
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::error!(%execution_id, "Remote execution commit failed: {error}");
+                        Vec::new()
+                    });
+                // Preserve pre-scan stamps except for the index and branch
+                // refs moved by successful automatic commits.
+                if !committed.is_empty()
+                    && let Some(snapshot) = &published
+                {
+                    let fp = self.completion_fingerprint(&ctx.workspace).await;
+                    let mut names: Vec<_> = ctx.repos.iter().map(|repo| &repo.name).collect();
+                    names.sort_unstable();
+                    let changed: Vec<_> = names
+                        .into_iter()
+                        .map(|name| committed.contains(name))
+                        .collect();
+                    WORKSPACE_DIFF_STATS.check_worker_fingerprint(
+                        ctx.workspace.id,
+                        snapshot.generation,
+                        &snapshot.stats.fingerprint,
+                        fp.as_ref(),
+                        &changed,
+                    );
                 }
-                if let Err(error) = self.try_start_next_action(&ctx).await {
-                    tracing::error!(%execution_id, "Remote execution next action failed: {error}");
-                }
+            }
+            let fallback = published
+                .is_none_or(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) != p.generation);
+            if fallback {
+                WORKSPACE_DIFF_STATS.invalidate(ctx.workspace.id);
+            }
+            if ctx.execution_process.status == ExecutionProcessStatus::Completed
+                && let Err(error) = self.try_start_next_action(&ctx).await
+            {
+                tracing::error!(%execution_id, "Remote execution next action failed: {error}");
             }
             let mut started_queued_follow_up = false;
             if self.should_finalize(&ctx) {
@@ -4346,11 +4605,19 @@ impl LocalContainerService {
                 self.finalize_task(&ctx).await;
             }
             self.drain_after_parallel_setup(&ctx).await;
-            // Remote processes edit the shared worktree from a worker (the main
-            // path on the cluster); mark the coordinator's cached diff stats dirty
-            // and queue a refresh.
-            note_workspace_changed(&self.db.pool, &self.git, &ctx.workspace);
             self.update_after_head_commits(execution_id).await;
+            // Starting a follow-up invalidates the prior generation. Queue
+            // fallback after that handoff so its refresh is not discarded.
+            if fallback && ctx.workspace.container_ref.is_some() {
+                WORKSPACE_DIFF_STATS.queue_dirty(
+                    ctx.workspace.id,
+                    services::services::workspace_diff_stats::refresh_work(
+                        self.db.pool.clone(),
+                        self.git.clone(),
+                        ctx.workspace.clone(),
+                    ),
+                );
+            }
             // Publish settled ownership before releasing admission. Dropping
             // this task's handle detaches it; the remaining tail only closes logs.
             self.exit_monitor_handles
@@ -5178,7 +5445,23 @@ impl LocalContainerService {
             issued_at: Utc::now(),
             nonce: Uuid::new_v4().to_string(),
         };
+        // These advisory inputs do not change what is executed or the
+        // dispatch identity used to recover an already accepted request.
+        let turn = WORKSPACE_DIFF_STATS
+            .begin_worker_turn(workspace.id, persistence == PersistencePolicy::Ordinary);
+        let diff_targets =
+            WorkspaceRepo::find_repos_with_target_branch_for_workspace(&self.db.pool, workspace.id)
+                .await
+                .ok()
+                .map(|repos| {
+                    repos
+                        .into_iter()
+                        .map(|r| (r.repo.name, r.target_branch))
+                        .collect()
+                });
+        let diff_turn = diff_targets.as_ref().map(|_| (turn, workspace.clone()));
         let mut dispatch = ExecutionDispatch {
+            diff_targets,
             authority,
             execution_id: execution_process.id,
             workspace_id: workspace.id,
@@ -5454,11 +5737,23 @@ impl LocalContainerService {
         let recovery = ExecutionWorkerJob::recovery(pool, execution_id).await?;
         if recovery.recovery_checkpoint == DispatchRecoveryCheckpoint::Replacement {
             self.seed_worker_log_history(execution_process).await;
-            self.track_worker_msgs_in_store(execution_process, worker_node_id, Some(0), None)
-                .await?;
+            self.track_worker_msgs_in_store(
+                execution_process,
+                worker_node_id,
+                Some(0),
+                None,
+                diff_turn,
+            )
+            .await?;
         } else {
-            self.track_worker_msgs_in_store(execution_process, worker_node_id, None, None)
-                .await?;
+            self.track_worker_msgs_in_store(
+                execution_process,
+                worker_node_id,
+                None,
+                None,
+                diff_turn,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -6900,48 +7195,9 @@ impl ContainerService for LocalContainerService {
     }
 
     async fn try_commit_changes(&self, ctx: &ExecutionContext) -> Result<bool, ContainerError> {
-        if !matches!(
-            ctx.execution_process.run_reason,
-            ExecutionProcessRunReason::CodingAgent | ExecutionProcessRunReason::CleanupScript,
-        ) {
-            return Ok(false);
-        }
-
-        let message = self.get_commit_message(ctx).await;
-
-        let container_ref = ctx
-            .workspace
-            .container_ref
-            .as_ref()
-            .ok_or_else(|| ContainerError::Other(anyhow!("Container reference not found")))?;
-        let workspace_root = PathBuf::from(container_ref);
-
-        let repos_with_changes = self.check_repos_for_changes(&workspace_root, &ctx.repos)?;
-        if repos_with_changes.is_empty() {
-            tracing::debug!("No changes to commit in any repository");
-            return Ok(false);
-        }
-
-        let committed = self.commit_repos(repos_with_changes, &message);
-        if committed {
-            // A clustered workspace's branch reaches the registered checkout
-            // only through the background mirror: ask for it now, without
-            // waiting, rather than on the next request that happens by.
-            if let Ok(Some(store)) = self.shared_repository_store_for(ctx.workspace.id).await {
-                for repo in &ctx.repos {
-                    let outcome = workspace_manager::SourceMirror::global().request(
-                        &store.path_for(repo.id),
-                        &repo.path,
-                        &ctx.workspace.branch,
-                    );
-                    tracing::debug!(
-                        repo = %repo.name,
-                        "post-commit source mirror request: {outcome:?}"
-                    );
-                }
-            }
-        }
-        Ok(committed)
+        self.commit_turn_changes(ctx, None)
+            .await
+            .map(|repos| !repos.is_empty())
     }
 
     async fn commit_interrupted_wip(

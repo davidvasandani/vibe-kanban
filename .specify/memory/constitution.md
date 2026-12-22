@@ -1835,6 +1835,10 @@ stat fingerprint, never by a bare timer; they are single-flight per workspace, b
 in concurrency process-wide, and invalidation always beats an in-flight result.
 Direct safety checks (e.g. archive cleanliness) keep calling git directly.
 
+A worker may supply counts with terminal evidence. Accept them only for the
+current workspace generation. Missing counts must leave the bounded refresh
+path available and must never change the recorded execution outcome.
+
 ## Review for vk/ee9d-support-queue-or
 
 Applied `/speckit.constitution`. II, III, IV, XII and XVIII cover this

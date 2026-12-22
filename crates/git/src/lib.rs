@@ -12,6 +12,7 @@ use utils::diff::{Diff, DiffChangeKind};
 
 mod cli;
 mod validation;
+pub mod workspace_fingerprint;
 
 use cli::{ChangeType, StatusDiffEntry, StatusDiffOptions};
 pub use cli::{GitCli, GitCliError, StatusEntry, WorktreeStatus};
@@ -468,6 +469,12 @@ impl GitService {
             return Ok(false);
         }
 
+        self.commit_prechecked(path, message)
+    }
+
+    /// Stage and commit a worktree already identified as dirty by Git status.
+    pub fn commit_prechecked(&self, path: &Path, message: &str) -> Result<bool, GitServiceError> {
+        let git = GitCli::new();
         git.add_all(path)
             .map_err(|e| GitServiceError::InvalidRepository(format!("git add failed: {e}")))?;
         // Only ensure identity once we know we're about to commit
@@ -484,8 +491,36 @@ impl GitService {
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
     ) -> Result<Vec<Diff>, GitServiceError> {
+        let mut diffs = Vec::new();
+        self.visit_diffs(worktree_path, base_commit, path_filter, None, |diff| {
+            diffs.push(diff)
+        })?;
+        Ok(diffs)
+    }
+
+    /// Visit each diff separately so stats-only callers retain no file
+    /// contents. Return whether this worktree is eligible for auto-commit.
+    pub fn visit_diffs(
+        &self,
+        worktree_path: &Path,
+        base_commit: &Commit,
+        path_filter: Option<&[&str]>,
+        deadline: Option<std::time::Instant>,
+        mut visit: impl FnMut(Diff),
+    ) -> Result<bool, GitServiceError> {
         // Use Git CLI to compute diff vs base to avoid sparse false deletions
         let repo = Repository::open(worktree_path)?;
+        if deadline.is_some()
+            && repo
+                .workdir()
+                .and_then(|p| p.canonicalize().ok())
+                .as_deref()
+                != Some(worktree_path)
+        {
+            return Err(GitServiceError::InvalidRepository(
+                "redirected worktree".into(),
+            ));
+        }
         let base_tree = repo
             .find_commit(base_commit.as_oid())?
             .tree()
@@ -493,17 +528,20 @@ impl GitService {
                 GitServiceError::InvalidRepository(format!("Failed to find base commit tree: {e}"))
             })?;
 
-        let git = GitCli::new();
+        let git = GitCli::for_diff(deadline);
         let cli_opts = StatusDiffOptions {
             path_filter: path_filter.map(|fs| fs.iter().map(|s| s.to_string()).collect()),
         };
-        let entries = git
-            .diff_status(worktree_path, base_commit, cli_opts)
+        let (entries, dirty) = git
+            .diff_status_with_changes(worktree_path, base_commit, cli_opts)
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
-        Ok(entries
-            .into_iter()
-            .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e))
-            .collect())
+        for entry in entries {
+            if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                return Err(GitCliError::CommandFailed("diff deadline exceeded".into()).into());
+            }
+            visit(Self::status_entry_to_diff(&repo, &base_tree, entry));
+        }
+        Ok(dirty)
     }
 
     /// Returns file paths that differ from base commit, without loading content.
@@ -549,7 +587,19 @@ impl GitService {
         let workdir = repo.workdir()?;
         let abs_path = workdir.join(rel_path);
 
-        // Read file from filesystem
+        // Git stores a symbolic link as the link text. Its target can be
+        // outside the workspace (or a pipe), so never read through it.
+        let kind = std::fs::symlink_metadata(&abs_path).ok()?.file_type();
+        if kind.is_symlink() {
+            return std::fs::read_link(&abs_path)
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok();
+        }
+        if !kind.is_file() {
+            return None;
+        }
         let bytes = match std::fs::read(&abs_path) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -630,7 +680,7 @@ impl GitService {
             && let Some(workdir) = repo.workdir()
         {
             let abs = workdir.join(newp);
-            if let Ok(md) = std::fs::metadata(&abs)
+            if let Ok(md) = std::fs::symlink_metadata(&abs)
                 && (md.len() as usize) > MAX_INLINE_DIFF_BYTES
             {
                 content_omitted = true;

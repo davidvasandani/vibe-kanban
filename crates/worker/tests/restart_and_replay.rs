@@ -110,6 +110,7 @@ fn summary(state: JobState, terminal: Option<TerminalEvidence>, last_sequence: u
 
 fn evidence(state: TerminalState) -> TerminalEvidence {
     TerminalEvidence {
+        diff_stats: None,
         state,
         exit_code: Some(0),
         signal: None,

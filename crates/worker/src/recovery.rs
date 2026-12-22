@@ -70,6 +70,7 @@ mod tests {
             state: JobState::Completed,
             last_sequence: 9,
             terminal: Some(TerminalEvidence {
+                diff_stats: None,
                 state: TerminalState::Completed,
                 exit_code: Some(0),
                 signal: None,

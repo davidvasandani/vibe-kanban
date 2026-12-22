@@ -13030,6 +13030,7 @@ dependencies = [
  "command-group",
  "ed25519-dalek",
  "executors",
+ "git",
  "libc",
  "node-metrics",
  "portable-pty 0.9.0",

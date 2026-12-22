@@ -142,14 +142,49 @@ that actually changed. `/summaries` no longer computes anything:
   generation read for `store_if_current` must create the slot, or an invalidation
   during the compute is lost. (6) `codex review --base main` against a stale local
   `main` reviews unrelated history: use `origin/main`.
-- **Gotcha:** invalidation mid-refresh publishes the result as `last_known` only and
-  leaves the slot dirty, so the next poll refreshes again.
-- **Build gotcha:** do not put `CARGO_TARGET_DIR` on the NFS share when linking test
-  binaries; rustc got SIGBUS. Use a local dir, e.g. `/var/tmp`.
+- **Build note.** Linking large tests on NFS can trigger SIGBUS. On think3 and
+  think4 keep Cargo's target tree in the shared workspace. Temporary linker
+  scratch files can be local while Cargo artifacts stay on the share.
 
-Not done here: worker-computed stats shipped with the completion event, websocket
-push of new summaries (the UI keeps its 15 s poll, so updates land on the next
-poll), and `core.untrackedCache` (needs a measurement on think2).
+## Worker completion counts (vk/bf7d-worker-computes, 2026-12-22)
+
+This completes VAS-1352 FR-011 and changes the remote exit path described
+above. A successful worker scan supplies the next `/summaries` poll directly.
+The sidebar still polls every 15 seconds.
+
+- The coordinator pins the workspace cache generation at dispatch and sends
+  optional `diff_targets` keyed by repository directory. They do not change
+  the execution digest. A worker with a recovery store checkpoints the observed
+  exit before attempting optional work. If the write fails it skips the scan.
+- The worker uses its own warm NFS cache. One isolated scan at a time has a
+  15 second budget including queue time. Isolation lets the worker stop a
+  blocked Git library read. The worker sums each file as it goes and sends
+  only a complete result in `TerminalEvidence.diff_stats`. Journal replay,
+  recovery and explicit inventory retain it. Heartbeats omit the field to
+  avoid retransmitting fingerprints for every retained job on every tick.
+- The coordinator compares pre-scan metadata in sorted worktree order and calls
+  `DiffStatsCache::store_if_current` before advertising completion. A successful
+  publication advances the generation. Older queued and running refreshes
+  cannot overwrite even the last known counts.
+- Counts compare each worktree with its target. Automatic commits use the
+  independent list of repositories dirty against HEAD. A clean worktree can
+  have a nonzero target diff and a reversal can have zero counts. The coordinator
+  selects known repositories from that list and calls `commit_prechecked`.
+  A normal commit only updates the cached index and branch stamps. A moved
+  target, completed merge or other changed stamp requires a new comparison.
+- Missing evidence, restart without the dispatch generation, timeout, divergent
+  Git status settings and unsupported repository-specific ignore rules use the
+  coordinator fallback. Queue it after follow-up handoff so the next process
+  start cannot discard it. Preserve that next turn's generation. External
+  in-place edits after worker preflight may escape the metadata checks until
+  another turn, opening the workspace or the safety refresh.
+
+To investigate unexpected coordinator `git status`, check for missing terminal
+stats, mismatched stamps or a new generation first. Distinguish these from
+explicit Git operations and independent safety refreshes. The worker journal
+test checks counts and commit selection across two repositories. The
+`worker_completion` and `workspace_diff_stats` tests cover next-poll publication
+and the queue races.
 
 ## Contributed by
 
@@ -157,3 +192,4 @@ poll), and `core.untrackedCache` (needs a measurement on think2).
 - vk/b923-workspaces-loadi
 - vk/2b38-vas-1140-seriali
 - vk/86c6-vas-1352-event-d
+- vk/bf7d-worker-computes

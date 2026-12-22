@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::Utc;
 use cluster_protocol::{
     DispatchAccepted, EventBatch, ExecutionDispatch, ExecutionEventPayload, JobState, JobSummary,
-    McpConfigSnapshot, TerminalEvidence, TerminalState, WorkerMcpRefreshResult,
+    McpConfigSnapshot, TerminalEvidence, TerminalState, WorkerDiffStats, WorkerMcpRefreshResult,
     WorkerMcpRefreshStatus,
 };
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
@@ -461,6 +461,7 @@ impl ExecutionSupervisor {
                 Some(evidence) if summary.state.is_terminal() => evidence,
                 _ => {
                     let evidence = TerminalEvidence {
+                        diff_stats: None,
                         state: TerminalState::Interrupted,
                         exit_code: None,
                         signal: None,
@@ -738,6 +739,11 @@ impl ExecutionSupervisor {
 
         let running_job = job.clone();
         let limits = JobLimits {
+            diff: dispatch.diff_targets.map(|targets| TurnDiff {
+                shared_root: self.path_authority.shared_root().to_owned(),
+                workspace: workspace_path,
+                targets,
+            }),
             timeout_seconds: dispatch.timeout_seconds,
             job_cgroup: self.job_cgroup.clone(),
             startup_stall,
@@ -1193,6 +1199,18 @@ impl ExecutionSupervisor {
         summaries
     }
 
+    /// Heartbeats repeat all retained jobs. Keep the one-shot diff payload
+    /// in terminal events, recovery records and explicit inventory only.
+    pub(crate) async fn heartbeat_inventory(&self) -> Vec<JobSummary> {
+        let mut jobs = self.inventory().await;
+        for job in &mut jobs {
+            if let Some(terminal) = &mut job.terminal {
+                terminal.diff_stats = None;
+            }
+        }
+        jobs
+    }
+
     pub async fn active_execution_count(&self) -> u32 {
         let jobs = self.jobs.read().await.values().cloned().collect::<Vec<_>>();
         let mut active = 0_u32;
@@ -1515,19 +1533,23 @@ async fn run_job(
         .timeout_seconds
         .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
     loop {
+        // Once this iteration observes exit, keep cancellation and the
+        // startup reaper out until the journal owns the outcome, including
+        // while output drains and the optional diff runs.
+        let cancellation = job.cancellation_guard().await;
         if let Some(signal) = exit_signal.as_mut() {
             match signal.try_recv() {
                 Ok(result) => {
                     stop_child(&job).await;
                     await_output_tasks(stdout_task.take(), stderr_task.take()).await;
-                    finish_executor_result(&job, result).await;
+                    finish_executor_result(&job, result, limits.diff).await;
                     return;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     stop_child(&job).await;
                     await_output_tasks(stdout_task.take(), stderr_task.take()).await;
                     if job.state().await == JobState::Cancelling {
-                        finish_executor_result(&job, ExecutorExitResult::Success).await;
+                        finish_executor_result(&job, ExecutorExitResult::Success, None).await;
                     } else {
                         finish_failed(
                             &job,
@@ -1557,7 +1579,7 @@ async fn run_job(
         };
         if let Some(status) = status {
             await_output_tasks(stdout_task.take(), stderr_task.take()).await;
-            finish_status(&job, status).await;
+            finish_status(&job, status, limits.diff).await;
             return;
         }
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
@@ -1569,11 +1591,13 @@ async fn run_job(
             finish_failed(&job, None, "execution timeout elapsed".into()).await;
             return;
         }
+        drop(cancellation);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 struct JobLimits {
+    diff: Option<TurnDiff>,
     timeout_seconds: Option<u64>,
     job_cgroup: JobCgroupHandle,
     /// `Some` only for executions the startup-stall reaper watches.
@@ -1833,9 +1857,182 @@ async fn set_state(job: &WorkerJob, state: JobState, payload: ExecutionEventPayl
     job.transition(state, payload).await;
 }
 
-async fn finish_status(job: &WorkerJob, status: ExitStatus) {
-    // Serialize terminal cleanup with publication/reload for this execution.
-    let _claim = job.mcp_refresh_claim.lock().await;
+#[derive(Deserialize, serde::Serialize)]
+struct TurnDiff {
+    shared_root: PathBuf,
+    workspace: PathBuf,
+    targets: BTreeMap<String, String>,
+}
+
+/// Private worker subprocess mode. Blocking libgit2 reads cannot be
+/// cancelled by dropping a future, so isolate the entire scan.
+pub fn run_turn_diff() -> anyhow::Result<()> {
+    let (diff, budget): (TurnDiff, Duration) = serde_json::from_reader(std::io::stdin().lock())?;
+    let deadline = std::time::Instant::now() + budget.min(TurnDiff::BUDGET);
+    serde_json::to_writer(std::io::stdout().lock(), &diff.scan(deadline))?;
+    Ok(())
+}
+
+impl TurnDiff {
+    const BUDGET: Duration = Duration::from_secs(15);
+
+    async fn compute(self) -> Option<WorkerDiffStats> {
+        static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let deadline = std::time::Instant::now() + Self::BUDGET;
+        tokio::time::timeout(Self::BUDGET, async move {
+            let _permit = SCAN.acquire().await.ok()?;
+            self.isolated_scan(deadline).await
+        })
+        .await
+        .ok()?
+    }
+
+    #[cfg(not(test))]
+    async fn isolated_scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        use tokio::io::AsyncWriteExt;
+        let mut child = Command::new(std::env::current_exe().ok()?)
+            .arg("--worker-turn-diff")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        // Give Git's own process-group timeouts a head start over the
+        // outer timeout, which can also terminate a wedged libgit2 read.
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())?
+            .checked_sub(Duration::from_secs(1))?;
+        let request = serde_json::to_vec(&(self, remaining)).ok()?;
+        child.stdin.take()?.write_all(&request).await.ok()?;
+        let output = child.wait_with_output().await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&output.stdout).ok()?
+    }
+
+    // The unit test executable is a Rust test harness, not the worker binary.
+    #[cfg(test)]
+    async fn isolated_scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        tokio::task::spawn_blocking(move || self.scan(deadline))
+            .await
+            .ok()?
+    }
+
+    fn worktree(&self, name: &str, deadline: std::time::Instant) -> Option<PathBuf> {
+        // Admission predates the agent's writes. Recheck both the directory
+        // and its Git registration, including the admin directory itself.
+        if Path::new(name).file_name()? != std::ffi::OsStr::new(name) {
+            return None;
+        }
+        let path = self.workspace.join(name);
+        let dot_git = path.join(".git");
+        let kind = dot_git.symlink_metadata().ok()?.file_type();
+        if git::GitCli::has_stuck_command(&path)
+            || path.canonicalize().ok()? != path
+            || !(kind.is_file() || kind.is_dir())
+        {
+            return None;
+        }
+        let (admin, common) = git::workspace_fingerprint::resolve_git_dirs(&path)?;
+        let authorized = match WorktreeLinkage::probe(&path, &self.shared_root) {
+            LinkageStatus::OwnRepository if !std::fs::exists(dot_git.join("commondir")).ok()? => {
+                Some(path)
+            }
+            LinkageStatus::Portable { common_dir } => {
+                let admin = admin.canonicalize().ok()?;
+                (admin.parent()? == common_dir.join("worktrees")).then_some(path)
+            }
+            _ => None,
+        }?;
+        // Check before opening the repository through libgit2. Git pointers
+        // and config can have been replaced by special files during the turn.
+        if !admin.join("HEAD").symlink_metadata().ok()?.is_file()
+            || !common.join("config").symlink_metadata().ok()?.is_file()
+            || std::fs::exists(admin.join("config.worktree")).ok()?
+        {
+            return None;
+        }
+        // Repository config is shared but includes and excludes can refer to
+        // node-local files. Leave such workspaces to the coordinator. Ask for
+        // names only, without following includes or reading their contents.
+        let keys = git::GitCli::new()
+            .git_within(
+                &authorized,
+                [
+                    "config",
+                    "--local",
+                    "--no-includes",
+                    "--name-only",
+                    "--list",
+                ],
+                None,
+                deadline.checked_duration_since(std::time::Instant::now())?,
+            )
+            .ok()?;
+        if keys.lines().any(|key| {
+            key == "core.excludesfile"
+                || key == "core.attributesfile"
+                || key == "include.path"
+                || key.starts_with("includeif.")
+        }) {
+            return None;
+        }
+        // core.worktree can redirect a repository even with a valid .git.
+        let root = git::GitCli::new()
+            .git_within(
+                &authorized,
+                ["rev-parse", "--show-toplevel"],
+                None,
+                deadline.checked_duration_since(std::time::Instant::now())?,
+            )
+            .ok()?;
+        (Path::new(root.trim_end_matches(['\r', '\n']))
+            .canonicalize()
+            .ok()?
+            == authorized)
+            .then_some(authorized)
+    }
+
+    fn scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        use git::workspace_fingerprint::{RepoProbe, compute_for_worker};
+        let git = git::GitService::new();
+        let probes = self
+            .targets
+            .iter()
+            .map(|(name, target)| {
+                Some(RepoProbe {
+                    worktree: self.worktree(name, deadline)?,
+                    target_branch: target.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut stats = WorkerDiffStats {
+            fingerprint: compute_for_worker(&probes)?.0,
+            files_changed: 0,
+            lines_added: 0,
+            lines_removed: 0,
+            dirty_repos: Vec::new(),
+        };
+        for ((name, target), probe) in self.targets.into_iter().zip(probes) {
+            let path = probe.worktree;
+            let base = git.get_diff_base_commit(&path, &target).ok()?;
+            let dirty = git
+                .visit_diffs(&path, &base, None, Some(deadline), |diff| {
+                    stats.files_changed += 1;
+                    stats.lines_added += diff.additions.unwrap_or_default();
+                    stats.lines_removed += diff.deletions.unwrap_or_default();
+                })
+                .ok()?;
+            if dirty {
+                stats.dirty_repos.push(name);
+            }
+        }
+        Some(stats)
+    }
+}
+
+async fn finish_status(job: &WorkerJob, status: ExitStatus, diff: Option<TurnDiff>) {
     let terminal_state = if job.state().await == JobState::Cancelling {
         TerminalState::Killed
     } else if status.success() {
@@ -1843,31 +2040,60 @@ async fn finish_status(job: &WorkerJob, status: ExitStatus) {
     } else {
         TerminalState::Failed
     };
-    let evidence = terminal_evidence(terminal_state.clone(), status.code(), signal(&status));
-    let (state, payload) = match terminal_state {
-        TerminalState::Completed => (
-            JobState::Completed,
-            ExecutionEventPayload::Completed(evidence),
-        ),
-        TerminalState::Killed => (JobState::Killed, ExecutionEventPayload::Killed(evidence)),
-        _ => (JobState::Failed, ExecutionEventPayload::Failed(evidence)),
-    };
-    set_state(job, state, payload).await;
-    *job.mcp_refresh.write().await = None;
-    *job.mcp_config.lock().await = None;
+    let evidence = terminal_evidence(terminal_state, status.code(), signal(&status));
+    finish_exit(job, evidence, diff).await;
 }
 
-async fn finish_executor_result(job: &WorkerJob, result: ExecutorExitResult) {
-    // Serialize terminal cleanup with publication/reload for this execution.
-    let _claim = job.mcp_refresh_claim.lock().await;
+async fn finish_executor_result(
+    job: &WorkerJob,
+    result: ExecutorExitResult,
+    diff: Option<TurnDiff>,
+) {
     let terminal_state = executor_terminal_state(&job.state().await, result);
     let exit_code = match terminal_state {
         TerminalState::Completed => Some(0),
         TerminalState::Failed => Some(1),
         _ => None,
     };
-    let evidence = terminal_evidence(terminal_state.clone(), exit_code, None);
-    let (state, payload) = match terminal_state {
+    let evidence = terminal_evidence(terminal_state, exit_code, None);
+    finish_exit(job, evidence, diff).await;
+}
+
+async fn finish_exit(job: &WorkerJob, mut evidence: TerminalEvidence, diff: Option<TurnDiff>) {
+    if let Some(diff) = diff
+        && matches!(
+            evidence.state,
+            TerminalState::Completed | TerminalState::Failed
+        )
+        && !job.state().await.is_terminal()
+    {
+        // Recovery replays the retained outcome at the next sequence.
+        // Checkpoint it before optional work without publishing a second
+        // terminal event or changing live inventory while the scan runs.
+        let can_scan = if let Some(store) = &job.recovery_store {
+            let mut checkpoint = job.summary().await;
+            checkpoint.state = match evidence.state {
+                TerminalState::Completed => JobState::Completed,
+                TerminalState::Failed => JobState::Failed,
+                _ => unreachable!("only ordinary exits request stats"),
+            };
+            checkpoint.terminal = Some(evidence.clone());
+            store.save(&checkpoint).await.inspect_err(|error| {
+                tracing::error!(execution_id = %job.execution_id, %error, "Could not checkpoint worker exit");
+            }).is_ok()
+        } else {
+            true
+        };
+        if can_scan {
+            evidence.diff_stats = diff.compute().await;
+        }
+        if evidence.diff_stats.is_none() {
+            tracing::debug!(execution_id = %job.execution_id, "Worker diff unavailable, using coordinator fallback");
+        }
+    }
+    // Serialize terminal cleanup with publication/reload for this execution.
+    let _claim = job.mcp_refresh_claim.lock().await;
+    let (state, payload) = match evidence.state {
         TerminalState::Completed => (
             JobState::Completed,
             ExecutionEventPayload::Completed(evidence),
@@ -1917,6 +2143,7 @@ fn terminal_evidence(
     signal: Option<i32>,
 ) -> TerminalEvidence {
     TerminalEvidence {
+        diff_stats: None,
         state,
         exit_code,
         signal,
@@ -2597,6 +2824,7 @@ mod tests {
     fn dispatch(workspace: &Path, digest: &str, script: &str) -> ExecutionDispatch {
         let execution_id = Uuid::new_v4();
         ExecutionDispatch {
+            diff_targets: None,
             authority: RequestAuthority {
                 protocol_version: PROTOCOL_VERSION,
                 coordinator_id: Uuid::new_v4(),
@@ -2891,7 +3119,7 @@ mod tests {
         let finishing = {
             let job = job.clone();
             tokio::spawn(async move {
-                finish_executor_result(&job, ExecutorExitResult::Success).await;
+                finish_executor_result(&job, ExecutorExitResult::Success, None).await;
             })
         };
         tokio::task::yield_now().await;
@@ -2961,6 +3189,285 @@ mod tests {
                 .flatten()
                 .collect::<Vec<_>>();
             assert_eq!(String::from_utf8(output).unwrap().trim(), notice);
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_diff_is_in_the_journal_and_includes_untracked_and_committed_changes() {
+        let (_temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("dirty");
+        fs::create_dir(&repo).unwrap();
+        let git = git::GitCli::new();
+        git.git(&repo, ["init", "-b", "main"]).unwrap();
+        git.git(&repo, ["config", "user.name", "test"]).unwrap();
+        git.git(&repo, ["config", "user.email", "test@example.org"])
+            .unwrap();
+        fs::write(repo.join("file"), "before\n").unwrap();
+        git::GitService::new().commit(&repo, "base").unwrap();
+        git.git(&repo, ["worktree", "add", "-b", "turn", "../clean"])
+            .unwrap();
+        fs::write(workspace.join("clean/file"), "after\n").unwrap();
+        git::GitService::new()
+            .commit_prechecked(&workspace.join("clean"), "edit")
+            .unwrap();
+        let mut request = dispatch(&workspace, "counts", "echo new >dirty/untracked");
+        request.diff_targets = Some(BTreeMap::from([
+            ("dirty".into(), "main".into()),
+            ("clean".into(), "main".into()),
+        ]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let summary = wait_terminal(&supervisor, id).await;
+        let batch = supervisor.events(id, 0).await.unwrap();
+        let ExecutionEventPayload::Completed(ref terminal) = batch.events.last().unwrap().payload
+        else {
+            panic!("expected completion");
+        };
+        assert_eq!(summary.terminal.as_ref(), Some(terminal));
+        let stats = terminal.diff_stats.as_ref().unwrap();
+        assert!(!stats.fingerprint.is_empty());
+        assert_eq!(
+            (stats.files_changed, stats.lines_added, stats.lines_removed),
+            (2, 2, 1)
+        );
+        assert_eq!(stats.dirty_repos, ["dirty"]);
+        let heartbeat = serde_json::to_value(supervisor.heartbeat_inventory().await).unwrap();
+        assert!(heartbeat[0]["terminal"].get("diff_stats").is_none());
+        assert_eq!(heartbeat[0]["terminal"]["exit_code"], 0);
+        assert_eq!(
+            supervisor.inventory().await[0].terminal.as_ref(),
+            Some(terminal)
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_diff_keeps_an_observed_exit_authoritative_during_finalization() {
+        let (temp, _, workspace) = fixture();
+        let store = RecoveryStore::new(temp.path().join("state")).await.unwrap();
+        let supervisor = ExecutionSupervisor::with_recovery(
+            PathAuthority::new(temp.path().join("shared")).unwrap(),
+            store.clone(),
+            temp.path().join("state/mcp-config"),
+            reqwest::Url::parse("http://coordinator:3334").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut request = dispatch(
+            &workspace,
+            "late-cancel",
+            "while [ ! -f go ]; do sleep 0.01; done",
+        );
+        request.diff_targets = Some(BTreeMap::new());
+        let id = request.execution_id;
+        let cancel = cluster_protocol::CancellationRequest {
+            authority: request.authority.clone(),
+            execution_id: id,
+            graceful_timeout_seconds: 1,
+            terminate_timeout_seconds: 1,
+        };
+        supervisor.dispatch(request).await.unwrap();
+        let job = supervisor.job(id).await.unwrap();
+        let claim = job.mcp_refresh_claim.lock().await;
+        fs::write(workspace.join("go"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(summary) = store.load().await.unwrap().pop()
+                    && summary.state == JobState::Completed
+                {
+                    let evidence = summary.terminal.unwrap();
+                    assert_eq!(evidence.exit_code, Some(0));
+                    assert!(evidence.diff_stats.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cancellation = crate::cancellation::cancel(&supervisor, &cancel);
+        tokio::pin!(cancellation);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut cancellation)
+                .await
+                .is_err()
+        );
+        drop(claim);
+        let status = cancellation.await.unwrap();
+        assert_eq!(status.terminal.unwrap().state, TerminalState::Completed);
+    }
+
+    #[tokio::test]
+    async fn turn_diff_skips_scan_when_exit_checkpoint_cannot_be_saved() {
+        let (temp, _, workspace) = fixture();
+        let state = temp.path().join("state");
+        let supervisor = ExecutionSupervisor::with_recovery(
+            PathAuthority::new(temp.path().join("shared")).unwrap(),
+            RecoveryStore::new(&state).await.unwrap(),
+            temp.path().join("mcp-config"),
+            reqwest::Url::parse("http://coordinator:3334").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut request = dispatch(
+            &workspace,
+            "no-checkpoint",
+            "while [ ! -f go ]; do sleep 0.01; done",
+        );
+        request.diff_targets = Some(BTreeMap::new());
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        fs::rename(&state, temp.path().join("previous")).unwrap();
+        fs::write(&state, "unwritable store").unwrap();
+        fs::write(workspace.join("go"), "").unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_diff_counts_the_link_text_without_reading_its_target() {
+        let (temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        let external = temp.path().join("external");
+        fs::write(&external, "one\ntwo\nthree\n").unwrap();
+        std::os::unix::fs::symlink(&external, repo.join("link")).unwrap();
+        let mut request = dispatch(&workspace, "symlink", "exit 0");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.diff_stats.unwrap().lines_added, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_diff_rejects_git_link_replaced_after_admission() {
+        let (temp, supervisor, workspace) = fixture();
+        let outside = temp.path().join("other");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&outside)
+            .unwrap();
+        fs::create_dir(workspace.join("repo")).unwrap();
+        let mut request = dispatch(&workspace, "redirect", r#"ln -s "$OTHER" repo/.git"#);
+        request.environment.insert(
+            "OTHER".into(),
+            outside.join(".git").to_string_lossy().into_owned(),
+        );
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_diff_rejects_fifo_and_releases_the_scan_permit() {
+        let (_temp, supervisor, workspace) = fixture();
+        fs::create_dir(workspace.join("repo")).unwrap();
+        let mut request = dispatch(&workspace, "fifo", "mkfifo repo/.git");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+
+        fs::remove_file(workspace.join("repo/.git")).unwrap();
+        let mut request = dispatch(&workspace, "healthy", "exit 0");
+        request.diff_targets = Some(BTreeMap::new());
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert!(terminal.diff_stats.is_some());
+    }
+
+    #[tokio::test]
+    async fn turn_diff_falls_back_for_repository_specific_host_ignore_rules() {
+        let (temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        let ignore = temp.path().join("local-ignore");
+        fs::write(&ignore, "output").unwrap();
+        git::GitCli::new()
+            .git(
+                &repo,
+                ["config", "core.excludesFile", ignore.to_str().unwrap()],
+            )
+            .unwrap();
+        let mut request = dispatch(&workspace, "local-ignore", "touch repo/output");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+    }
+
+    #[tokio::test]
+    async fn turn_diff_includes_hidden_untracked_files_without_selecting_them_for_commit() {
+        let (_temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        git::GitCli::new()
+            .git(&repo, ["config", "status.showUntrackedFiles", "no"])
+            .unwrap();
+        let mut request = dispatch(&workspace, "hidden", "echo pending >repo/new");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let stats = wait_terminal(&supervisor, id)
+            .await
+            .terminal
+            .unwrap()
+            .diff_stats
+            .unwrap();
+        assert_eq!(stats.files_changed, 1);
+        assert!(stats.dirty_repos.is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_diff_rejects_redirected_worktree() {
+        let (temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        git::GitCli::new()
+            .git(
+                &repo,
+                ["config", "core.worktree", temp.path().to_str().unwrap()],
+            )
+            .unwrap();
+        let mut request = dispatch(&workspace, "redirected-root", "exit 0");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_turn_diff_does_not_change_exit_status() {
+        let (_temp, supervisor, workspace) = fixture();
+        for target in ["../outside", "missing"] {
+            let mut request = dispatch(&workspace, target, "exit 17");
+            request.diff_targets = Some(BTreeMap::from([(target.into(), "main".into())]));
+            let id = request.execution_id;
+            supervisor.dispatch(request).await.unwrap();
+            let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+            assert_eq!(terminal.exit_code, Some(17));
+            assert!(terminal.diff_stats.is_none());
         }
     }
 
@@ -3532,6 +4039,7 @@ mod tests {
                 None,
                 None,
                 JobLimits {
+                    diff: None,
                     timeout_seconds: None,
                     job_cgroup: JobCgroupHandle::disabled(),
                     startup_stall: None,

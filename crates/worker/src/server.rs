@@ -174,7 +174,7 @@ impl CoordinatorClient {
                 supervisor.pressure_status(),
             ),
             mount: mount_health(config, &probe),
-            jobs: supervisor.inventory().await,
+            jobs: supervisor.heartbeat_inventory().await,
         };
         let response: LeaseResponse = self.post(HEARTBEAT_PATH, &heartbeat).await?;
         validate_lease(response.lease)

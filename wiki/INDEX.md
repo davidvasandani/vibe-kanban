@@ -367,17 +367,12 @@ contributed to it.
   snapshot the index and move the entry aside. Readers of the copy (branch
   status, direct merge) must not trust it. Includes the pinned merge sequence
   (`vk/2b38-vas-1140-seriali`).
-- [coordinator-nfs-load.md](coordinator-nfs-load.md) — Diagnosing coordinator
-  load from NFS waits (io PSI and `procs_blocked` miss it, so count D-state
-  threads). Root cause was per-client summaries git sweeps. Bulk worktree scans
-  go through a shared single-flight, tiered-TTL, generation-invalidated cache
-  whose leader task owns the lock and permit past cancellation
-  (`vk/78a5-analyze-and-redu`). The summaries response is also bounded by a
-  request-wide 3 s budget, using `get_within` with a last-known fallback, so
-  cheap metadata never waits on git (`vk/b923-workspaces-loadi`). Superseded
-  for the request path: `/summaries` now only reads the cache and queues refreshes on a
-  2-worker prioritized queue driven by events (process start/exit, VK git ops) and a
-  stat fingerprint, with a pure `decide()` policy and a 6 h safety TTL
+- [coordinator-nfs-load.md](coordinator-nfs-load.md) — Diagnose NFS waits
+  and the original per-client Git sweeps (`vk/78a5-analyze-and-redu`,
+  `vk/b923-workspaces-loadi`). Summaries read cached counts immediately.
+  Workers send counts with terminal evidence and the coordinator reuses the
+  dirty repository list for automatic commits (`vk/bf7d-worker-computes`).
+  The two-worker priority queue handles fallback, mutations and safety checks
   (`vk/86c6-vas-1352-event-d`).
 - [worker-execution-hardening.md](worker-execution-hardening.md) — Why each worker execution gets its own `jobs/exec-<id>` cgroup (and `jobs` becomes a parent with a `shared` leaf, because of the no-internal-process rule), PSI `full avg60` admission refusal that ranks a worker last rather than excluding it, and the startup-stall reaper (`Failed` is truthful once SIGKILL is pending; a pending spawn is reported, never dropped or published). Also the cancellation-straggler `killpg`, quiesce re-arm, the coordinator Indeterminate-event finalize, and the advisory `io.weight` on `none` schedulers (`vk/f268-harden-cluster-w`). Pressure-refusal diagnosis, sticky placement, recovery evidence and worker identity in dispatch errors (`vk/bdd8-debug-vk-load`).
 - [refused-execution-recovery.md](refused-execution-recovery.md) — A refused dispatch (worker 503: pressure or drain) becomes a typed `WorkerUnavailable { Refusing }` answered as 503 with `error_data` and a message. `handleApiResponse` now keeps `error_data` on non-2xx. The chat banner suggests eligible, non-refusing servers (move and resend on click) or polls with 5 s→60 s backoff for 10 minutes, auto-resending only to the recovered same server. Also the async guards it needs: session switch, deadline after await, dismissal mid-resend, superseding sends, the transient `running` row, and the draft deletion on a successful follow-up (`vk/bde2-graceful-degrada`).
