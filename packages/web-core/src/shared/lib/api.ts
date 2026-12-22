@@ -437,6 +437,18 @@ export const sessionsApi = {
     return 'queued' in result ? null : result;
   },
 
+  interrupt: async (
+    sessionId: string,
+    processId: string,
+    data: CreateFollowUpAttempt & { draft: Scratch | null }
+  ): Promise<ExecutionProcess> => {
+    const response = await makeRequest(
+      `/api/sessions/${sessionId}/interrupt?process_id=${encodeURIComponent(processId)}`,
+      { method: 'POST', body: JSON.stringify(data) }
+    );
+    return handleApiResponse<ExecutionProcess>(response);
+  },
+
   startReview: async (
     sessionId: string,
     data: StartReviewRequest
@@ -2011,7 +2023,7 @@ export const scratchApi = {
   update: async (
     scratchType: ScratchType,
     id: string,
-    data: UpdateScratch
+    data: UpdateScratch & { expected?: Scratch }
   ): Promise<Scratch> => {
     const response = await makeRequest(`/api/scratch/${scratchType}/${id}`, {
       method: 'PUT',

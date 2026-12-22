@@ -41,6 +41,13 @@ export function ReviewProvider({
     setDrafts({});
   }, []);
 
+  const clearSubmittedComments = useCallback(() => {
+    // Updates replace a comment object. A newly edited version must survive
+    // even when it has the same id as the version sent to the agent.
+    const submitted = new Set(comments);
+    setComments((current) => current.filter((item) => !submitted.has(item)));
+  }, [comments]);
+
   useEffect(() => {
     return () => clearComments();
   }, [workspaceId, clearComments]);
@@ -95,6 +102,7 @@ export function ReviewProvider({
       updateComment,
       deleteComment,
       clearComments,
+      clearSubmittedComments,
       setDraft,
       generateReviewMarkdown,
     }),
@@ -105,6 +113,7 @@ export function ReviewProvider({
       updateComment,
       deleteComment,
       clearComments,
+      clearSubmittedComments,
       setDraft,
       generateReviewMarkdown,
     ]

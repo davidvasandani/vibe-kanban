@@ -81,6 +81,7 @@ export type ExecutionStatus =
   | 'sending'
   | 'running'
   | 'queued'
+  | 'interrupting'
   | 'stopping'
   | 'queue-loading'
   | 'feedback'
@@ -89,6 +90,7 @@ export type ExecutionStatus =
 interface ActionsProps {
   onSend: (message?: string) => void;
   onQueue: () => void;
+  onInterrupt?: () => void;
   onCancelQueue: () => void;
   onStop: () => void;
   onPasteFiles: (files: File[]) => void;
@@ -338,6 +340,7 @@ export function SessionChatBox<TExecutor extends string = string>({
   // Derived state from status
   const isDisabled = Boolean(
     status === 'sending' ||
+      status === 'interrupting' ||
       status === 'stopping' ||
       feedbackMode?.isSubmitting ||
       editMode?.isSubmitting ||
@@ -346,8 +349,7 @@ export function SessionChatBox<TExecutor extends string = string>({
   );
   const hasContent =
     editor.value.trim().length > 0 || (reviewComments?.count ?? 0) > 0;
-  const canSend =
-    hasContent && !['sending', 'stopping', 'queue-loading'].includes(status);
+  const canSend = hasContent && !isDisabled && status !== 'queue-loading';
   // Prompt buttons require a restored draft and an existing session.
   const canSendContinue =
     !hasContent &&
@@ -629,6 +631,15 @@ export function SessionChatBox<TExecutor extends string = string>({
           />
         );
 
+      case 'interrupting':
+        return (
+          <PrimaryButton
+            disabled
+            actionIcon="spinner"
+            value={t('conversation.actions.interrupting')}
+          />
+        );
+
       case 'running':
         return (
           <>
@@ -637,6 +648,14 @@ export function SessionChatBox<TExecutor extends string = string>({
               disabled={!canSend}
               value={t('conversation.actions.queue')}
             />
+            {actions.onInterrupt && (
+              <PrimaryButton
+                onClick={actions.onInterrupt}
+                variant="secondary"
+                disabled={!canSend || isDraftLoading}
+                value={t('conversation.actions.interrupt')}
+              />
+            )}
             <PrimaryButton
               onClick={actions.onStop}
               variant="secondary"
