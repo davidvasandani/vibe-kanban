@@ -383,19 +383,43 @@ export function ReposSettingsSection({
         setError(t('settings.repos.resourceClass.peak.invalid'));
         return;
       }
+      // Only fields edited in this form are sent, so a save cannot revert a
+      // value another client (MCP, REST, another tab) changed meanwhile.
+      const edited = <K extends keyof RepoScriptsFormState>(key: K) =>
+        draft[key] !== baseline[key];
       const updateData: UpdateRepo = {
-        display_name: draft.display_name.trim() || null,
-        default_working_dir: draft.default_working_dir.trim() || null,
-        default_target_branch: draft.default_target_branch.trim() || null,
-        setup_script: draft.setup_script.trim() || null,
-        cleanup_script: draft.cleanup_script.trim() || null,
-        archive_script: draft.archive_script.trim() || null,
-        copy_files: draft.copy_files.trim() || null,
-        local_pipeline_artifacts: draft.local_pipeline_artifacts,
-        parallel_setup_script: draft.parallel_setup_script,
-        dev_server_script: draft.dev_server_script.trim() || null,
-        // Like the peak, the class is sent only when edited here, so saving
-        // an unrelated field cannot revert a class set elsewhere (MCP/REST).
+        ...(edited('display_name')
+          ? { display_name: draft.display_name.trim() || null }
+          : {}),
+        ...(edited('default_working_dir')
+          ? { default_working_dir: draft.default_working_dir.trim() || null }
+          : {}),
+        ...(edited('default_target_branch')
+          ? {
+              default_target_branch: draft.default_target_branch.trim() || null,
+            }
+          : {}),
+        ...(edited('setup_script')
+          ? { setup_script: draft.setup_script.trim() || null }
+          : {}),
+        ...(edited('cleanup_script')
+          ? { cleanup_script: draft.cleanup_script.trim() || null }
+          : {}),
+        ...(edited('archive_script')
+          ? { archive_script: draft.archive_script.trim() || null }
+          : {}),
+        ...(edited('copy_files')
+          ? { copy_files: draft.copy_files.trim() || null }
+          : {}),
+        ...(edited('local_pipeline_artifacts')
+          ? { local_pipeline_artifacts: draft.local_pipeline_artifacts }
+          : {}),
+        ...(edited('parallel_setup_script')
+          ? { parallel_setup_script: draft.parallel_setup_script }
+          : {}),
+        ...(edited('dev_server_script')
+          ? { dev_server_script: draft.dev_server_script.trim() || null }
+          : {}),
         ...(classEdited ? { resource_class: draft.resource_class } : {}),
         ...(peakEdited ? { expected_peak_memory_bytes: peak.bytes } : {}),
       };
