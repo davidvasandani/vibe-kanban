@@ -314,6 +314,7 @@ mod tests {
     #[test]
     fn a_missing_worktree_does_not_panic() {
         let fp = compute(&probe(Path::new("/nonexistent/worktree")));
-        assert!(fp.0.iter().all(Option::is_none));
+        assert_eq!(fp.0.len(), STAMPS_PER_REPO + 1);
+        assert!(fp.0[..STAMPS_PER_REPO].iter().all(Option::is_none));
     }
 }
