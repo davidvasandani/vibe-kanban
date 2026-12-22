@@ -34,7 +34,7 @@ use crate::services::{
     pr_discovery::{
         DISCOVERY_BATCH, DISCOVERY_CONCURRENCY, DISCOVERY_INTERVAL, DISCOVERY_LOOKUP_TIMEOUT,
         Historical, Resolution, ResolvedTarget, Selection, attachable, due_for_discovery,
-        lookup_from_selection, resolve_target, select_candidate,
+        lookup_from_selection, select_candidate,
     },
     pr_poll::{self, Admit, AuthNegativeCache, PollTier, RateBudget},
     remote_client::{RemoteClient, RemoteClientError},
@@ -95,6 +95,8 @@ pub struct PrMonitorService<C: ContainerService> {
     discovery_blocked: Mutex<HashSet<uuid::Uuid>>,
     /// Set for the rest of a discovery tick once GitHub refused a call.
     discovery_stopped: AtomicBool,
+    /// Remote resolutions reused until the git state they came from changes.
+    resolutions: Arc<crate::services::pr_discovery::ResolutionCache>,
 }
 
 impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
@@ -120,6 +122,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             budget_generation: std::sync::atomic::AtomicU64::new(github_credentials::generation()),
             discovery_blocked: Mutex::new(HashSet::new()),
             discovery_stopped: AtomicBool::new(false),
+            resolutions: Arc::new(crate::services::pr_discovery::ResolutionCache::new()),
         });
         // Discovery is a separate single-flight loop: a slow lookup delays only
         // the next discovery, never tracked-PR polling or remote sync.
@@ -659,12 +662,13 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
     /// async threads.
     async fn resolve_all(&self, eligible: &[EligibleRepo]) -> (Vec<Resolution>, HashSet<usize>) {
         let git = self.container.git().clone();
+        let cache = self.resolutions.clone();
         let for_resolve = eligible.to_vec();
         let resolved: Vec<Resolution> = tokio::task::spawn_blocking(move || {
             for_resolve
                 .iter()
                 .map(|repo| {
-                    resolve_target(
+                    cache.resolve(
                         &git,
                         std::path::Path::new(&repo.repo_path),
                         &repo.target_branch,
@@ -714,11 +718,12 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
         let git = self.container.git().clone();
         let resolutions: Vec<Resolution> = {
             let for_resolve = repos.clone();
+            let cache = self.resolutions.clone();
             tokio::task::spawn_blocking(move || {
                 for_resolve
                     .iter()
                     .map(|h| {
-                        resolve_target(
+                        cache.resolve(
                             &git,
                             std::path::Path::new(&h.repo.repo_path),
                             &h.repo.target_branch,
@@ -730,6 +735,7 @@ impl<C: ContainerService + Send + Sync + 'static> PrMonitorService<C> {
             .await
             .unwrap_or_else(|_| vec![Resolution::Indeterminate; repos.len()])
         };
+        self.resolutions.end_pass();
         Ok(repos
             .into_iter()
             .zip(resolutions)

@@ -304,18 +304,20 @@ fn single_github_remote(remotes: &[git::GitRemote]) -> Result<Option<GitHubRemot
 /// (or the only remote). Never `remote.pushDefault`: that names where work is
 /// pushed, not where the base branch lives.
 fn tracking_or_default_remote(
-    path: &Path,
+    config: &ConfigSnapshot,
     branch: &str,
     remotes: &[git::GitRemote],
-) -> Result<Option<String>, ()> {
-    let tracking = git_config(path, &format!("branch.{branch}.remote"))?.filter(|name| name != ".");
-    Ok(tracking.or_else(|| match remotes {
+) -> Option<String> {
+    let tracking = config
+        .get(&format!("branch.{branch}.remote"))
+        .filter(|name| name != ".");
+    tracking.or_else(|| match remotes {
         [only] => Some(only.name.clone()),
         _ => remotes
             .iter()
             .find(|r| r.name == "origin")
             .map(|r| r.name.clone()),
-    }))
+    })
 }
 
 /// Where to look up PRs targeting `branch`: its own remote if that is a
@@ -324,6 +326,7 @@ fn tracking_or_default_remote(
 fn github_remote(
     git: &GitService,
     path: &Path,
+    config: &ConfigSnapshot,
     branch: &str,
     remotes: &[git::GitRemote],
 ) -> Result<Option<GitHubRemote>, ()> {
@@ -369,7 +372,7 @@ fn github_remote(
         }
         return single_github_remote(remotes);
     }
-    if let Some(name) = tracking_or_default_remote(path, branch, remotes)?
+    if let Some(name) = tracking_or_default_remote(config, branch, remotes)
         && let Some(remote) = remotes.iter().find(|r| r.name == name)
     {
         if let Some(repo) = parse_github_repo(&remote.url) {
@@ -396,36 +399,68 @@ fn is_hosted_url(url: &str) -> bool {
         .is_some_and(|(host, _)| host.len() > 1 && !host.contains('/'))
 }
 
-/// One value of `git config --get`: `Ok(None)` when unset, `Err` when git
-/// cannot be read.
-fn git_config(path: &Path, key: &str) -> Result<Option<String>, ()> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["config", "--get", key])
-        .output()
-        .map_err(|_| ())?;
-    match out.status.code() {
-        Some(0) => Ok(
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|v| !v.is_empty()),
-        ),
-        Some(1) => Ok(None),
-        _ => Err(()),
+/// Git matches the section and variable name case-insensitively but the
+/// subsection exactly, so lowercase those two ends of `section.sub.var`.
+fn normalize_key(key: &str) -> String {
+    let (head, tail) = match key.split_once('.') {
+        Some((section, rest)) => (section.to_ascii_lowercase(), rest),
+        None => return key.to_ascii_lowercase(),
+    };
+    match tail.rsplit_once('.') {
+        Some((sub, var)) => format!("{head}.{sub}.{}", var.to_ascii_lowercase()),
+        None => format!("{head}.{}", tail.to_ascii_lowercase()),
     }
 }
 
-/// How many values `key` has in git configuration.
-fn config_values(path: &Path, key: &str) -> Result<usize, ()> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["config", "--get-all", key])
-        .output()
-        .map_err(|_| ())?;
-    match out.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).lines().count()),
-        Some(1) => Ok(0),
-        _ => Err(()),
+/// Every git configuration entry of a checkout, read with one
+/// `git config --list -z` (all scopes, includes followed) so resolving a branch
+/// does not spawn a process per key.
+#[derive(Debug, Default)]
+struct ConfigSnapshot {
+    entries: HashMap<String, Vec<String>>,
+}
+
+impl ConfigSnapshot {
+    /// `Err` when git cannot be read.
+    fn read(path: &Path) -> Result<Self, ()> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["config", "--list", "-z"])
+            .output()
+            .map_err(|_| ())?;
+        if !out.status.success() {
+            return Err(());
+        }
+        Ok(Self::parse(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// `-z` output: `key\nvalue\0` per entry; a valueless key has no newline.
+    fn parse(listing: &str) -> Self {
+        let mut entries: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            entries
+                .entry(normalize_key(key))
+                .or_default()
+                .push(value.to_string());
+        }
+        Self { entries }
+    }
+
+    /// The value `git config --get` prints: the last one, `None` when unset
+    /// or empty.
+    fn get(&self, key: &str) -> Option<String> {
+        self.entries
+            .get(&normalize_key(key))
+            .and_then(|values| values.last())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// How many values `key` has (`git config --get-all`).
+    fn count(&self, key: &str) -> usize {
+        self.entries.get(&normalize_key(key)).map_or(0, Vec::len)
     }
 }
 
@@ -440,22 +475,22 @@ fn config_values(path: &Path, key: &str) -> Result<usize, ()> {
 /// of a mirror checkout. Ambiguity is `Err`: the repo is skipped, not guessed.
 fn github_push_remote(
     path: &Path,
+    config: &ConfigSnapshot,
     branch: &str,
     remotes: &[git::GitRemote],
 ) -> Result<Option<GitHubRemote>, ()> {
-    let explicit = match git_config(path, &format!("branch.{branch}.pushRemote"))? {
-        Some(name) => Some(name),
-        None => git_config(path, "remote.pushDefault")?,
-    };
+    let explicit = config
+        .get(&format!("branch.{branch}.pushRemote"))
+        .or_else(|| config.get("remote.pushDefault"));
     let chosen = match explicit {
         Some(name) => Some((name, true)),
-        None => tracking_or_default_remote(path, branch, remotes)?.map(|name| (name, false)),
+        None => tracking_or_default_remote(config, branch, remotes).map(|name| (name, false)),
     };
     // The remote git pushes to, if it has push URLs of its own, decides the
     // head repository whatever its fetch URL is (a local mirror, another
     // host): a fallback to some other GitHub remote would name the wrong one.
     if let Some((name, _)) = &chosen
-        && let Some(pushed) = explicit_push_repo(path, name)?
+        && let Some(pushed) = explicit_push_repo(path, config, name)?
     {
         return Ok(Some(pushed));
     }
@@ -497,7 +532,7 @@ fn github_push_remote(
         {
             continue;
         }
-        match explicit_push_repo(path, &remote.name)? {
+        match explicit_push_repo(path, config, &remote.name)? {
             Some((url, _)) => destinations.push(git::GitRemote {
                 name: remote.name.clone(),
                 url,
@@ -511,10 +546,14 @@ fn github_push_remote(
 /// The single GitHub repository that `remote.<name>.pushurl` URLs name:
 /// `Ok(None)` when the remote has no push URL, `Err` when they differ or any
 /// is not a GitHub URL (the destination is then ambiguous).
-fn explicit_push_repo(path: &Path, name: &str) -> Result<Option<GitHubRemote>, ()> {
+fn explicit_push_repo(
+    path: &Path,
+    config: &ConfigSnapshot,
+    name: &str,
+) -> Result<Option<GitHubRemote>, ()> {
     // Several fetch URLs are pushed to all of them, like push URLs.
-    let own_urls = git_config(path, &format!("remote.{name}.pushurl"))?.is_some()
-        || config_values(path, &format!("remote.{name}.url"))? > 1;
+    let own_urls = config.get(&format!("remote.{name}.pushurl")).is_some()
+        || config.count(&format!("remote.{name}.url")) > 1;
     if !own_urls {
         return Ok(None);
     }
@@ -557,8 +596,11 @@ pub fn resolve_target(
     let Ok(remotes) = git.list_remotes(path) else {
         return Resolution::Indeterminate;
     };
-    let lookup = github_remote(git, path, target_branch, &remotes);
-    let push = github_push_remote(path, workspace_branch, &remotes);
+    let Ok(config) = ConfigSnapshot::read(path) else {
+        return Resolution::Indeterminate;
+    };
+    let lookup = github_remote(git, path, &config, target_branch, &remotes);
+    let push = github_push_remote(path, &config, workspace_branch, &remotes);
     match (lookup, push) {
         (Ok(Some((lookup_url, base))), Ok(Some((_, head)))) => {
             let head_repo = format!("{}/{}", head.owner, head.repo);
@@ -574,6 +616,145 @@ pub fn resolve_target(
         }
         (Ok(None), _) => Resolution::Unsupported,
         _ => Resolution::Indeterminate,
+    }
+}
+
+/// Size and modification time of a file, `None` when it does not exist.
+type FileStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn stamp(path: &Path) -> FileStamp {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Everything a resolution reads, as cheap `stat`s (no process): git
+/// configuration files, `packed-refs`, and whether the target ref exists as a
+/// loose ref. Includes outside these files are not tracked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fingerprint {
+    files: Vec<FileStamp>,
+    target_refs: [bool; 2],
+}
+
+/// The checkout's own git directory: `<path>/.git` itself, or the target of a
+/// linked worktree's `.git` file (`gitdir: <dir>`).
+fn checkout_git_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let dir = Path::new(text.strip_prefix("gitdir:")?.trim());
+    Some(if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        path.join(dir)
+    })
+}
+
+impl Fingerprint {
+    fn of(path: &Path, common_dir: &Path, target_branch: &str) -> Self {
+        let mut files = vec![
+            stamp(&common_dir.join("config")),
+            stamp(&common_dir.join("config.worktree")),
+            // With extensions.worktreeConfig a linked checkout reads its own.
+            checkout_git_dir(path).and_then(|dir| stamp(&dir.join("config.worktree"))),
+            stamp(&common_dir.join("packed-refs")),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            files.push(stamp(&Path::new(&home).join(".gitconfig")));
+            files.push(stamp(&Path::new(&home).join(".config/git/config")));
+        }
+        for var in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            if let Some(file) = std::env::var_os(var) {
+                files.push(stamp(Path::new(&file)));
+            }
+        }
+        files.push(stamp(Path::new("/etc/gitconfig")));
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            files.push(stamp(&Path::new(&xdg).join("git/config")));
+        }
+        Self {
+            files,
+            target_refs: [
+                common_dir.join("refs/heads").join(target_branch).exists(),
+                common_dir.join("refs/remotes").join(target_branch).exists(),
+            ],
+        }
+    }
+}
+
+type CacheKey = (std::path::PathBuf, String, String);
+
+/// Reuses a repo's `Resolution` until the git state it was derived from
+/// changes. `Indeterminate` is never cached (it may be transient).
+#[derive(Debug, Default)]
+pub struct ResolutionCache {
+    entries: std::sync::Mutex<HashMap<CacheKey, (Fingerprint, Resolution)>>,
+    used: std::sync::Mutex<HashSet<CacheKey>>,
+    computed: std::sync::atomic::AtomicUsize,
+}
+
+impl ResolutionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cached equivalent of [`resolve_target`].
+    pub fn resolve(
+        &self,
+        git: &GitService,
+        path: &Path,
+        target_branch: &str,
+        workspace_branch: &str,
+    ) -> Resolution {
+        let compute = || {
+            self.computed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            resolve_target(git, path, target_branch, workspace_branch)
+        };
+        let Ok(common_dir) = git.get_common_dir(path) else {
+            return compute();
+        };
+        let key = (
+            path.to_path_buf(),
+            target_branch.to_string(),
+            workspace_branch.to_string(),
+        );
+        let fingerprint = Fingerprint::of(path, &common_dir, target_branch);
+        self.used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if let Some((seen, resolution)) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            && *seen == fingerprint
+        {
+            return resolution.clone();
+        }
+        let resolution = compute();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(resolution, Resolution::Indeterminate) {
+            entries.remove(&key);
+        } else {
+            entries.insert(key, (fingerprint, resolution.clone()));
+        }
+        resolution
+    }
+
+    /// Drop entries not used since the last call: a full discovery pass has
+    /// resolved every live repo, so the rest belong to gone workspaces.
+    pub fn end_pass(&self) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| used.contains(key));
+        used.clear();
     }
 }
 
@@ -1424,5 +1605,146 @@ mod tests {
         ]);
         git_in(dir.path(), &["config", "branch.main.remote", "gh"]);
         assert!(matches!(resolve(&dir), Resolution::Indeterminate));
+    }
+
+    #[test]
+    fn config_snapshot_parse_semantics() {
+        let c = ConfigSnapshot::parse("a.b\nx\0a.b\ny\0empty.k\n\0bare\0");
+        assert_eq!(c.get("a.b").as_deref(), Some("y"));
+        assert_eq!(c.count("a.b"), 2);
+        assert_eq!(c.get("empty.k"), None);
+        assert_eq!(c.count("empty.k"), 1);
+        assert_eq!(c.count("bare"), 1);
+        assert_eq!(c.get("missing"), None);
+        let c = ConfigSnapshot::parse("branch.Feat.pushremote\nfork\0remote.pushdefault\no\0");
+        assert_eq!(c.get("branch.Feat.pushRemote").as_deref(), Some("fork"));
+        assert_eq!(c.get("branch.feat.pushRemote"), None);
+        assert_eq!(c.get("remote.pushDefault").as_deref(), Some("o"));
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn cache_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_git(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/org/repo.git"],
+        );
+        dir
+    }
+
+    #[test]
+    fn cache_reuses_until_config_or_target_ref_changes() {
+        let dir = cache_repo();
+        let git = GitService::new();
+        let cache = ResolutionCache::new();
+        let computed = || cache.computed.load(std::sync::atomic::Ordering::SeqCst);
+        let first = cache.resolve(&git, dir.path(), "main", "feat");
+        assert!(matches!(first, Resolution::Target(_)));
+        assert_eq!(computed(), 1);
+        for _ in 0..5 {
+            cache.resolve(&git, dir.path(), "main", "feat");
+        }
+        assert_eq!(computed(), 1);
+
+        // Editing config re-resolves and the result follows.
+        run_git(
+            dir.path(),
+            &["remote", "add", "fork", "https://github.com/me/repo.git"],
+        );
+        run_git(dir.path(), &["config", "branch.feat.pushRemote", "fork"]);
+        let Resolution::Target(t) = cache.resolve(&git, dir.path(), "main", "feat") else {
+            panic!("target expected");
+        };
+        assert_eq!(computed(), 2);
+        assert_eq!(t.head_repo, "me/repo");
+
+        // The target ref appearing re-resolves.
+        std::fs::create_dir_all(dir.path().join(".git/refs/remotes/origin")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/refs/remotes/origin/main"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        cache.resolve(&git, dir.path(), "origin/main", "feat");
+        assert_eq!(computed(), 3);
+        std::fs::remove_file(dir.path().join(".git/refs/remotes/origin/main")).unwrap();
+        cache.resolve(&git, dir.path(), "origin/main", "feat");
+        assert_eq!(computed(), 4);
+    }
+
+    #[test]
+    fn cache_sees_a_linked_worktrees_own_config() {
+        let dir = cache_repo();
+        run_git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        let linked = dir.path().join("linked");
+        run_git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                linked.to_str().unwrap(),
+            ],
+        );
+        run_git(dir.path(), &["config", "extensions.worktreeConfig", "true"]);
+        run_git(
+            dir.path(),
+            &["remote", "add", "fork", "https://github.com/me/repo.git"],
+        );
+        let git = GitService::new();
+        let cache = ResolutionCache::new();
+        let computed = || cache.computed.load(std::sync::atomic::Ordering::SeqCst);
+        cache.resolve(&git, &linked, "main", "feat");
+        cache.resolve(&git, &linked, "main", "feat");
+        assert_eq!(computed(), 1);
+        run_git(
+            &linked,
+            &["config", "--worktree", "branch.feat.pushRemote", "fork"],
+        );
+        let Resolution::Target(t) = cache.resolve(&git, &linked, "main", "feat") else {
+            panic!("target expected");
+        };
+        assert_eq!(computed(), 2);
+        assert_eq!(t.head_repo, "me/repo");
+    }
+
+    #[test]
+    fn end_pass_evicts_unused_entries() {
+        let dir = cache_repo();
+        let git = GitService::new();
+        let cache = ResolutionCache::new();
+        cache.resolve(&git, dir.path(), "main", "feat");
+        cache.end_pass();
+        cache.resolve(&git, dir.path(), "main", "feat"); // used this pass
+        cache.end_pass();
+        assert_eq!(cache.entries.lock().unwrap().len(), 1);
+        cache.end_pass(); // nothing used
+        assert!(cache.entries.lock().unwrap().is_empty());
     }
 }
