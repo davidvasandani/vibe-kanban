@@ -1521,6 +1521,10 @@ async fn run_job(
         .timeout_seconds
         .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
     loop {
+        // Once this iteration observes exit, keep cancellation and the
+        // startup reaper out until the journal owns the outcome, including
+        // while output drains and the optional diff runs.
+        let cancellation = job.cancellation_guard().await;
         if let Some(signal) = exit_signal.as_mut() {
             match signal.try_recv() {
                 Ok(result) => {
@@ -1575,6 +1579,7 @@ async fn run_job(
             finish_failed(&job, None, "execution timeout elapsed".into()).await;
             return;
         }
+        drop(cancellation);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -1637,12 +1642,6 @@ async fn reap_if_silent(job: Arc<WorkerJob>, window: Duration, job_cgroup: JobCg
                 .await;
             }
             continue;
-        }
-        // The child may already have exited while output or counts drain.
-        if let Some(child) = job.child.lock().await.as_mut()
-            && matches!(child.try_wait(), Ok(Some(_)))
-        {
-            return;
         }
         // A session transfer stopped the process on purpose; its silence is
         // not a stall. Check again one window later.
@@ -1971,6 +1970,7 @@ async fn finish_executor_result(
 async fn finish_exit(job: &WorkerJob, mut evidence: TerminalEvidence, diff: Option<TurnDiff>) {
     if let Some(diff) = diff
         && evidence.state != TerminalState::Killed
+        && !job.state().await.is_terminal()
     {
         evidence.diff_stats = diff.compute().await;
         if evidence.diff_stats.is_none() {
@@ -3117,6 +3117,74 @@ mod tests {
             (2, 2, 1)
         );
         assert_eq!(stats.dirty_repos, ["dirty"]);
+    }
+
+    #[tokio::test]
+    async fn turn_diff_keeps_an_observed_exit_authoritative_during_finalization() {
+        let (_temp, supervisor, workspace) = fixture();
+        let mut request = dispatch(
+            &workspace,
+            "late-cancel",
+            "while [ ! -f go ]; do sleep 0.01; done",
+        );
+        request.diff_targets = Some(BTreeMap::new());
+        let id = request.execution_id;
+        let cancel = cluster_protocol::CancellationRequest {
+            authority: request.authority.clone(),
+            execution_id: id,
+            graceful_timeout_seconds: 1,
+            terminate_timeout_seconds: 1,
+        };
+        supervisor.dispatch(request).await.unwrap();
+        let job = supervisor.job(id).await.unwrap();
+        let claim = job.mcp_refresh_claim.lock().await;
+        fs::write(workspace.join("go"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if job
+                    .child
+                    .lock()
+                    .await
+                    .as_mut()
+                    .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+                    && job.cancellation.try_lock().is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cancellation = crate::cancellation::cancel(&supervisor, &cancel);
+        tokio::pin!(cancellation);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut cancellation)
+                .await
+                .is_err()
+        );
+        drop(claim);
+        let status = cancellation.await.unwrap();
+        assert_eq!(status.terminal.unwrap().state, TerminalState::Completed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_diff_counts_the_link_text_without_reading_its_target() {
+        let (temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        let external = temp.path().join("external");
+        fs::write(&external, "one\ntwo\nthree\n").unwrap();
+        std::os::unix::fs::symlink(&external, repo.join("link")).unwrap();
+        let mut request = dispatch(&workspace, "symlink", "exit 0");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.diff_stats.unwrap().lines_added, 1);
     }
 
     #[cfg(unix)]

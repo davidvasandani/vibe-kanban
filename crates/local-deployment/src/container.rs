@@ -2912,7 +2912,7 @@ impl LocalContainerService {
     async fn commit_turn_changes(
         &self,
         ctx: &ExecutionContext,
-        worker: Option<&WorkerDiffStats>,
+        worker: Option<&PublishedWorkerDiff<'_>>,
     ) -> Result<Vec<String>, ContainerError> {
         if !matches!(
             ctx.execution_process.run_reason,
@@ -2930,13 +2930,17 @@ impl LocalContainerService {
             .ok_or_else(|| ContainerError::Other(anyhow!("Container reference not found")))?;
         let workspace_root = PathBuf::from(container_ref);
 
-        let repos_with_changes = match worker {
+        // Commit-message lookup awaits the database. An invalidation
+        // during that wait makes the worker's dirty set unsafe to reuse.
+        let repos_with_changes = match worker
+            .filter(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) == p.generation)
+        {
             // Only use names to select known repositories. Never construct
             // a coordinator path from a string returned by the worker.
-            Some(stats) => ctx
+            Some(published) => ctx
                 .repos
                 .iter()
-                .filter(|repo| stats.dirty_repos.contains(&repo.name))
+                .filter(|repo| published.stats.dirty_repos.contains(&repo.name))
                 .map(|repo| (repo.clone(), workspace_root.join(&repo.name)))
                 .collect(),
             None => self.check_repos_for_changes(&workspace_root, &ctx.repos)?,
@@ -4431,11 +4435,9 @@ impl LocalContainerService {
             return;
         };
         services::services::container::with_session_admission(ctx.session.id, async {
-            let published = published
-                .filter(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) == p.generation);
             if ctx.execution_process.status == ExecutionProcessStatus::Completed {
                 let committed = self
-                    .commit_turn_changes(&ctx, published.as_ref().map(|p| p.stats))
+                    .commit_turn_changes(&ctx, published.as_ref())
                     .await
                     .unwrap_or_else(|error| {
                         tracing::error!(%execution_id, "Remote execution commit failed: {error}");
@@ -4466,7 +4468,9 @@ impl LocalContainerService {
                     );
                 }
             }
-            if published.is_none() {
+            if published
+                .is_none_or(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) != p.generation)
+            {
                 note_workspace_changed(&self.db.pool, &self.git, &ctx.workspace);
             }
             if ctx.execution_process.status == ExecutionProcessStatus::Completed

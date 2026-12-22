@@ -12,6 +12,7 @@
 ## Review follow-up
 
 - [x] T007 Share pre-scan fingerprints in crates/git/src/workspace_fingerprint.rs, crates/git/src/lib.rs and crates/services/src/services/workspace_fingerprint.rs. Recheck worker linkage, maintain safety refreshes and preserve unrelated stamps through T001, T003, T004 and T005.
+- [x] T008 Serialize exit with cancellation, treat symlinks as link text and recheck commit selection after database awaits in crates/worker/src/execution.rs, crates/git/src/lib.rs and crates/local-deployment/src/container.rs.
 
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.

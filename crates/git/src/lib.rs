@@ -570,7 +570,19 @@ impl GitService {
         let workdir = repo.workdir()?;
         let abs_path = workdir.join(rel_path);
 
-        // Read file from filesystem
+        // Git stores a symbolic link as the link text. Its target can be
+        // outside the workspace (or a pipe), so never read through it.
+        let kind = std::fs::symlink_metadata(&abs_path).ok()?.file_type();
+        if kind.is_symlink() {
+            return std::fs::read_link(&abs_path)
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok();
+        }
+        if !kind.is_file() {
+            return None;
+        }
         let bytes = match std::fs::read(&abs_path) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -651,7 +663,7 @@ impl GitService {
             && let Some(workdir) = repo.workdir()
         {
             let abs = workdir.join(newp);
-            if let Ok(md) = std::fs::metadata(&abs)
+            if let Ok(md) = std::fs::symlink_metadata(&abs)
                 && (md.len() as usize) > MAX_INLINE_DIFF_BYTES
             {
                 content_omitted = true;
