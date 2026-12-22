@@ -583,6 +583,19 @@ impl ExecutionProcess {
         process_id: Uuid,
         repo_states: &[CreateExecutionProcessRepoState],
     ) -> Result<Self, sqlx::Error> {
+        Self::create_tracking_insert(pool, data, process_id, repo_states, None).await
+    }
+
+    /// Report when the prompt becomes durable, even if the later repository
+    /// state writes or the readback fail. Restart admission uses this boundary
+    /// to decide whether it must restore a claimed message.
+    pub async fn create_tracking_insert(
+        pool: &SqlitePool,
+        data: &CreateExecutionProcess,
+        process_id: Uuid,
+        repo_states: &[CreateExecutionProcessRepoState],
+        created: Option<&mut bool>,
+    ) -> Result<Self, sqlx::Error> {
         let now = Utc::now();
         let executor_action_json = sqlx::types::Json(&data.executor_action);
 
@@ -605,6 +618,9 @@ impl ExecutionProcess {
         .execute(pool)
         .await?;
 
+        if let Some(created) = created {
+            *created = true;
+        }
         ExecutionProcessRepoState::create_many(pool, process_id, repo_states).await?;
 
         Self::find_by_id(pool, process_id)
@@ -1287,6 +1303,65 @@ mod unlaunched_terminalization_tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn restart_tracks_the_prompt_insert_even_if_repo_state_fails() {
+        use executors::{
+            actions::{
+                ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+            },
+            executors::BaseCodingAgent,
+            profile::ExecutorConfig,
+        };
+
+        use super::{
+            CreateExecutionProcess, CreateExecutionProcessRepoState, ExecutionProcessRunReason,
+        };
+
+        let pool = pool().await;
+        sqlx::query("CREATE TEMP TRIGGER reject_repo_state BEFORE INSERT ON execution_process_repo_states BEGIN SELECT RAISE(ABORT, 'repo state failed'); END")
+            .execute(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        let data = CreateExecutionProcess {
+            session_id: Uuid::new_v4(),
+            run_reason: ExecutionProcessRunReason::CodingAgent,
+            executor_action: ExecutorAction::new(
+                ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                    prompt: "resume".into(),
+                    executor_config: ExecutorConfig::new(BaseCodingAgent::Codex),
+                    working_dir: None,
+                }),
+                None,
+            ),
+        };
+        let repo = CreateExecutionProcessRepoState {
+            repo_id: Uuid::new_v4(),
+            before_head_commit: None,
+            after_head_commit: None,
+            merge_commit: None,
+        };
+        let mut created = false;
+        assert!(
+            ExecutionProcess::create_tracking_insert(&pool, &data, id, &[repo], Some(&mut created))
+                .await
+                .is_err()
+        );
+        assert!(created);
+        // A second attempt fails on the execution insert itself.
+        let mut duplicate_created = false;
+        assert!(
+            ExecutionProcess::create_tracking_insert(
+                &pool,
+                &data,
+                id,
+                &[],
+                Some(&mut duplicate_created)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!duplicate_created);
     }
 
     #[tokio::test]

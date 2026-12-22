@@ -21,8 +21,8 @@ use executors::{
 };
 use serde::{Deserialize, Serialize};
 use services::services::{
-    container::ContainerService,
-    queued_message::{QueueStatus, QueuedMessageService},
+    container::{ContainerService, with_session_admission},
+    queued_message::{QueueStatus, QueuedMessage, QueuedMessageService, RestartAdmission},
 };
 use ts_rs::TS;
 use utils::response::ApiResponse;
@@ -221,81 +221,113 @@ async fn queue_mcp_restart_impl(
         queued
     };
 
-    let result = if let Some(queued) = queued {
-        if queued.restart_agent
-            && deployment
-                .queued_message_service()
-                .is_mcp_restart_start_blocked(session.id)
-        {
-            let deferred_deployment = deployment.clone();
-            let deferred_session = session.clone();
-            let deferred_generation = tracking_generation;
-            tokio::spawn(async move {
-                if !deferred_deployment
-                    .queued_message_service()
-                    .wait_for_mcp_restart_start(deferred_session.id, queued.queued_at)
-                    .await
-                {
-                    deferred_deployment
-                        .container()
-                        .fail_mcp_restart_generation(deferred_session.id, deferred_generation)
-                        .await;
-                    return;
-                }
-                deferred_deployment
-                    .queued_message_service()
-                    .finish_workspace_mcp_restart(deferred_session.id);
-                deferred_deployment
-                    .container()
-                    .reap_warm_process_for_mcp_restart(deferred_session.id)
-                    .await;
-                if super::follow_up_now(
-                    deferred_session.clone(),
-                    deferred_deployment.clone(),
-                    super::CreateFollowUpAttempt {
-                        prompt: queued.data.message,
-                        executor_config: queued.data.executor_config,
-                        retry_process_id: None,
-                        force_when_dirty: None,
-                        perform_git_reset: None,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    deferred_deployment
-                        .container()
-                        .fail_mcp_restart_generation(deferred_session.id, deferred_generation)
-                        .await;
-                }
-            });
-            return Ok(QueueMcpRestartResult::Queued);
-        }
-        deployment
+    let Some(queued) = queued else {
+        // Finalization claimed this exact message and owns starting it.
+        return Ok(QueueMcpRestartResult::Queued);
+    };
+
+    // After the claim, a disconnect must not drop user input between removal
+    // from the queue and execution creation (or restoration on failure).
+    let deferred = queued.restart_agent
+        && deployment
             .queued_message_service()
-            .finish_workspace_mcp_restart(session.id);
-        deployment
-            .container()
-            .reap_warm_process_for_mcp_restart(session.id)
-            .await;
-        let _ = super::follow_up_now(
+            .is_mcp_restart_start_blocked(session.id);
+    let session = session.clone();
+    let deployment = deployment.clone();
+    let launch = tokio::spawn(async move {
+        let queue = deployment.queued_message_service();
+        let result = if deferred && !queue.wait_for_mcp_restart_start(&queued).await {
+            Err(ApiError::Conflict("Workspace restart was cancelled".into()))
+        } else {
+            start_restart_message(&session, &deployment, queued).await
+        };
+        if result.is_err() {
+            deployment
+                .container()
+                .fail_mcp_restart_generation(session.id, tracking_generation)
+                .await;
+        }
+        result
+    });
+    if deferred {
+        return Ok(QueueMcpRestartResult::Queued);
+    }
+    launch.await.map_err(std::io::Error::other)??;
+    Ok(QueueMcpRestartResult::Started)
+}
+
+async fn start_restart_message(
+    session: &Session,
+    deployment: &DeploymentImpl,
+    queued: QueuedMessage,
+) -> Result<(), ApiError> {
+    deployment
+        .container()
+        .reap_warm_process_for_mcp_restart(session.id)
+        .await;
+    with_session_admission(session.id, async {
+        let mut admission = RestartAdmission {
+            queue: deployment.queued_message_service(),
+            message: &queued,
+            created: false,
+        };
+        let result = super::follow_up_inner(
             session.clone(),
             deployment.clone(),
             super::CreateFollowUpAttempt {
-                prompt: queued.data.message,
-                executor_config: queued.data.executor_config,
+                prompt: queued.data.message.clone(),
+                executor_config: queued.data.executor_config.clone(),
                 retry_process_id: None,
                 force_when_dirty: None,
                 perform_git_reset: None,
             },
+            false,
+            Some(&mut admission),
         )
-        .await?;
-        QueueMcpRestartResult::Started
-    } else {
-        // Finalization claimed this exact message and owns starting it.
-        QueueMcpRestartResult::Queued
-    };
-    Ok(result)
+        .await;
+        admission.finish();
+        result.map(|_| ())
+    })
+    .await
+}
+
+/// After workspace teardown a turn that never dispatched has no exit monitor
+/// to consume its continuation. Yield to any monitor that still owns the turn.
+pub(crate) async fn resume_unclaimed_workspace_restart(
+    session: &Session,
+    deployment: &DeploymentImpl,
+) -> Result<(), ApiError> {
+    let queue = deployment.queued_message_service();
+    if !queue.has_mcp_restart(session.id) {
+        return Ok(());
+    }
+    with_session_admission(session.id, async {
+        if deployment
+            .container()
+            .session_turn_unsettled(session.id)
+            .await?
+        {
+            return Ok(());
+        }
+        if ExecutionProcess::has_running_non_persistent_for_session(
+            &deployment.db().pool,
+            session.id,
+        )
+        .await?
+        {
+            return Err(ApiError::Conflict(
+                "A running execution without a monitor still blocks restart".into(),
+            ));
+        }
+        let Some(queued) = queue.take_workspace_mcp_restart(session.id) else {
+            return Ok(());
+        };
+        if !queue.wait_for_mcp_restart_start(&queued).await {
+            return Err(ApiError::Conflict("Workspace restart was cancelled".into()));
+        }
+        start_restart_message(session, deployment, queued).await
+    })
+    .await
 }
 
 async fn queue_mcp_restart(
@@ -598,20 +630,17 @@ async fn cancel_queued_message(
     Extension(session): Extension<Session>,
     State(deployment): State<DeploymentImpl>,
 ) -> Result<ResponseJson<ApiResponse<QueueStatus>>, ApiError> {
-    let had_deferred_restart = deployment
-        .queued_message_service()
-        .cancel_deferred_mcp_restart(session.id);
-    if had_deferred_restart
-        || has_active_mcp_session_restart(session.id)
-        || deployment
-            .queued_message_service()
-            .has_mcp_restart(session.id)
-    {
+    let queue = deployment.queued_message_service();
+    let had_restart = queue
+        .cancel_deferred_mcp_restart(session.id)
+        .map_err(|message| ApiError::Conflict(message.into()))?
+        || queue.has_mcp_restart(session.id);
+    // Remove the entry before superseding the reservation. Otherwise the
+    // synthetic continuation can disappear before cancellation sees its ID.
+    queue.cancel_queued(session.id);
+    if had_restart || has_active_mcp_session_restart(session.id) {
         supersede_mcp_session_restart(session.id, &deployment).await;
     }
-    deployment
-        .queued_message_service()
-        .cancel_queued(session.id);
 
     deployment
         .track_if_analytics_allowed(

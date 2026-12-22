@@ -183,7 +183,7 @@ pub async fn follow_up(
 ) -> Result<ResponseJson<ApiResponse<FollowUpResult>>, ApiError> {
     with_session_admission(
         session.id,
-        follow_up_inner(session, deployment, payload, true),
+        follow_up_inner(session, deployment, payload, true, None),
     )
     .await
 }
@@ -195,7 +195,7 @@ pub async fn follow_up_now(
 ) -> Result<ResponseJson<ApiResponse<FollowUpResult>>, ApiError> {
     with_session_admission(
         session.id,
-        follow_up_inner(session, deployment, payload, false),
+        follow_up_inner(session, deployment, payload, false, None),
     )
     .await
 }
@@ -205,6 +205,7 @@ async fn follow_up_inner(
     deployment: DeploymentImpl,
     payload: CreateFollowUpAttempt,
     queue_busy: bool,
+    restart: Option<&mut services::services::queued_message::RestartAdmission<'_>>,
 ) -> Result<ResponseJson<ApiResponse<FollowUpResult>>, ApiError> {
     let pool = &deployment.db().pool;
 
@@ -315,11 +316,13 @@ async fn follow_up_inner(
 
     let execution_process = deployment
         .container()
-        .start_execution(
+        .start_execution_with_restart_admission(
             &workspace,
             &session,
             &action,
             &ExecutionProcessRunReason::CodingAgent,
+            Uuid::new_v4(),
+            restart,
         )
         .await?;
 

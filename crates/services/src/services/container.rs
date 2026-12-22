@@ -79,6 +79,7 @@ use crate::services::{
     issue_comment_delivery::TurnFinalizedEvent,
     normalized_log_cache,
     notification::NotificationService,
+    queued_message::RestartAdmission,
 };
 
 static SESSION_ADMISSION: LazyLock<DashMap<Uuid, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
@@ -106,6 +107,15 @@ pub async fn with_session_admission<F: std::future::Future>(
     ADMITTED_SESSION.scope(session_id, future).await
 }
 
+/// Worker dispatch requires a committed job. Local spawn can run before its
+/// process group is recorded, so a dropped local launch is never safe to infer
+/// from a missing database owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionLaunch {
+    Worker,
+    Local,
+}
+
 /// Where an execution's start stands between inserting its row as `Running`
 /// and its dispatch returning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,12 +125,12 @@ enum StartPhase {
     /// The launch boundary was crossed: a worker job is being created or a
     /// local process is being spawned. From here something may be running even
     /// though no durable launch evidence is recorded yet.
-    Launching,
+    Launching(ExecutionLaunch),
     /// An explicit stop ended the row while the start was still preparing. The
     /// start must not launch if it ever resumes.
     Stopped,
-    /// The caller went away mid-launch. Whether a process ran is unknown.
-    LaunchInterrupted,
+    /// The launching future was dropped and cannot resume.
+    LaunchInterrupted(ExecutionLaunch),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,7 +160,11 @@ pub enum ExecutionStartState {
         age: Duration,
     },
     Launching,
+    /// Worker launch was cancelled. Only the guarded database write can
+    /// establish that no job was created.
     LaunchInterrupted,
+    /// The local process may have run before its PGID was persisted.
+    LocalLaunchInterrupted,
 }
 
 fn start_state_of(entry: Option<&StartEntry>) -> ExecutionStartState {
@@ -160,9 +174,14 @@ fn start_state_of(entry: Option<&StartEntry>) -> ExecutionStartState {
             StartPhase::Preparing => ExecutionStartState::Preparing {
                 age: entry.since.elapsed(),
             },
-            StartPhase::Launching => ExecutionStartState::Launching,
+            StartPhase::Launching(_) => ExecutionStartState::Launching,
             StartPhase::Stopped => ExecutionStartState::NotStarting,
-            StartPhase::LaunchInterrupted => ExecutionStartState::LaunchInterrupted,
+            StartPhase::LaunchInterrupted(ExecutionLaunch::Worker) => {
+                ExecutionStartState::LaunchInterrupted
+            }
+            StartPhase::LaunchInterrupted(ExecutionLaunch::Local) => {
+                ExecutionStartState::LocalLaunchInterrupted
+            }
         },
     }
 }
@@ -191,14 +210,14 @@ pub fn unowned_stop_decision(pgid: Option<i64>, start: ExecutionStartState) -> U
         return UnownedStopDecision::PreserveForBootRecovery;
     }
     match start {
-        ExecutionStartState::LaunchInterrupted => UnownedStopDecision::PreserveForBootRecovery,
+        ExecutionStartState::LocalLaunchInterrupted => UnownedStopDecision::PreserveForBootRecovery,
         ExecutionStartState::Launching => UnownedStopDecision::StillStarting,
         ExecutionStartState::Preparing { age } if age < ABANDONED_START_AFTER => {
             UnownedStopDecision::StillStarting
         }
-        ExecutionStartState::Preparing { .. } | ExecutionStartState::NotStarting => {
-            UnownedStopDecision::Terminalize
-        }
+        ExecutionStartState::Preparing { .. }
+        | ExecutionStartState::NotStarting
+        | ExecutionStartState::LaunchInterrupted => UnownedStopDecision::Terminalize,
     }
 }
 
@@ -212,12 +231,64 @@ pub fn resolve_unowned_stop(execution_id: Uuid, pgid: Option<i64>) -> UnownedSto
         None => unowned_stop_decision(pgid, ExecutionStartState::NotStarting),
         Some(mut entry) => {
             let decision = unowned_stop_decision(pgid, start_state_of(Some(&entry)));
-            if decision == UnownedStopDecision::Terminalize {
+            if decision == UnownedStopDecision::Terminalize && entry.phase == StartPhase::Preparing
+            {
                 entry.phase = StartPhase::Stopped;
             }
             decision
         }
     }
+}
+
+/// Complete an unowned stop after resolving the start state. The worker job
+/// insert requires a running row, so even an insert still executing in SQLite
+/// after cancellation cannot win alongside this conditional update.
+pub async fn terminalize_unlaunched_stop(
+    pool: &sqlx::SqlitePool,
+    process: &ExecutionProcess,
+    status: ExecutionProcessStatus,
+) -> Result<bool, SqlxError> {
+    if execution_start_state(process.id) != ExecutionStartState::LaunchInterrupted {
+        return ExecutionProcess::terminalize_if_unlaunched(pool, process.id, status).await;
+    }
+
+    // SQLite may commit after the Stop caller disconnects. Keep the write
+    // and its registry cleanup owned by the same cancellation-independent task.
+    let pool = pool.clone();
+    let execution_id = process.id;
+    let session_id = process.session_id;
+    let coding_agent = process.run_reason == ExecutionProcessRunReason::CodingAgent;
+    tokio::spawn(async move {
+        if !ExecutionProcess::terminalize_if_unlaunched(&pool, execution_id, status).await? {
+            return Ok(false);
+        }
+        let interrupted = EXECUTION_STARTS.remove_if(&execution_id, |_, entry| {
+            entry.phase == StartPhase::LaunchInterrupted(ExecutionLaunch::Worker)
+        });
+        if interrupted.is_some() && coding_agent {
+            tracing::warn!(
+                %execution_id,
+                %session_id,
+                "Stopped an interrupted worker launch before dispatch"
+            );
+            #[cfg(not(test))]
+            if let Err(error) = execution_process::append_log_message(
+                session_id,
+                execution_id,
+                &LogMsg::Stderr(
+                    "The request was interrupted before dispatch. Nothing ran. Send the message again."
+                        .into(),
+                ),
+            )
+            .await
+            {
+                tracing::warn!(%execution_id, %error, "Could not record interrupted launch");
+            }
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Cross the launch boundary. Call this immediately before the first step that
@@ -227,13 +298,14 @@ pub fn resolve_unowned_stop(execution_id: Uuid, pgid: Option<i64>) -> UnownedSto
 /// case the caller must not launch. An execution with no registered start (a
 /// path that does not go through the guarded start) is always allowed.
 #[must_use]
-pub fn begin_execution_launch(execution_id: Uuid) -> bool {
+pub fn begin_execution_launch(execution_id: Uuid, launch: ExecutionLaunch) -> bool {
     match EXECUTION_STARTS.get_mut(&execution_id) {
         None => true,
         Some(mut entry) => match entry.phase {
-            StartPhase::Stopped => false,
-            StartPhase::Preparing | StartPhase::Launching | StartPhase::LaunchInterrupted => {
-                entry.phase = StartPhase::Launching;
+            StartPhase::Stopped | StartPhase::LaunchInterrupted(_) => false,
+            StartPhase::Launching(current) => current == launch,
+            StartPhase::Preparing => {
+                entry.phase = StartPhase::Launching(launch);
                 true
             }
         },
@@ -279,9 +351,8 @@ enum StartOutcome {
 /// until the next restart.
 ///
 /// Dropped while the start is still preparing, the guard ends the row. Dropped
-/// after the launch boundary, it cannot know whether a process ran, so it
-/// leaves the row for boot recovery and records that the launch was
-/// interrupted.
+/// after the launch boundary, it records the interruption. Stop can still
+/// prove that a worker launch never dispatched. Local spawns need recovery.
 struct ExecutionStartGuard {
     execution_id: Uuid,
     session_id: Uuid,
@@ -336,8 +407,8 @@ impl Drop for ExecutionStartGuard {
                     entry.remove();
                     false
                 }
-                StartPhase::Launching | StartPhase::LaunchInterrupted => {
-                    entry.get_mut().phase = StartPhase::LaunchInterrupted;
+                StartPhase::Launching(launch) | StartPhase::LaunchInterrupted(launch) => {
+                    entry.get_mut().phase = StartPhase::LaunchInterrupted(launch);
                     false
                 }
             },
@@ -2836,6 +2907,28 @@ pub trait ContainerService {
         run_reason: &ExecutionProcessRunReason,
         execution_process_id: Uuid,
     ) -> Result<ExecutionProcess, ContainerError> {
+        self.start_execution_with_restart_admission(
+            workspace,
+            session,
+            executor_action,
+            run_reason,
+            execution_process_id,
+            None,
+        )
+        .await
+    }
+
+    /// A claimed follow-up needs to know if its prompt entered history even
+    /// when dispatch fails and the database is unavailable for a second read.
+    async fn start_execution_with_restart_admission(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        executor_action: &ExecutorAction,
+        run_reason: &ExecutionProcessRunReason,
+        execution_process_id: Uuid,
+        restart: Option<&mut RestartAdmission<'_>>,
+    ) -> Result<ExecutionProcess, ContainerError> {
         with_session_admission(session.id, async {
             let _launch_guard = workspace_execution_gate(workspace.id)
                 .try_read_owned()
@@ -2844,12 +2937,13 @@ pub trait ContainerService {
                         "Workspace execution start rejected while its process group is restarting"
                     ))
                 })?;
-            self.start_execution_with_id_during_workspace_restart(
+            self.start_execution_admitted(
                 workspace,
                 session,
                 executor_action,
                 run_reason,
                 execution_process_id,
+                restart,
             )
             .await
         })
@@ -2879,6 +2973,7 @@ pub trait ContainerService {
             executor_action,
             run_reason,
             Uuid::new_v4(),
+            None,
         )
         .await
     }
@@ -2892,39 +2987,20 @@ pub trait ContainerService {
         session: &Session,
         executor_action: &ExecutorAction,
         run_reason: &ExecutionProcessRunReason,
+        restart: Option<&mut RestartAdmission<'_>>,
     ) -> Result<ExecutionProcess, ContainerError> {
         with_session_admission(session.id, async {
             let _launch_guard = workspace_execution_gate(workspace.id).read_owned().await;
-            self.start_execution_with_id_during_workspace_restart(
-                workspace,
-                session,
-                executor_action,
-                run_reason,
-                Uuid::new_v4(),
-            )
-            .await
-        })
-        .await
-    }
-
-    async fn start_execution_with_id_during_workspace_restart(
-        &self,
-        workspace: &Workspace,
-        session: &Session,
-        executor_action: &ExecutorAction,
-        run_reason: &ExecutionProcessRunReason,
-        execution_process_id: Uuid,
-    ) -> Result<ExecutionProcess, ContainerError> {
-        with_session_admission(
-            session.id,
             self.start_execution_admitted(
                 workspace,
                 session,
                 executor_action,
                 run_reason,
-                execution_process_id,
-            ),
-        )
+                Uuid::new_v4(),
+                restart,
+            )
+            .await
+        })
         .await
     }
 
@@ -2936,6 +3012,7 @@ pub trait ContainerService {
         executor_action: &ExecutorAction,
         run_reason: &ExecutionProcessRunReason,
         execution_process_id: Uuid,
+        restart: Option<&mut RestartAdmission<'_>>,
     ) -> Result<ExecutionProcess, ContainerError> {
         if *run_reason == ExecutionProcessRunReason::CodingAgent
             && ExecutionProcess::has_running_coding_agent_for_session(&self.db().pool, session.id)
@@ -2982,13 +3059,19 @@ pub trait ContainerService {
         // `create` writes the row and then awaits more work, and a stop
         // arriving in that gap must find the start in flight rather than end a
         // row that is about to launch.
+        if restart.as_ref().is_some_and(|claim| !claim.admit()) {
+            return Err(ContainerError::Other(anyhow!(
+                "Workspace restart was cancelled"
+            )));
+        }
         let start_guard =
             ExecutionStartGuard::register(self.db().pool.clone(), execution_process_id, session.id);
-        let execution_process = ExecutionProcess::create(
+        let execution_process = ExecutionProcess::create_tracking_insert(
             &self.db().pool,
             &create_execution_process,
             execution_process_id,
             &repo_states,
+            restart.map(|claim| &mut claim.created),
         )
         .await?;
         // A process is about to write to the worktree (any run reason). Only mark
@@ -3190,6 +3273,7 @@ pub trait ContainerService {
                 &ctx.session,
                 next_action,
                 &next_run_reason,
+                None,
             )
             .await
         {
@@ -4441,15 +4525,17 @@ mod abandoned_start_tests {
     use std::time::Duration;
 
     use db::models::{
-        execution_process::ExecutionProcessStatus, execution_worker_job::ExecutionWorkerJob,
+        execution_process::{ExecutionProcess, ExecutionProcessStatus},
+        execution_worker_job::ExecutionWorkerJob,
     };
     use sqlx::SqlitePool;
     use uuid::Uuid;
 
     use super::{
-        ABANDONED_START_AFTER, EXECUTION_STARTS, ExecutionStartGuard, ExecutionStartState,
-        StartOutcome, UnownedStopDecision, begin_execution_launch, execution_start_state,
-        fail_abandoned_start, resolve_unowned_stop, unowned_stop_decision,
+        ABANDONED_START_AFTER, EXECUTION_STARTS, ExecutionLaunch, ExecutionStartGuard,
+        ExecutionStartState, StartOutcome, UnownedStopDecision, begin_execution_launch,
+        execution_start_state, fail_abandoned_start, resolve_unowned_stop,
+        terminalize_unlaunched_stop, unowned_stop_decision,
     };
 
     /// Age a registered start past the abandonment bound.
@@ -4604,12 +4690,137 @@ mod abandoned_start_tests {
     }
 
     #[tokio::test]
-    async fn a_start_dropped_after_the_launch_boundary_is_preserved_not_failed() {
+    async fn stop_recovers_a_worker_launch_dropped_before_dispatch() {
+        let pool = pool().await;
+        let id = insert_running(&pool, None).await;
+        let process = ExecutionProcess::find_by_id(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (ready, launching) = tokio::sync::oneshot::channel();
+        let start = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let _guard = ExecutionStartGuard::register(pool, id, Uuid::new_v4());
+                assert!(begin_execution_launch(id, ExecutionLaunch::Worker));
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        launching.await.unwrap();
+        assert_eq!(
+            resolve_unowned_stop(id, None),
+            UnownedStopDecision::StillStarting
+        );
+        start.abort();
+        assert!(start.await.unwrap_err().is_cancelled());
+
+        assert_eq!(
+            execution_start_state(id),
+            ExecutionStartState::LaunchInterrupted
+        );
+        assert_eq!(
+            resolve_unowned_stop(id, None),
+            UnownedStopDecision::Terminalize
+        );
+        assert!(
+            terminalize_unlaunched_stop(&pool, &process, ExecutionProcessStatus::Killed)
+                .await
+                .unwrap()
+        );
+        assert!(!EXECUTION_STARTS.contains_key(&id));
+        assert!(
+            !terminalize_unlaunched_stop(&pool, &process, ExecutionProcessStatus::Failed)
+                .await
+                .unwrap()
+        );
+        assert_eq!(status(&pool, id).await, ExecutionProcessStatus::Killed);
+        assert!(
+            !ExecutionProcess::has_running_coding_agent_for_session(&pool, process.session_id)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnecting_stop_cannot_separate_the_write_from_registry_cleanup() {
+        let pool = pool().await;
+        let id = insert_running(&pool, None).await;
+        let process = ExecutionProcess::find_by_id(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let guard = ExecutionStartGuard::register(pool.clone(), id, process.session_id);
+        assert!(begin_execution_launch(id, ExecutionLaunch::Worker));
+        drop(guard);
+
+        // Hold the only connection so the write cannot finish until the
+        // caller's future has been dropped.
+        let connection = pool.acquire().await.unwrap();
+        let mut stop = Box::pin(terminalize_unlaunched_stop(
+            &pool,
+            &process,
+            ExecutionProcessStatus::Killed,
+        ));
+        assert!(futures::poll!(&mut stop).is_pending());
+        drop(stop);
+        drop(connection);
+
+        assert_eq!(
+            wait_for_status(&pool, id, ExecutionProcessStatus::Killed).await,
+            ExecutionProcessStatus::Killed
+        );
+        assert!(!EXECUTION_STARTS.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn interrupted_stop_preserves_late_launch_evidence() {
+        let pool = pool().await;
+        for worker in [true, false] {
+            let id = insert_running(&pool, None).await;
+            let process = ExecutionProcess::find_by_id(&pool, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let guard = ExecutionStartGuard::register(pool.clone(), id, process.session_id);
+            assert!(begin_execution_launch(id, ExecutionLaunch::Worker));
+            drop(guard);
+            assert_eq!(
+                resolve_unowned_stop(id, None),
+                UnownedStopDecision::Terminalize
+            );
+            if worker {
+                ExecutionWorkerJob::create_pending(&pool, id, Uuid::new_v4(), "digest")
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("UPDATE execution_processes SET pgid = 4242 WHERE id = ?")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                !terminalize_unlaunched_stop(&pool, &process, ExecutionProcessStatus::Killed)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(status(&pool, id).await, ExecutionProcessStatus::Running);
+            assert_eq!(
+                execution_start_state(id),
+                ExecutionStartState::LaunchInterrupted
+            );
+            EXECUTION_STARTS.remove(&id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_local_spawn_is_preserved_before_pgid_persistence() {
         let pool = pool().await;
         let id = insert_running(&pool, None).await;
 
         let guard = ExecutionStartGuard::register(pool.clone(), id, Uuid::new_v4());
-        assert!(begin_execution_launch(id));
+        assert!(begin_execution_launch(id, ExecutionLaunch::Local));
         assert_eq!(execution_start_state(id), ExecutionStartState::Launching);
         // A stop that arrives mid-launch must wait, not end the row.
         assert_eq!(
@@ -4623,7 +4834,7 @@ mod abandoned_start_tests {
 
         assert_eq!(
             execution_start_state(id),
-            ExecutionStartState::LaunchInterrupted
+            ExecutionStartState::LocalLaunchInterrupted
         );
         assert_eq!(
             resolve_unowned_stop(id, None),
@@ -4653,7 +4864,8 @@ mod abandoned_start_tests {
         );
 
         // The hung start resumes and reaches the launch boundary.
-        assert!(!begin_execution_launch(id));
+        assert!(!begin_execution_launch(id, ExecutionLaunch::Worker));
+        assert!(!begin_execution_launch(id, ExecutionLaunch::Local));
         // A repeated stop still terminalises (the first write may have failed).
         assert_eq!(
             resolve_unowned_stop(id, None),
@@ -4670,18 +4882,21 @@ mod abandoned_start_tests {
         let guard = ExecutionStartGuard::register(pool.clone(), id, Uuid::new_v4());
         age_past_bound(id);
 
-        assert!(begin_execution_launch(id));
+        assert!(begin_execution_launch(id, ExecutionLaunch::Worker));
         assert_eq!(
             resolve_unowned_stop(id, None),
             UnownedStopDecision::StillStarting
         );
-        assert!(begin_execution_launch(id));
+        assert!(begin_execution_launch(id, ExecutionLaunch::Worker));
         assert_eq!(guard.disarm(), StartOutcome::Returned);
     }
 
     #[test]
     fn an_execution_without_a_registered_start_may_always_launch() {
-        assert!(begin_execution_launch(Uuid::new_v4()));
+        assert!(begin_execution_launch(
+            Uuid::new_v4(),
+            ExecutionLaunch::Worker
+        ));
     }
 
     #[test]
@@ -4696,6 +4911,7 @@ mod abandoned_start_tests {
             },
             ExecutionStartState::Launching,
             ExecutionStartState::LaunchInterrupted,
+            ExecutionStartState::LocalLaunchInterrupted,
         ] {
             assert_eq!(
                 unowned_stop_decision(Some(4242), start),
@@ -4713,9 +4929,13 @@ mod abandoned_start_tests {
     }
 
     #[test]
-    fn an_interrupted_launch_without_a_process_group_is_still_preserved() {
+    fn only_an_interrupted_worker_launch_can_be_resolved_from_durable_evidence() {
         assert_eq!(
             unowned_stop_decision(None, ExecutionStartState::LaunchInterrupted),
+            UnownedStopDecision::Terminalize
+        );
+        assert_eq!(
+            unowned_stop_decision(None, ExecutionStartState::LocalLaunchInterrupted),
             UnownedStopDecision::PreserveForBootRecovery
         );
         assert_eq!(

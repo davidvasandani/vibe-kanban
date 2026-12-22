@@ -1834,3 +1834,11 @@ worktree (process start/exit, VK git operations, target-ref moves) and by a chea
 stat fingerprint, never by a bare timer; they are single-flight per workspace, bounded
 in concurrency process-wide, and invalidation always beats an in-flight result.
 Direct safety checks (e.g. archive cleanliness) keep calling git directly.
+
+## Review for vk/6169-stop-and-workspa
+
+II, VI, XII, XV and XXVIII govern interrupted launches. An undispatched
+worker turn can end under the existing conditional write. A local spawn may
+precede its process group record, so preserve that uncertainty. Restart must
+have exactly one consumer even when the turn has no exit monitor. Existing
+principles cover this change.
