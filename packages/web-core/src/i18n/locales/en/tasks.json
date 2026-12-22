@@ -140,6 +140,8 @@
       "send": "Send",
       "sending": "Sending",
       "queue": "Queue",
+      "interrupt": "Interrupt & send",
+      "interrupting": "Interrupting…",
       "cancelQueue": "Cancel Queue",
       "requestChanges": "Request Changes",
       "approve": "Approve",

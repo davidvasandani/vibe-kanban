@@ -401,6 +401,8 @@
       "send": "傳送",
       "sending": "傳送中",
       "queue": "加入佇列",
+      "interrupt": "中斷並傳送",
+      "interrupting": "正在中斷…",
       "cancelQueue": "取消佇列",
       "requestChanges": "請求變更",
       "approve": "核准",

@@ -2181,6 +2181,26 @@ impl LocalContainerService {
         })
     }
 
+    async fn record_local_stop(
+        &self,
+        process: &ExecutionProcess,
+        status: ExecutionProcessStatus,
+    ) -> Result<(), ContainerError> {
+        // The exit monitor may have finalized between the read and the stop.
+        // An interrupt must not turn a failed or uncertain exit into a confirmed
+        // kill. Explicit reconciliation of an indeterminate row stays separate.
+        if process.status == ExecutionProcessStatus::Running
+            && status == ExecutionProcessStatus::Killed
+        {
+            ExecutionProcess::complete_if_running(&self.db.pool, process.id, status).await?;
+        } else {
+            let exit_code = (status == ExecutionProcessStatus::Completed).then_some(0);
+            ExecutionProcess::update_completion(&self.db.pool, process.id, status, exit_code)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Stop a process that was adopted from a previous server instance:
     /// there is no child handle, so the process group is signalled directly.
     async fn stop_adopted_execution(
@@ -2189,13 +2209,7 @@ impl LocalContainerService {
         status: ExecutionProcessStatus,
         pgid: i32,
     ) -> Result<(), ContainerError> {
-        let exit_code = if status == ExecutionProcessStatus::Completed {
-            Some(0)
-        } else {
-            None
-        };
-        ExecutionProcess::update_completion(&self.db.pool, execution_process.id, status, exit_code)
-            .await?;
+        self.record_local_stop(execution_process, status).await?;
 
         #[cfg(unix)]
         utils::process::kill_process_group_by_pgid(pgid).await;
@@ -6736,14 +6750,7 @@ impl ContainerService for LocalContainerService {
                 "Child process not found for execution"
             )));
         };
-        let exit_code = if status == ExecutionProcessStatus::Completed {
-            Some(0)
-        } else {
-            None
-        };
-
-        ExecutionProcess::update_completion(&self.db.pool, execution_process.id, status, exit_code)
-            .await?;
+        self.record_local_stop(execution_process, status).await?;
 
         // Try graceful cancellation first, then force kill
         if let Some(cancel) = self.take_cancellation_token(&execution_process.id).await {

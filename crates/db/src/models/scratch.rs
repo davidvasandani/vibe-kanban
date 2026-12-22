@@ -478,6 +478,31 @@ impl Scratch {
         Ok(scratches)
     }
 
+    /// Replace only the revision the editor loaded or saved. The payload
+    /// distinguishes writes that shared the same millisecond timestamp.
+    pub async fn update_if_unchanged(
+        &self,
+        pool: &SqlitePool,
+        data: &UpdateScratch,
+    ) -> Result<Option<Self>, ScratchError> {
+        data.payload.validate_type(self.scratch_type())?;
+        sqlx::query_as::<_, ScratchRow>(
+            "UPDATE scratch SET payload = ?, updated_at = datetime('now', 'subsec')
+             WHERE id = ? AND scratch_type = ? AND updated_at = datetime(?, 'subsec')
+               AND payload = ?
+             RETURNING id, scratch_type, payload, created_at, updated_at",
+        )
+        .bind(serde_json::to_string(&data.payload)?)
+        .bind(self.id)
+        .bind(self.scratch_type().to_string())
+        .bind(self.updated_at)
+        .bind(serde_json::to_string(&self.payload)?)
+        .fetch_optional(pool)
+        .await?
+        .map(Scratch::try_from)
+        .transpose()
+    }
+
     /// Upsert a scratch record - creates if not exists, updates if exists.
     pub async fn update(
         pool: &SqlitePool,
