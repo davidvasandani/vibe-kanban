@@ -364,7 +364,12 @@ impl GitCli {
         // Stage changed and untracked files explicitly, which is faster than `git add -A` for large repos.
         // Use raw paths from `get_worktree_status` to avoid lossy UTF-8 conversions for odd filenames.
         let status = self.get_worktree_status(worktree_path)?;
-        let dirty = !status.entries.is_empty();
+        // Diff always includes untracked files. For the automatic commit
+        // preflight respect status.showUntrackedFiles just as commit() does.
+        let dirty = status.uncommitted_tracked != 0
+            || (self.deadline.is_some()
+                && status.untracked != 0
+                && self.has_changes(worktree_path)?);
         let mut paths_to_add: Vec<Vec<u8>> = Vec::new();
         for entry in status.entries {
             paths_to_add.push(entry.path);

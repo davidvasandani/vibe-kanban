@@ -744,6 +744,7 @@ impl DiffStatsCache {
         &self,
         workspace_id: Uuid,
         generation: u64,
+        expected: &[Option<(u64, u64)>],
         current: Option<&Fingerprint>,
         committed: &[bool],
     ) -> bool {
@@ -754,7 +755,9 @@ impl DiffStatsCache {
         if slot.generation.load(Ordering::Acquire) != generation {
             return false;
         }
-        if let (Some(before), Some(after)) = (&mut meta.fingerprint, current) {
+        if let (Some(before), Some(after)) = (&mut meta.fingerprint, current)
+            && before.0 == expected
+        {
             if !committed.is_empty() {
                 before.note_commits(after, committed);
             }
@@ -1703,10 +1706,22 @@ mod tests {
                     Some(initial.clone()),
                 )
                 .unwrap();
-            assert!(cache.check_worker_fingerprint(id, generation, Some(&initial), &[]));
+            assert!(cache.check_worker_fingerprint(
+                id,
+                generation,
+                &initial.0,
+                Some(&initial),
+                &[]
+            ));
             let mut current = initial.clone();
             current.0[changed] = Some((1, 2));
-            assert!(!cache.check_worker_fingerprint(id, generation, Some(&current), &commits));
+            assert!(!cache.check_worker_fingerprint(
+                id,
+                generation,
+                &initial.0,
+                Some(&current),
+                &commits
+            ));
             assert_ne!(generation, cache.generation(id));
         }
     }

@@ -3224,6 +3224,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_diff_includes_hidden_untracked_files_without_selecting_them_for_commit() {
+        let (_temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        git::GitCli::new()
+            .git(&repo, ["config", "status.showUntrackedFiles", "no"])
+            .unwrap();
+        let mut request = dispatch(&workspace, "hidden", "echo pending >repo/new");
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let stats = wait_terminal(&supervisor, id)
+            .await
+            .terminal
+            .unwrap()
+            .diff_stats
+            .unwrap();
+        assert_eq!(stats.files_changed, 1);
+        assert!(stats.dirty_repos.is_empty());
+    }
+
+    #[tokio::test]
     async fn turn_diff_rejects_redirected_worktree() {
         let (temp, supervisor, workspace) = fixture();
         let repo = workspace.join("repo");

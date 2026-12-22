@@ -402,9 +402,13 @@ struct PublishedWorkerDiff<'a> {
 fn publish_worker_diff<'a>(
     turn: Option<&WorkerDiffTurn>,
     evidence: Option<&'a TerminalEvidence>,
+    fingerprint: git::workspace_fingerprint::Fingerprint,
 ) -> Option<PublishedWorkerDiff<'a>> {
     let turn = turn?;
     let stats = evidence?.diff_stats.as_ref()?;
+    if fingerprint.0 != stats.fingerprint {
+        return None;
+    }
     let outcome = diff_stream::DiffStatsOutcome {
         stats: diff_stream::DiffStats {
             files_changed: stats.files_changed,
@@ -418,9 +422,7 @@ fn publish_worker_diff<'a>(
             turn.workspace_id,
             turn.generation,
             &outcome,
-            Some(git::workspace_fingerprint::Fingerprint(
-                stats.fingerprint.clone(),
-            )),
+            Some(fingerprint),
         )
         .map(|generation| PublishedWorkerDiff { generation, stats })
 }
@@ -469,7 +471,9 @@ mod final_output_reconciliation_tests {
             observed_at: Utc::now(),
             diff_stats: None,
         };
-        assert!(super::publish_worker_diff(Some(&turn), Some(&evidence)).is_none());
+        assert!(
+            super::publish_worker_diff(Some(&turn), Some(&evidence), Default::default()).is_none()
+        );
         evidence.diff_stats = Some(super::WorkerDiffStats {
             fingerprint: vec![],
             files_changed: 0,
@@ -477,14 +481,25 @@ mod final_output_reconciliation_tests {
             lines_removed: 0,
             dirty_repos: vec!["reverted".into()],
         });
-        assert!(super::publish_worker_diff(None, Some(&evidence)).is_none());
-        let published = super::publish_worker_diff(Some(&turn), Some(&evidence)).unwrap();
+        assert!(super::publish_worker_diff(None, Some(&evidence), Default::default()).is_none());
+        assert!(
+            super::publish_worker_diff(
+                Some(&turn),
+                Some(&evidence),
+                git::workspace_fingerprint::Fingerprint(vec![None])
+            )
+            .is_none()
+        );
+        let published =
+            super::publish_worker_diff(Some(&turn), Some(&evidence), Default::default()).unwrap();
         assert_eq!(published.stats.dirty_repos, ["reverted"]);
         let next = cache.plan_for_request(id, false, || panic!("coordinator scan"));
         assert_eq!(next.stats.unwrap().files_changed, 0);
         assert!(!next.stale);
         cache.invalidate(id);
-        assert!(super::publish_worker_diff(Some(&turn), Some(&evidence)).is_none());
+        assert!(
+            super::publish_worker_diff(Some(&turn), Some(&evidence), Default::default()).is_none()
+        );
     }
 
     #[test]
@@ -2909,6 +2924,19 @@ impl LocalContainerService {
         }
     }
 
+    /// Check pre-scan stamps for every terminal event, including failed
+    /// jobs and scripts which never run the automatic commit path.
+    async fn verified_worker_diff<'a>(
+        &self,
+        dispatch: Option<&(WorkerDiffTurn, Workspace)>,
+        evidence: Option<&'a TerminalEvidence>,
+    ) -> Option<PublishedWorkerDiff<'a>> {
+        let (turn, workspace) = dispatch?;
+        evidence?.diff_stats.as_ref()?;
+        let current = self.completion_fingerprint(workspace).await?;
+        publish_worker_diff(Some(turn), evidence, current)
+    }
+
     /// Advisory metadata must not hold session admission on a stuck NFS
     /// mount. A missing fingerprint invalidates the snapshot for the queue.
     async fn completion_fingerprint(
@@ -2958,6 +2986,7 @@ impl LocalContainerService {
                 .check_worker_fingerprint(
                     ctx.workspace.id,
                     published.generation,
+                    &published.stats.fingerprint,
                     current.as_ref(),
                     &[],
                 )
@@ -3803,7 +3832,7 @@ impl LocalContainerService {
         worker_node_id: Uuid,
         resume_from: Option<u64>,
         replay_through: Option<u64>,
-        diff_turn: Option<WorkerDiffTurn>,
+        diff_turn: Option<(WorkerDiffTurn, Workspace)>,
     ) -> Result<(), ContainerError> {
         let client = self.worker_client.clone().ok_or_else(|| {
             ContainerError::Other(anyhow!("Cluster worker client is not configured"))
@@ -3930,7 +3959,9 @@ impl LocalContainerService {
                                 None,
                             ),
                         };
-                        let published = publish_worker_diff(diff_turn.as_ref(), evidence.as_ref());
+                        let published = container
+                            .verified_worker_diff(diff_turn.as_ref(), evidence.as_ref())
+                            .await;
                         let evidence_json = evidence
                             .as_ref()
                             .map(serde_json::to_value)
@@ -4278,7 +4309,9 @@ impl LocalContainerService {
                 }
 
                 if let Some((worker_state, process_state, evidence)) = terminal {
-                    let published = publish_worker_diff(diff_turn.as_ref(), Some(&evidence));
+                    let published = container
+                        .verified_worker_diff(diff_turn.as_ref(), Some(&evidence))
+                        .await;
                     let evidence_json = serde_json::to_value(&evidence).ok();
                     let _ = ExecutionWorkerJob::update_state(
                         &db.pool,
@@ -4499,6 +4532,7 @@ impl LocalContainerService {
                     WORKSPACE_DIFF_STATS.check_worker_fingerprint(
                         ctx.workspace.id,
                         snapshot.generation,
+                        &snapshot.stats.fingerprint,
                         fp.as_ref(),
                         &changed,
                     );
@@ -5376,7 +5410,7 @@ impl LocalContainerService {
                         .map(|r| (r.repo.name, r.target_branch))
                         .collect()
                 });
-        let diff_turn = diff_targets.as_ref().map(|_| turn);
+        let diff_turn = diff_targets.as_ref().map(|_| (turn, workspace.clone()));
         let mut dispatch = ExecutionDispatch {
             diff_targets,
             authority,

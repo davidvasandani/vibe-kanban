@@ -16,6 +16,7 @@
 - [x] T009 Check effective repository paths and fingerprint freshness around commits in crates/git/src/lib.rs, crates/worker/src/execution.rs, crates/services/src/services/workspace_diff_stats.rs and crates/local-deployment/src/container.rs.
 
 - [x] T010 Bound completion probes in crates/local-deployment/src/container.rs and detect changes to MERGE_HEAD in crates/git/src/workspace_fingerprint.rs with regression tests.
+- [x] T011 Verify the original fingerprint on all exits and preserve the untracked-file setting in crates/local-deployment/src/container.rs, crates/services/src/services/workspace_diff_stats.rs, crates/worker/src/execution.rs and crates/git/src/cli.rs.
 
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.
