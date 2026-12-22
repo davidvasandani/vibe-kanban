@@ -1879,26 +1879,54 @@ impl TurnDiff {
         }
         let path = self.workspace.join(name);
         let dot_git = path.join(".git");
+        let kind = dot_git.symlink_metadata().ok()?.file_type();
         if git::GitCli::has_stuck_command(&path)
             || path.canonicalize().ok()? != path
-            || dot_git.symlink_metadata().ok()?.is_symlink()
+            || !(kind.is_file() || kind.is_dir())
         {
             return None;
         }
+        let (admin, common) = git::workspace_fingerprint::resolve_git_dirs(&path)?;
         let authorized = match WorktreeLinkage::probe(&path, &self.shared_root) {
             LinkageStatus::OwnRepository if !std::fs::exists(dot_git.join("commondir")).ok()? => {
                 Some(path)
             }
             LinkageStatus::Portable { common_dir } => {
-                let admin = git::GitService::new()
-                    .get_git_dir(&path)
-                    .ok()?
-                    .canonicalize()
-                    .ok()?;
+                let admin = admin.canonicalize().ok()?;
                 (admin.parent()? == common_dir.join("worktrees")).then_some(path)
             }
             _ => None,
         }?;
+        // Check before opening the repository through libgit2. Git pointers
+        // and config can have been replaced by special files during the turn.
+        if !admin.join("HEAD").symlink_metadata().ok()?.is_file()
+            || !common.join("config").symlink_metadata().ok()?.is_file()
+            || std::fs::exists(admin.join("config.worktree")).ok()?
+        {
+            return None;
+        }
+        // Repository config is shared but includes and excludes can refer to
+        // node-local files. Leave such workspaces to the coordinator. Ask for
+        // names only, without following includes or reading their contents.
+        let keys = git::GitCli::new()
+            .git_within(
+                &authorized,
+                [
+                    "config",
+                    "--local",
+                    "--no-includes",
+                    "--name-only",
+                    "--list",
+                ],
+                None,
+                deadline.checked_duration_since(std::time::Instant::now())?,
+            )
+            .ok()?;
+        if keys.lines().any(|key| {
+            key == "core.excludesfile" || key == "include.path" || key.starts_with("includeif.")
+        }) {
+            return None;
+        }
         // core.worktree can redirect a repository even with a valid .git.
         let root = git::GitCli::new()
             .git_within(
@@ -3239,6 +3267,50 @@ mod tests {
             "OTHER".into(),
             outside.join(".git").to_string_lossy().into_owned(),
         );
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_diff_rejects_fifo_and_releases_the_scan_permit() {
+        let (_temp, supervisor, workspace) = fixture();
+        fs::create_dir(workspace.join("repo")).unwrap();
+        for script in ["mkfifo repo/.git", "rm repo/.git"] {
+            let mut request = dispatch(&workspace, script, script);
+            request.diff_targets = Some(if script.starts_with("mkfifo") {
+                BTreeMap::from([("repo".into(), "main".into())])
+            } else {
+                BTreeMap::new()
+            });
+            let id = request.execution_id;
+            supervisor.dispatch(request).await.unwrap();
+            let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+            assert_eq!(terminal.exit_code, Some(0));
+            assert_eq!(terminal.diff_stats.is_none(), script.starts_with("mkfifo"));
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_diff_falls_back_for_repository_specific_host_ignore_rules() {
+        let (temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        let ignore = temp.path().join("local-ignore");
+        fs::write(&ignore, "output").unwrap();
+        git::GitCli::new()
+            .git(
+                &repo,
+                ["config", "core.excludesFile", ignore.to_str().unwrap()],
+            )
+            .unwrap();
+        let mut request = dispatch(&workspace, "local-ignore", "touch repo/output");
         request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
         let id = request.execution_id;
         supervisor.dispatch(request).await.unwrap();

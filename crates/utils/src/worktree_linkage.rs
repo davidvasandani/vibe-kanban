@@ -11,9 +11,8 @@
 //!
 //! This module answers one question — *does this worktree's repository resolve
 //! inside the shared root?* — using **filesystem reads only**. No `git`
-//! subprocess and no `git2`, so it is callable from the worker, which depends on
-//! neither. Both pointer directions are checked, because repairing one and
-//! leaving the other leaves a registration that cleanup will later trip over.
+//! subprocess or repository open. Both pointer directions are checked,
+//! since repairing just one leaves a broken registration for cleanup.
 
 use std::{
     fs,
@@ -88,6 +87,32 @@ impl LinkageStatus {
     }
 }
 
+/// Read a short Git pointer without waiting for a writer if the file was
+/// replaced with a pipe. Never follow symlinks to unrelated metadata.
+pub fn read_git_pointer(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "not a regular Git pointer",
+        ));
+    }
+    let mut contents = String::new();
+    file.take(65537).read_to_string(&mut contents)?;
+    if contents.len() > 65536 {
+        return Err(Error::new(ErrorKind::InvalidData, "oversized Git pointer"));
+    }
+    Ok(contents)
+}
+
 /// Reads and interprets a worktree's Git linkage.
 #[derive(Debug, Clone)]
 pub struct WorktreeLinkage;
@@ -114,7 +139,7 @@ impl WorktreeLinkage {
             return LinkageStatus::OwnRepository;
         }
 
-        let contents = match fs::read_to_string(&git_entry) {
+        let contents = match read_git_pointer(&git_entry) {
             Ok(contents) => contents,
             Err(e) => return indeterminate(format_args!("read {}: {e}", git_entry.display())),
         };
@@ -138,7 +163,7 @@ impl WorktreeLinkage {
         // Direction two: the administration directory must name this worktree.
         // Checking only direction one leaves a dangling registration behind.
         let back_pointer_file = admin_dir.join("gitdir");
-        match fs::read_to_string(&back_pointer_file) {
+        match read_git_pointer(&back_pointer_file) {
             Ok(back) => {
                 let found = PathBuf::from(back.trim());
                 if !same_path(&found, &git_entry) {
@@ -684,7 +709,7 @@ fn parse_gitdir_pointer(contents: &str, worktree_path: &Path) -> Option<PathBuf>
 /// not a worktree registration, which we report as unknown rather than guessing.
 fn resolve_common_dir(admin_dir: &Path) -> Result<PathBuf, String> {
     let common_dir_file = admin_dir.join("commondir");
-    let raw = fs::read_to_string(&common_dir_file)
+    let raw = read_git_pointer(&common_dir_file)
         .map_err(|e| format!("read {}: {e}", common_dir_file.display()))?;
     let raw = raw.trim();
     if raw.is_empty() {

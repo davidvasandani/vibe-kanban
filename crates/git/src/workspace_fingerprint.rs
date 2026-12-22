@@ -21,13 +21,15 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+use utils::worktree_linkage::read_git_pointer;
+
 /// `(mtime in ns since the epoch, size)` of one watched path; `None` if absent.
 pub type Stamp = Option<(u64, u64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Fingerprint(pub Vec<Stamp>);
 
-const STAMPS_PER_REPO: usize = 9;
+const STAMPS_PER_REPO: usize = 11;
 
 impl Fingerprint {
     /// A successful automatic commit changes the index and current branch
@@ -62,13 +64,13 @@ fn stamp(path: &Path) -> Stamp {
 
 /// Resolve `(gitdir, commondir)` of a worktree from its `.git` entry without
 /// spawning git: `.git` is either the gitdir itself or a `gitdir: <path>` file.
-fn resolve_git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
+pub fn resolve_git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
     let dot_git = worktree.join(".git");
     let meta = fs::metadata(&dot_git).ok()?;
     let gitdir = if meta.is_dir() {
         dot_git
     } else {
-        let content = fs::read_to_string(&dot_git).ok()?;
+        let content = read_git_pointer(&dot_git).ok()?;
         let target = content.trim().strip_prefix("gitdir:")?.trim();
         let target = PathBuf::from(target);
         if target.is_absolute() {
@@ -77,7 +79,7 @@ fn resolve_git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
             worktree.join(target)
         }
     };
-    let common = match fs::read_to_string(gitdir.join("commondir")) {
+    let common = match read_git_pointer(&gitdir.join("commondir")) {
         Ok(rel) => {
             let rel = PathBuf::from(rel.trim());
             if rel.is_absolute() {
@@ -95,6 +97,11 @@ fn resolve_git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
 // even when all repository metadata lives on the same share. Compare the
 // effective global values without spawning Git or sending file contents.
 fn status_settings(config: &git2::Config, default_ignore: PathBuf) -> Stamp {
+    // Conditional includes depend on the repository and the local account.
+    // A process-wide config cannot determine which ones Git will apply.
+    if config.entries(Some("^includeif\\.")).ok()?.next().is_some() {
+        return None;
+    }
     let mut hash = DefaultHasher::new();
     match config.get_string("status.showUntrackedFiles") {
         Ok(value) => value.hash(&mut hash),
@@ -150,7 +157,7 @@ pub fn compute(probes: &[RepoProbe]) -> Fingerprint {
         };
         stamps.push(stamp(&gitdir.join("index")));
         stamps.push(stamp(&gitdir.join("HEAD")));
-        let branch_ref = fs::read_to_string(gitdir.join("HEAD"))
+        let branch_ref = read_git_pointer(&gitdir.join("HEAD"))
             .ok()
             .and_then(|head| {
                 head.trim()
@@ -167,6 +174,8 @@ pub fn compute(probes: &[RepoProbe]) -> Fingerprint {
         stamps.push(stamp(&common.join("refs/remotes/origin").join(target)));
         // Completing a merge can advance the merge base without moving the target.
         stamps.push(stamp(&gitdir.join("MERGE_HEAD")));
+        stamps.push(stamp(&common.join("config")));
+        stamps.push(stamp(&gitdir.join("config.worktree")));
     }
     stamps.push(global_status_stamp());
     Fingerprint(stamps)
@@ -224,7 +233,11 @@ mod tests {
         let second = status_settings(&config, ignore.clone()).unwrap();
         assert_ne!(first, second);
         config.set_str("status.showUntrackedFiles", "no").unwrap();
-        assert_ne!(second, status_settings(&config, ignore).unwrap());
+        assert_ne!(second, status_settings(&config, ignore.clone()).unwrap());
+        config
+            .set_str("includeIf.gitdir:/host/.path", "extra")
+            .unwrap();
+        assert!(status_settings(&config, ignore).is_none());
     }
 
     #[test]

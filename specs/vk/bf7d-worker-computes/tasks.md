@@ -22,5 +22,7 @@
 
 - [x] T013 Preserve fallback after a follow-up starts and compare service accounts’ global excludes and untracked-file settings before accepting a worker snapshot.
 
+- [x] T014 Reject nonregular Git pointers and route repository-specific host ignore rules and conditional includes to fallback.
+
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.
