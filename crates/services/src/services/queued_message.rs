@@ -436,14 +436,20 @@ impl QueuedMessageService {
                 restart.queued_at != queued.queued_at || restart.phase != RestartPhase::Waiting
             });
         if cancelled {
-            RestartAdmission {
-                queue: self,
-                message: queued,
-                created: false,
-            }
-            .finish();
+            self.finish_unstarted_restart(queued);
         }
         !cancelled
+    }
+
+    /// A finalizer may decline a claimed restart before reaching the gate
+    /// (e.g. an indeterminate worker exit). It still owns the claim.
+    pub fn finish_unstarted_restart(&self, queued: &QueuedMessage) {
+        RestartAdmission {
+            queue: self,
+            message: queued,
+            created: false,
+        }
+        .finish();
     }
 
     pub async fn wait_for_restart_resolution(&self, session_id: Uuid) {
@@ -560,6 +566,37 @@ mod admission_tests {
             created: false,
         };
         assert!(admission.admit());
+    }
+
+    #[test]
+    fn indeterminate_exit_releases_its_claim_for_retry_after_failed_teardown() {
+        for teardown_first in [true, false] {
+            let queue = QueuedMessageService::new();
+            let session = Uuid::new_v4();
+            queue.queue_message(session, data("user"));
+            queue.block_mcp_restart_start(session);
+            let reservation = queue.reserve_mcp_restart(session, data("restart"));
+            queue.commit_mcp_restart(session, reservation).unwrap();
+            let claimed = queue.take_for_finalization(session, false).unwrap();
+            if teardown_first {
+                queue.cancel_workspace_mcp_restart(session);
+            }
+            queue.finish_unstarted_restart(&claimed);
+            if !teardown_first {
+                queue.cancel_workspace_mcp_restart(session);
+            }
+            assert!(!queue.is_workspace_mcp_restart(session));
+            assert!(!queue.has_mcp_restart(session));
+            let retry = queue.reserve_mcp_restart(session, data("retry"));
+            let message = queue.take_mcp_restart(session, retry).unwrap();
+            assert_eq!(message.data.message, "user");
+            let admission = RestartAdmission {
+                queue: &queue,
+                message: &message,
+                created: false,
+            };
+            assert!(admission.admit());
+        }
     }
 
     #[tokio::test]

@@ -3198,13 +3198,13 @@ impl LocalContainerService {
                                 container.finalize_task(&ctx).await;
                             }
                         } else {
-                            // Execution failed or was killed - discard the queued message and finalize
                             tracing::info!(
-                                "Discarding queued message for session {} due to execution status {:?}",
+                                "Skipping queued message for session {} due to execution status {:?}",
                                 ctx.session.id,
                                 ctx.execution_process.status
                             );
                             if queued_msg.restart_agent {
+                                container.queued_message_service.finish_unstarted_restart(&queued_msg);
                                 container.clear_mcp_restart_tracking(ctx.session.id).await;
                             }
                             container.finalize_task(&ctx).await;
@@ -4336,6 +4336,8 @@ impl LocalContainerService {
                             self.clear_mcp_restart_tracking(ctx.session.id).await;
                         }
                     } else if queued_msg.restart_agent {
+                        self.queued_message_service
+                            .finish_unstarted_restart(&queued_msg);
                         self.clear_mcp_restart_tracking(ctx.session.id).await;
                     }
                 }
