@@ -1293,7 +1293,7 @@ has_pending_approval: boolean,
 /**
  * The diff counts below may be out of date: a refresh is queued or running.
  */
-stats_stale: boolean, 
+stats_stale: boolean, stats_revision: number, 
 /**
  * Number of files with changes
  */

@@ -1853,3 +1853,10 @@ worker turn can end under the existing conditional write. A local spawn may
 precede its process group record, so preserve that uncertainty. Restart must
 have exactly one consumer even when the turn has no exit monitor. Existing
 principles cover this change.
+
+## VAS-1458 applicability review
+
+Apply II, VI, XXXIV, XXXV and the request-path git rule to live summaries.
+An enrichment may update only its own workspace in the current host and
+list. The workspace remains usable without enrichment. A later snapshot
+must repair a missed push, and an older snapshot must not undo a newer one.

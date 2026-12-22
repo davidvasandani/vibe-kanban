@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { WorkspaceSummary as SidebarRow } from '@vibe/ui/components/WorkspaceSummary';
 import {
   QueryClient,
   QueryClientProvider,
@@ -13,38 +14,79 @@ import {
   useWorkspaces,
   type UseWorkspacesResult,
 } from './useWorkspaces';
+import { resetSharedJsonPatchStreamsForTests } from '@/shared/lib/sharedJsonPatchStream';
 import { workspaceSummaryKeys } from './workspaceSummaryKeys';
 
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+const openSocket = vi.hoisted(() => vi.fn());
 const request = vi.hoisted(() => vi.fn());
 const host = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock('@/shared/lib/localApiTransport', () => ({
   makeLocalApiRequest: request,
+  openLocalApiWebSocket: openSocket,
 }));
 vi.mock('@/shared/providers/HostIdProvider', () => ({
   useHostId: () => host.id,
 }));
-vi.mock('@/shared/hooks/useJsonPatchWsStream', () => ({
-  useJsonPatchWsStream: (endpoint: string) => ({
-    data: {
-      workspaces: {
-        one: {
-          id: 'one',
-          name: 'Workspace',
-          branch: 'branch',
-          pinned: true,
-          archived: endpoint.endsWith('archived=true'),
-          is_running: false,
-          creation_status: 'ready',
-          created_at: '2026-09-16T00:00:00Z',
-          updated_at: '2026-09-16T00:00:00Z',
-        } as WorkspaceWithStatus,
-      },
-    },
-    isConnected: true,
-    isInitialized: true,
-    error: null,
-  }),
-}));
+// Exercise the shared socket and JSON Patch reducer with real wire frames.
+const sockets = new Map<boolean, WebSocket>();
+
+function message(archived: boolean, frame: unknown) {
+  const socket = sockets.get(archived)!;
+  socket.onmessage!.call(
+    socket,
+    new MessageEvent('message', { data: JSON.stringify(frame) })
+  );
+}
+
+function pushStats(
+  archived: boolean,
+  revision: number,
+  files: number,
+  id = 'one'
+) {
+  act(() =>
+    message(archived, {
+      JsonPatch: [
+        {
+          op: 'add',
+          path: `/summary_stats/${id}`,
+          value: {
+            stats_revision: revision,
+            stats_stale: false,
+            files_changed: files,
+            lines_added: files * 10,
+            lines_removed: files * 2,
+          },
+        },
+      ],
+    })
+  );
+}
+
+function initialize(archived: boolean) {
+  const workspace = {
+    id: 'one',
+    name: 'Workspace',
+    branch: 'branch',
+    pinned: true,
+    archived,
+    is_running: false,
+    creation_status: 'ready',
+    created_at: '2026-09-16T00:00:00Z',
+    updated_at: '2026-09-16T00:00:00Z',
+  } as WorkspaceWithStatus;
+  message(archived, {
+    JsonPatch: [
+      { op: 'replace', path: '/workspaces', value: { one: workspace } },
+      { op: 'add', path: '/summary_stats', value: {} },
+    ],
+  });
+  message(archived, { Ready: true });
+}
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -54,6 +96,7 @@ function summary(overrides: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
     latest_session_id: 'session',
     has_pending_approval: true,
     stats_stale: false,
+    stats_revision: 1,
     files_changed: 3,
     lines_added: 20,
     lines_removed: 4,
@@ -80,16 +123,21 @@ function summary(overrides: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
 function response(summaries: WorkspaceSummary[]) {
   return {
     ok: true,
-    json: async () => ({ success: true, data: { summaries } }),
+    json: async () => ({
+      success: true,
+      data: { summaries },
+    }),
   };
 }
 
 let client: QueryClient;
+let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 let latest: UseWorkspacesResult;
 function Probe() {
   latest = useWorkspaces();
-  return null;
+  const row = latest.workspaces[0];
+  return row ? <SidebarRow {...row} /> : null;
 }
 async function flush(ms = 10) {
   await act(async () => {
@@ -104,6 +152,10 @@ async function render() {
       </QueryClientProvider>
     );
   });
+  act(() => {
+    initialize(false);
+    initialize(true);
+  });
   await flush();
 }
 async function refresh() {
@@ -115,17 +167,118 @@ async function refresh() {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  openSocket.mockImplementation(async (endpoint: string) => {
+    const socket = { close: vi.fn() } as unknown as WebSocket;
+    sockets.set(endpoint.endsWith('archived=true'), socket);
+    return socket;
+  });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  root = createRoot(document.createElement('div'));
+  container = document.createElement('div');
+  root = createRoot(container);
   request.mockResolvedValue(response([summary()]));
 });
 afterEach(() => {
   focusManager.setFocused(undefined);
   act(() => root.unmount());
+  resetSharedJsonPatchStreamsForTests();
+  sockets.clear();
+  openSocket.mockReset();
   client.clear();
   request.mockReset();
   host.id = null;
   vi.useRealTimers();
+});
+
+it('applies counts to the matching list without a request and polls only at 60s', async () => {
+  await render();
+  expect(openSocket).toHaveBeenCalledTimes(2);
+  pushStats(false, 2, 5);
+  pushStats(false, 3, 99, 'another');
+  expect(container.textContent).toContain('5+50-10');
+  expect(latest.workspaces[0]).toMatchObject({
+    filesChanged: 5,
+    linesAdded: 50,
+    linesRemoved: 10,
+    prNumber: 42,
+    hasRunningPoller: true,
+  });
+  expect(latest.archivedWorkspaces[0].filesChanged).toBe(3);
+  pushStats(true, 4, 0);
+  expect(latest.archivedWorkspaces[0]).toMatchObject({
+    filesChanged: 0,
+    linesAdded: 0,
+    linesRemoved: 0,
+  });
+  await flush(59_900);
+  expect(request).toHaveBeenCalledTimes(2);
+  request.mockResolvedValue(
+    response([summary({ files_changed: 8, stats_revision: 5 })])
+  );
+  await flush(200);
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(latest.workspaces[0].filesChanged).toBe(8);
+  expect(latest.archivedWorkspaces[0].filesChanged).toBe(8);
+  pushStats(false, 4, 9);
+  expect(latest.workspaces[0].filesChanged).toBe(8);
+  pushStats(false, 6, 0);
+  expect(container.textContent).not.toContain('+20');
+  expect(container.textContent).not.toContain('-4');
+});
+
+it('renders a push before the initial read settles and keeps it over an older response', async () => {
+  let finish!: (value: ReturnType<typeof response>) => void;
+  request.mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  await render();
+  pushStats(false, 2, 6);
+  expect(latest.workspaces[0].filesChanged).toBe(6);
+  expect(latest.workspaces[0].prNumber).toBeUndefined();
+  finish(response([summary({ stats_stale: true })]));
+  await flush();
+  expect(latest.workspaces[0]).toMatchObject({ filesChanged: 6, prNumber: 42 });
+  request.mockRejectedValue(new Error('offline'));
+  await refresh();
+  expect(latest.workspaces[0].filesChanged).toBe(6);
+});
+
+it('keeps a newly archived row’s counts even if another row has a newer revision', async () => {
+  request.mockResolvedValue(
+    response([summary({ workspace_id: 'other', stats_revision: 10 })])
+  );
+  await render();
+  pushStats(true, 9, 4);
+  expect(latest.archivedWorkspaces[0].filesChanged).toBe(4);
+  request.mockResolvedValue(
+    response([
+      summary({
+        stats_revision: 10,
+        files_changed: null,
+        lines_added: null,
+        lines_removed: null,
+      }),
+    ])
+  );
+  await refresh();
+  expect(latest.archivedWorkspaces[0].filesChanged).toBeUndefined();
+});
+
+it('repairs a missed push when the poll reads a newer row after starting', async () => {
+  await render();
+  let finish!: (value: ReturnType<typeof response>) => void;
+  request.mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  await flush(60_000);
+  pushStats(false, 11, 5);
+  expect(latest.workspaces[0].filesChanged).toBe(5);
+  finish(response([summary({ stats_revision: 12, files_changed: 8 })]));
+  await flush();
+  expect(latest.workspaces[0].filesChanged).toBe(8);
 });
 
 const failures = [
@@ -178,7 +331,7 @@ it.each(failures)(
     request.mockResolvedValue(
       response([summary({ files_changed: 7, pr_status: 'merged' })])
     );
-    await flush(15000);
+    await flush(60_000);
     expect(latest.workspaces[0]).toMatchObject({
       filesChanged: 7,
       prStatus: 'merged',
@@ -254,7 +407,7 @@ it('keeps initial failures retryable without inventing metadata', async () => {
     client.getQueryState(workspaceSummaryKeys.byArchived(false, null))?.status
   ).toBe('error');
   request.mockResolvedValue(response([summary()]));
-  await flush(15000);
+  await flush(60_000);
   expect(latest.workspaces[0].filesChanged).toBe(3);
 });
 
@@ -281,7 +434,7 @@ it('isolates host switches and late responses even when workspace IDs match', as
   await flush();
   expect(latest.workspaces[0].filesChanged).toBeUndefined();
   request.mockResolvedValue(response([summary({ files_changed: 8 })]));
-  await flush(15000);
+  await flush(60_000);
   expect(latest.workspaces[0].filesChanged).toBe(8);
   expect(request).toHaveBeenCalledWith(
     '/api/host/second-host/workspaces/summaries',
@@ -306,9 +459,9 @@ it('aborts a summaries request that never settles and recovers on the next poll'
   const signals: AbortSignal[] = [];
   request.mockImplementation(hangUntilAborted(signals));
 
-  await flush(15000);
+  await flush(60_000);
   expect(signals).toHaveLength(2);
-  // Polls while the request hangs join it instead of issuing new requests.
+  // The deadline expires well before the next fallback poll.
   await flush(SUMMARY_REQUEST_TIMEOUT_MS - 1000);
   expect(signals).toHaveLength(2);
   expect(signals.every((signal) => signal.aborted)).toBe(false);
@@ -325,7 +478,7 @@ it('aborts a summaries request that never settles and recovers on the next poll'
   expect(latest.workspaces).toEqual(before.workspaces);
 
   request.mockResolvedValue(response([summary({ files_changed: 11 })]));
-  await flush(15000);
+  await flush(60_000);
   expect(latest.workspaces[0].filesChanged).toBe(11);
   expect(latest.archivedWorkspaces[0].filesChanged).toBe(11);
 });
@@ -334,7 +487,7 @@ it('forwards query cancellation to the in-flight summaries request', async () =>
   await render();
   const signals: AbortSignal[] = [];
   request.mockImplementation(hangUntilAborted(signals));
-  await flush(15000);
+  await flush(60_000);
   expect(signals).toHaveLength(2);
 
   await act(async () => {
@@ -364,7 +517,7 @@ it('enforces the deadline even when the transport ignores the abort signal', asy
   // The remote WebRTC transport does not forward `signal`.
   request.mockImplementation(() => new Promise(() => {}));
 
-  await flush(15000 + SUMMARY_REQUEST_TIMEOUT_MS);
+  await flush(60_000 + SUMMARY_REQUEST_TIMEOUT_MS);
   const state = client.getQueryState(
     workspaceSummaryKeys.byArchived(false, null)
   );
@@ -375,6 +528,6 @@ it('enforces the deadline even when the transport ignores the abort signal', asy
   expect(latest.workspaces).toEqual(before.workspaces);
 
   request.mockResolvedValue(response([summary({ files_changed: 13 })]));
-  await flush(15000);
+  await flush(60_000);
   expect(latest.workspaces[0].filesChanged).toBe(13);
 });

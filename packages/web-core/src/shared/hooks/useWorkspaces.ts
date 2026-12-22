@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useJsonPatchWsStream } from '@/shared/hooks/useJsonPatchWsStream';
 import { workspaceSummaryKeys } from '@/shared/hooks/workspaceSummaryKeys';
@@ -6,6 +6,7 @@ import { makeLocalApiRequest } from '@/shared/lib/localApiTransport';
 import { useHostId } from '@/shared/providers/HostIdProvider';
 import { WorkspaceCreationStatus } from 'shared/types';
 import type {
+  DiffStats,
   WorkspaceWithStatus,
   WorkspaceSummary,
   WorkspaceSummaryResponse,
@@ -60,13 +61,24 @@ export interface UseWorkspacesResult {
 // State shape from the WebSocket stream
 type WorkspacesState = {
   workspaces: Record<string, WorkspaceWithStatus>;
+  summary_stats: Record<
+    string,
+    DiffStats & Pick<WorkspaceSummary, 'stats_revision' | 'stats_stale'>
+  >;
 };
 
 // Transform WorkspaceWithStatus to SidebarWorkspace, optionally merging summary data
 function toSidebarWorkspace(
   ws: WorkspaceWithStatus,
-  summary?: WorkspaceSummary
+  summary: WorkspaceSummary | undefined,
+  pushed: WorkspacesState['summary_stats'][string] | undefined
 ): SidebarWorkspace {
+  // A slow HTTP response can arrive after a push. Conversely, a later
+  // snapshot must be able to repair a missed update or clear old counts.
+  const stats =
+    pushed && pushed.stats_revision > (summary?.stats_revision ?? 0)
+      ? pushed
+      : summary;
   return {
     id: ws.id,
     name: ws.name ?? ws.branch, // Use name if available, fallback to branch
@@ -74,10 +86,9 @@ function toSidebarWorkspace(
     createdAt: ws.created_at,
     updatedAt: ws.updated_at,
     description: '',
-    // Use real stats from summary if available
-    filesChanged: summary?.files_changed ?? undefined,
-    linesAdded: summary?.lines_added ?? undefined,
-    linesRemoved: summary?.lines_removed ?? undefined,
+    filesChanged: stats?.files_changed ?? undefined,
+    linesAdded: stats?.lines_added ?? undefined,
+    linesRemoved: stats?.lines_removed ?? undefined,
     // Real data from stream
     isRunning: ws.is_running,
     isCreating:
@@ -200,112 +211,65 @@ async function fetchWorkspaceSummariesByArchived(
   }
 }
 
-export function useWorkspaces(): UseWorkspacesResult {
-  const hostId = useHostId();
+const initialData = (): WorkspacesState => ({
+  workspaces: {},
+  summary_stats: {},
+});
 
-  // Two separate WebSocket connections: one for active, one for archived
-  // No limit param - we fetch all and slice on frontend so backfill works when archiving
+function useWorkspaceList(archived: boolean, hostId: string | null) {
+  // No limit: keep backfill working when a workspace changes lists.
   const apiBasePath = hostId ? `/api/host/${hostId}` : '/api';
-  const activeEndpoint = `${apiBasePath}/workspaces/streams/ws?archived=false`;
-  const archivedEndpoint = `${apiBasePath}/workspaces/streams/ws?archived=true`;
-
-  const initialData = useCallback(
-    (): WorkspacesState => ({ workspaces: {} }),
-    []
-  );
-
-  const {
-    data: activeData,
-    isConnected: activeIsConnected,
-    isInitialized: activeIsInitialized,
-    error: activeError,
-  } = useJsonPatchWsStream<WorkspacesState>(activeEndpoint, true, initialData);
-
-  const {
-    data: archivedData,
-    isConnected: archivedIsConnected,
-    isInitialized: archivedIsInitialized,
-    error: archivedError,
-  } = useJsonPatchWsStream<WorkspacesState>(
-    archivedEndpoint,
+  const endpoint = `${apiBasePath}/workspaces/streams/ws?archived=${archived}`;
+  const stream = useJsonPatchWsStream<WorkspacesState>(
+    endpoint,
     true,
     initialData
   );
+  const { data } = stream;
+  const { data: snapshot } = useQuery({
+    queryKey: workspaceSummaryKeys.byArchived(archived, hostId),
+    queryFn: ({ signal }) =>
+      fetchWorkspaceSummariesByArchived(archived, hostId, signal),
+    enabled: stream.isInitialized,
+    staleTime: 1000,
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
+    refetchOnMount: 'always',
+  });
 
-  // Wait for both streams to be initialized before fetching summaries
-  // Fetch summaries for active workspaces
-  const { data: activeSummaries = new Map<string, WorkspaceSummary>() } =
-    useQuery({
-      queryKey: workspaceSummaryKeys.byArchived(false, hostId),
-      queryFn: ({ signal }) =>
-        fetchWorkspaceSummariesByArchived(false, hostId, signal),
-      enabled: activeIsInitialized,
-      staleTime: 1000,
-      refetchInterval: 15000,
-      // Refresh when a backgrounded page or PWA becomes visible again.
-      refetchOnWindowFocus: true,
-      refetchOnMount: 'always',
+  // Stats patches leave the workspace map intact. Keep sorting off that path.
+  const rows = data?.workspaces;
+  const stats = data?.summary_stats;
+  const sorted = useMemo(() => {
+    if (!rows) return [];
+    return Object.values(rows).sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return (
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
     });
+  }, [rows]);
+  const workspaces = useMemo(
+    () =>
+      sorted.map((ws) =>
+        toSidebarWorkspace(ws, snapshot?.get(ws.id), stats?.[ws.id])
+      ),
+    [sorted, snapshot, stats]
+  );
 
-  // Fetch summaries for archived workspaces
-  const { data: archivedSummaries = new Map<string, WorkspaceSummary>() } =
-    useQuery({
-      queryKey: workspaceSummaryKeys.byArchived(true, hostId),
-      queryFn: ({ signal }) =>
-        fetchWorkspaceSummariesByArchived(true, hostId, signal),
-      enabled: archivedIsInitialized,
-      staleTime: 1000,
-      refetchInterval: 15000,
-      refetchOnWindowFocus: true,
-      refetchOnMount: 'always',
-    });
+  return { ...stream, workspaces };
+}
 
-  const workspaces = useMemo(() => {
-    if (!activeData?.workspaces) return [];
-    return Object.values(activeData.workspaces)
-      .sort((a, b) => {
-        // First sort by pinned (pinned first)
-        if (a.pinned !== b.pinned) {
-          return a.pinned ? -1 : 1;
-        }
-        // Then by created_at (newest first)
-        return (
-          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-        );
-      })
-      .map((ws) => toSidebarWorkspace(ws, activeSummaries.get(ws.id)));
-  }, [activeData, activeSummaries]);
-
-  const archivedWorkspaces = useMemo(() => {
-    if (!archivedData?.workspaces) return [];
-    return Object.values(archivedData.workspaces)
-      .sort((a, b) => {
-        // First sort by pinned (pinned first)
-        if (a.pinned !== b.pinned) {
-          return a.pinned ? -1 : 1;
-        }
-        // Then by created_at (newest first)
-        return (
-          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-        );
-      })
-      .map((ws) => toSidebarWorkspace(ws, archivedSummaries.get(ws.id)));
-  }, [archivedData, archivedSummaries]);
-
-  // isLoading is true when we haven't received initial data from either stream
-  const isLoading = !activeIsInitialized || !archivedIsInitialized;
-
-  // Combined connection status
-  const isConnected = activeIsConnected && archivedIsConnected;
-
-  // Combined error (show first error if any)
-  const error = activeError || archivedError;
+export function useWorkspaces(): UseWorkspacesResult {
+  const hostId = useHostId();
+  const active = useWorkspaceList(false, hostId);
+  const archived = useWorkspaceList(true, hostId);
 
   return {
-    workspaces,
-    archivedWorkspaces,
-    isLoading,
-    isConnected,
-    error,
+    workspaces: active.workspaces,
+    archivedWorkspaces: archived.workspaces,
+    isLoading: !active.isInitialized || !archived.isInitialized,
+    isConnected: active.isConnected && archived.isConnected,
+    error: active.error || archived.error,
   };
 }

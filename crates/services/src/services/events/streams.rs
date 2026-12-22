@@ -1,10 +1,11 @@
-use std::future::Future;
+use std::{collections::HashMap, future::Future};
 
 use db::models::{
     browser_session::BrowserSession, execution_process::ExecutionProcess, scratch::Scratch,
     workspace::Workspace,
 };
 use futures::{StreamExt, stream::BoxStream};
+use json_patch::{Patch, PatchOperation};
 use serde_json::json;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
@@ -16,6 +17,59 @@ use super::{
     patches::execution_process_patch,
     types::{EventPatch, RecordTypes},
 };
+use crate::services::workspace_diff_stats::{DiffStatsCache, WORKSPACE_DIFF_STATS};
+
+/// Membership follows the already filtered workspace patches, including
+/// archive transitions and limited snapshots. A zero revision means we
+/// haven't sent counts for this member yet.
+#[derive(Default)]
+struct WorkspaceStats {
+    revisions: HashMap<Uuid, u64>,
+}
+
+impl WorkspaceStats {
+    fn update(&mut self, cache: &DiffStatsCache, id: Uuid) -> Option<PatchOperation> {
+        let sent = self.revisions.get_mut(&id)?;
+        let stats = cache.published(id)?;
+        if stats.stats_revision <= *sent {
+            return None;
+        }
+        *sent = stats.stats_revision;
+        Some(PatchOperation::Add(json_patch::AddOperation {
+            path: format!("/summary_stats/{id}").try_into().unwrap(),
+            value: json!(stats),
+        }))
+    }
+
+    fn follow(&mut self, cache: &DiffStatsCache, patch: &mut Patch) {
+        let Some(op) = patch.0.first() else { return };
+        let Some(id) = op
+            .path()
+            .as_str()
+            .strip_prefix("/workspaces/")
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            return;
+        };
+        match op {
+            PatchOperation::Remove(_) => {
+                if self.revisions.remove(&id).is_some_and(|sent| sent > 0) {
+                    patch
+                        .0
+                        .push(PatchOperation::Remove(json_patch::RemoveOperation {
+                            path: format!("/summary_stats/{id}").try_into().unwrap(),
+                        }));
+                }
+            }
+            PatchOperation::Add(_) | PatchOperation::Replace(_) => {
+                // A publication can race ahead of the workspace joining this list.
+                self.revisions.entry(id).or_default();
+                patch.0.extend(self.update(cache, id));
+            }
+            _ => {}
+        }
+    }
+}
 
 fn lossless_broadcast(
     receiver: broadcast::Receiver<LogMsg>,
@@ -262,12 +316,22 @@ impl EventService {
         futures::stream::BoxStream<'static, Result<LogMsg, std::io::Error>>,
         super::types::EventError,
     > {
+        let updates = WORKSPACE_DIFF_STATS.subscribe();
         let (workspaces, receiver) = subscribe_before_snapshot(
             &self.msg_store,
             Workspace::find_all_with_status(&self.db.pool, archived, limit),
         )
         .await;
         let workspaces = workspaces?;
+        let mut stats = WorkspaceStats::default();
+        let mut summary_stats = HashMap::new();
+        for ws in &workspaces {
+            let revision = stats.revisions.entry(ws.id).or_default();
+            if let Some(value) = WORKSPACE_DIFF_STATS.published(ws.id) {
+                *revision = value.stats_revision;
+                summary_stats.insert(ws.id, value);
+            }
+        }
         let workspaces_map: serde_json::Map<String, serde_json::Value> = workspaces
             .into_iter()
             .map(|ws| (ws.id.to_string(), serde_json::to_value(ws).unwrap()))
@@ -277,6 +341,10 @@ impl EventService {
             "op": "replace",
             "path": "/workspaces",
             "value": workspaces_map
+        }, {
+            "op": "add",
+            "path": "/summary_stats",
+            "value": summary_stats
         }]);
         let initial_msg = LogMsg::JsonPatch(serde_json::from_value(initial_patch).unwrap());
 
@@ -345,8 +413,31 @@ impl EventService {
                 }
             });
 
+        enum Update {
+            Workspace(std::io::Result<LogMsg>),
+            Stats(Uuid),
+        }
+        // These notifications are advisory. A lagging consumer can recover
+        // from HTTP, whereas lost workspace events still force a resnapshot.
+        let notifications = BroadcastStream::new(updates)
+            .filter_map(|result| futures::future::ready(result.ok().map(Update::Stats)));
+        let live = futures::stream::select(filtered_stream.map(Update::Workspace), notifications)
+            .filter_map(move |update| {
+                futures::future::ready(match update {
+                    Update::Workspace(mut msg) => {
+                        if let Ok(LogMsg::JsonPatch(patch)) = &mut msg {
+                            stats.follow(&WORKSPACE_DIFF_STATS, patch);
+                        }
+                        Some(msg)
+                    }
+                    Update::Stats(id) => stats
+                        .update(&WORKSPACE_DIFF_STATS, id)
+                        .map(|op| Ok(LogMsg::JsonPatch(Patch(vec![op])))),
+                })
+            });
+
         let initial_stream = futures::stream::iter(vec![Ok(initial_msg), Ok(LogMsg::Ready)]);
-        Ok(initial_stream.chain(filtered_stream).boxed())
+        Ok(initial_stream.chain(live).boxed())
     }
 
     /// Stream browser sessions for a workspace with initial snapshot (raw
@@ -432,6 +523,121 @@ mod tests {
     use utils::{log_msg::LogMsg, msg_store::MsgStore};
 
     use super::{broadcast_lag_error, lossless_broadcast, subscribe_before_snapshot};
+
+    #[tokio::test]
+    async fn live_summary_follows_workspace_across_archive_transition() {
+        use std::time::Duration;
+
+        use db::{
+            DBService,
+            models::workspace::{CreateWorkspace, Workspace, WorkspaceWithStatus},
+        };
+        use futures::FutureExt;
+        use serde_json::json;
+        use tokio::time::timeout;
+        use uuid::Uuid;
+
+        use super::{EventService, WORKSPACE_DIFF_STATS};
+        use crate::services::{
+            diff_stream::{DiffStats, DiffStatsOutcome},
+            events::workspace_patch,
+            workspace_diff_stats::RefreshWork,
+        };
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("../db/migrations").run(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        let mut workspace = Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "vk/live-summary".into(),
+                name: None,
+            },
+            id,
+        )
+        .await
+        .unwrap();
+        let store = Arc::new(MsgStore::new());
+        let events = EventService::new(DBService { pool }, store.clone(), Arc::default());
+        let mut active = events
+            .stream_workspaces_raw(Some(false), None)
+            .await
+            .unwrap();
+        let mut archived = events
+            .stream_workspaces_raw(Some(true), None)
+            .await
+            .unwrap();
+        let mut state = json!({"workspaces": {}});
+        let mut archived_state = state.clone();
+        for (stream, document) in [
+            (&mut active, &mut state),
+            (&mut archived, &mut archived_state),
+        ] {
+            let LogMsg::JsonPatch(snapshot) = stream.next().await.unwrap().unwrap() else {
+                panic!("expected workspace snapshot");
+            };
+            json_patch::patch(document, &snapshot).unwrap();
+            assert_eq!(document["summary_stats"], json!({}));
+            assert!(matches!(stream.next().await, Some(Ok(LogMsg::Ready))));
+        }
+
+        // The same queue entry point as a turn exit, with deterministic git work.
+        WORKSPACE_DIFF_STATS.note_changed(
+            id,
+            RefreshWork {
+                fingerprint: Box::new(|| Box::pin(async { None })),
+                compute: Box::new(|| {
+                    Box::pin(async {
+                        Some(DiffStatsOutcome {
+                            stats: DiffStats {
+                                files_changed: 3,
+                                lines_added: 7,
+                                lines_removed: 2,
+                            },
+                            complete: true,
+                        })
+                    })
+                }),
+            },
+        );
+        let LogMsg::JsonPatch(update) = timeout(Duration::from_secs(5), active.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected stats patch");
+        };
+        assert!(archived.next().now_or_never().is_none());
+        let key = id.to_string();
+        let expected = json!({
+            "stats_revision": WORKSPACE_DIFF_STATS.published(id).unwrap().stats_revision,
+            "stats_stale": false, "files_changed": 3, "lines_added": 7, "lines_removed": 2
+        });
+        json_patch::patch(&mut state, &update).unwrap();
+        assert_eq!(state["summary_stats"][&key], expected);
+
+        workspace.archived = true;
+        store.push_patch(workspace_patch::replace(&WorkspaceWithStatus {
+            workspace,
+            is_running: false,
+            is_errored: false,
+        }));
+        let LogMsg::JsonPatch(remove) = active.next().await.unwrap().unwrap() else {
+            panic!("expected removal");
+        };
+        let LogMsg::JsonPatch(add) = archived.next().await.unwrap().unwrap() else {
+            panic!("expected addition");
+        };
+        json_patch::patch(&mut state, &remove).unwrap();
+        assert_eq!(state, json!({"workspaces": {}, "summary_stats": {}}));
+        json_patch::patch(&mut archived_state, &add).unwrap();
+        assert_eq!(archived_state["summary_stats"][&key], expected);
+    }
 
     #[test]
     fn lag_error_requires_an_authoritative_resnapshot() {
