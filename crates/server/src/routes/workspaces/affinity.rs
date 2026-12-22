@@ -971,16 +971,6 @@ pub async fn update_workspace_affinity(
     }
 
     if resuming_operation_id.is_none() {
-        // Placements from before VAS-1460 carry no demand; record the demand
-        // this move was scheduled with so heavy counts include the workspace.
-        if let Some(demand) = scheduled_demand {
-            WorkspacePlacement::record_constraints_if_missing(
-                pool,
-                workspace.id,
-                &demand.to_constraints(),
-            )
-            .await?;
-        }
         claim_operation(
             pool,
             operation_id,
@@ -992,6 +982,7 @@ pub async fn update_workspace_affinity(
         .await?;
     }
     drop(placement_guard);
+    let scheduled_constraints = scheduled_demand.map(|demand| demand.to_constraints());
 
     let result = async {
         // The claim serializes coordinators, but validation above happened
@@ -1203,6 +1194,10 @@ pub async fn update_workspace_affinity(
                 } else {
                     automatic_affinity_reason(scheduled_reason.as_deref())
                 },
+                // Placements from before VAS-1460 carry no demand; record the
+                // demand this move was scheduled with so later heavy counts
+                // include the workspace.
+                scheduled_constraints.as_ref(),
             )
             .await?
         } else {

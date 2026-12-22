@@ -81,10 +81,13 @@ pub struct Repo {
     /// Keep pipeline design artifacts (`specs/vk/`) out of git: workspace
     /// setup adds them to the repository's `info/exclude`.
     pub local_pipeline_artifacts: bool,
-    /// Declared resource demand used by cluster placement.
+    /// Declared resource demand used by cluster placement. Defaults when
+    /// absent so an MCP client can still read a backend that predates it.
+    #[serde(default)]
     pub resource_class: RepoResourceClass,
     /// Expected peak memory of one workspace when `resource_class` is heavy.
     /// `None` means the scheduler default (10 GiB).
+    #[serde(default)]
     #[ts(type = "number | null")]
     pub expected_peak_memory_bytes: Option<i64>,
     #[ts(type = "Date")]
@@ -571,6 +574,30 @@ mod tests {
                 Err(RepoError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_repo_from_an_older_backend_deserializes_as_normal() {
+        let repo: Repo = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "path": "/repo",
+            "name": "repo",
+            "display_name": "repo",
+            "setup_script": null,
+            "cleanup_script": null,
+            "archive_script": null,
+            "copy_files": null,
+            "parallel_setup_script": false,
+            "dev_server_script": null,
+            "default_target_branch": null,
+            "default_working_dir": null,
+            "local_pipeline_artifacts": false,
+            "created_at": "2026-12-22T00:00:00Z",
+            "updated_at": "2026-12-22T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(repo.resource_class, RepoResourceClass::Normal);
+        assert_eq!(repo.expected_peak_memory_bytes, None);
     }
 
     #[test]

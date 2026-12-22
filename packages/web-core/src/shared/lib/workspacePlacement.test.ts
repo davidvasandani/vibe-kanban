@@ -69,7 +69,7 @@ describe('peak GiB settings field', () => {
   });
 
   it('rejects non-positive and non-numeric input', () => {
-    for (const bad of ['0', '-3', 'abc', 'Infinity']) {
+    for (const bad of ['0', '-3', 'abc', 'Infinity', '1e300', '1e-12']) {
       expect(parseGibInput(bad)).toEqual({ ok: false });
     }
   });

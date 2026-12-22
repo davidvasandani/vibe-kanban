@@ -289,28 +289,6 @@ impl WorkspacePlacement {
             .collect())
     }
 
-    /// Record the demand used to place a workspace that predates
-    /// VAS-1460 (no stored constraints), so later heavy counts and the
-    /// placement view see it. Existing constraints are left untouched.
-    pub async fn record_constraints_if_missing(
-        pool: &SqlitePool,
-        workspace_id: Uuid,
-        constraints: &serde_json::Value,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            UPDATE workspaces
-            SET placement_constraints = ?
-            WHERE id = ? AND placement_constraints IS NULL
-            "#,
-        )
-        .bind(Json(constraints))
-        .bind(workspace_id)
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn reserve(
         pool: &SqlitePool,
         workspace_id: Uuid,
@@ -353,6 +331,10 @@ impl WorkspacePlacement {
         worker_node_id: Uuid,
         requested_worker_node_id: Option<Uuid>,
         reason: &str,
+        // Demand this move was scheduled with. Recorded only when the
+        // workspace has none yet (placed before VAS-1460), and only together
+        // with a successful reassignment.
+        constraints_if_missing: Option<&serde_json::Value>,
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             r#"
@@ -362,6 +344,7 @@ impl WorkspacePlacement {
                 placed_at = datetime('now', 'subsec'),
                 placement_reason = ?,
                 requested_worker_node_id = ?,
+                placement_constraints = COALESCE(placement_constraints, ?),
                 updated_at = datetime('now', 'subsec')
             WHERE id = ?
               AND placement_state != 'local'
@@ -371,6 +354,7 @@ impl WorkspacePlacement {
         .bind(worker_node_id)
         .bind(reason)
         .bind(requested_worker_node_id)
+        .bind(constraints_if_missing.map(Json))
         .bind(workspace_id)
         .bind(expected_worker_node_id)
         .execute(pool)
@@ -2369,23 +2353,40 @@ mod tests {
             None
         );
 
-        // Legacy placements get their derived demand recorded once.
+        // Legacy placements get their scheduled demand recorded on a
+        // successful move, and never overwrite stored demand.
         let legacy = place(serde_json::Value::Null).await;
         sqlx::query("UPDATE workspaces SET placement_constraints = NULL WHERE id = ?")
             .bind(legacy)
             .execute(&pool)
             .await
             .unwrap();
-        WorkspacePlacement::record_constraints_if_missing(&pool, legacy, &heavy)
+        assert!(
+            WorkspacePlacement::reassign(
+                &pool,
+                legacy,
+                Some(worker_id),
+                worker_id,
+                None,
+                "automatic worker affinity update",
+                Some(&heavy),
+            )
             .await
-            .unwrap();
-        WorkspacePlacement::record_constraints_if_missing(
-            &pool,
-            legacy,
-            &serde_json::json!({"resource_class": "normal"}),
-        )
-        .await
-        .unwrap();
+            .unwrap()
+        );
+        assert!(
+            WorkspacePlacement::reassign(
+                &pool,
+                legacy,
+                Some(worker_id),
+                worker_id,
+                None,
+                "automatic worker affinity update",
+                Some(&serde_json::json!({"resource_class": "normal"})),
+            )
+            .await
+            .unwrap()
+        );
         assert_eq!(
             WorkspacePlacement::find(&pool, legacy)
                 .await
@@ -2524,6 +2525,7 @@ mod tests {
                 replacement_id,
                 Some(replacement_id),
                 "manual worker affinity update",
+                None,
             )
             .await
             .unwrap()
@@ -2536,6 +2538,7 @@ mod tests {
                 worker_id,
                 Some(worker_id),
                 "stale update",
+                None,
             )
             .await
             .unwrap()

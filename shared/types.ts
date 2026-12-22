@@ -15,7 +15,8 @@ export type Repo = { id: string, path: string, name: string, display_name: strin
  */
 local_pipeline_artifacts: boolean, 
 /**
- * Declared resource demand used by cluster placement.
+ * Declared resource demand used by cluster placement. Defaults when
+ * absent so an MCP client can still read a backend that predates it.
  */
 resource_class: RepoResourceClass, 
 /**
@@ -49,7 +50,8 @@ export type RepoWithTargetBranch = { target_branch: string, id: string, path: st
  */
 local_pipeline_artifacts: boolean, 
 /**
- * Declared resource demand used by cluster placement.
+ * Declared resource demand used by cluster placement. Defaults when
+ * absent so an MCP client can still read a backend that predates it.
  */
 resource_class: RepoResourceClass, 
 /**

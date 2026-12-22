@@ -90,5 +90,9 @@ export function parseGibInput(
   if (trimmed === '') return { ok: true, bytes: null };
   const gib = Number(trimmed);
   if (!Number.isFinite(gib) || gib <= 0) return { ok: false };
-  return { ok: true, bytes: Math.round(gib * BYTES_PER_GIB) };
+  // Validate the converted value: a huge input overflows to Infinity (which
+  // JSON would send as null, clearing the peak) and a tiny one rounds to 0.
+  const bytes = Math.round(gib * BYTES_PER_GIB);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return { ok: false };
+  return { ok: true, bytes };
 }
