@@ -97,31 +97,48 @@ pub fn resolve_git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
 // even when all repository metadata lives on the same share. Compare the
 // effective global values without spawning Git or sending file contents.
 fn status_settings(config: &git2::Config, default_ignore: PathBuf) -> Stamp {
-    // Conditional includes depend on the repository and the local account.
-    // A process-wide config cannot determine which ones Git will apply.
-    if config.entries(Some("^includeif\\.")).ok()?.next().is_some() {
-        return None;
-    }
     let mut hash = DefaultHasher::new();
-    match config.get_string("status.showUntrackedFiles") {
-        Ok(value) => value.hash(&mut hash),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => {}
-        Err(_) => return None,
-    }
-    let ignore = match config.get_path("core.excludesFile") {
-        Ok(path) if path.is_absolute() => path,
-        Err(e) if e.code() == git2::ErrorCode::NotFound => default_ignore,
-        _ => return None,
-    };
-    match fs::metadata(&ignore) {
-        Ok(meta) if meta.is_file() && meta.len() <= 1024 * 1024 => {
-            let rules = fs::read(ignore).ok()?;
-            rules.hash(&mut hash);
-            Some((hash.finish(), rules.len() as u64))
+    let mut entries = config.entries(None).ok()?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.ok()?;
+        let name = entry.name()?;
+        // A process-wide config cannot resolve repository-specific includes.
+        if name.starts_with("includeif.") {
+            return None;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((hash.finish(), 0)),
-        _ => None,
+        if status_override(name) {
+            name.hash(&mut hash);
+            entry
+                .has_value()
+                .then(|| entry.value_bytes())
+                .hash(&mut hash);
+        }
     }
+    let mut size = 0;
+    for (key, default) in [
+        (
+            "core.attributesFile",
+            default_ignore.with_file_name("attributes"),
+        ),
+        ("core.excludesFile", default_ignore),
+    ] {
+        let path = match config.get_path(key) {
+            Ok(path) if path.is_absolute() => path,
+            Err(e) if e.code() == git2::ErrorCode::NotFound => default,
+            _ => return None,
+        };
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 1024 * 1024 => {
+                let rules = fs::read(path).ok()?;
+                key.hash(&mut hash);
+                rules.hash(&mut hash);
+                size += rules.len() as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    Some((hash.finish(), size))
 }
 
 // Git's command-line environment takes precedence over config files.
@@ -278,8 +295,14 @@ mod tests {
         fs::write(&ignore, "*.tmp").unwrap();
         let second = status_settings(&config, ignore.clone()).unwrap();
         assert_ne!(first, second);
+        config.set_bool("core.ignoreCase", true).unwrap();
+        let case_insensitive = status_settings(&config, ignore.clone()).unwrap();
+        assert_ne!(second, case_insensitive);
         config.set_str("status.showUntrackedFiles", "no").unwrap();
-        assert_ne!(second, status_settings(&config, ignore.clone()).unwrap());
+        assert_ne!(
+            case_insensitive,
+            status_settings(&config, ignore.clone()).unwrap()
+        );
         config
             .set_str("includeIf.gitdir:/host/.path", "extra")
             .unwrap();

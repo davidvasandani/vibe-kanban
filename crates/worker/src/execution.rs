@@ -1959,7 +1959,10 @@ impl TurnDiff {
             )
             .ok()?;
         if keys.lines().any(|key| {
-            key == "core.excludesfile" || key == "include.path" || key.starts_with("includeif.")
+            key == "core.excludesfile"
+                || key == "core.attributesfile"
+                || key == "include.path"
+                || key.starts_with("includeif.")
         }) {
             return None;
         }
@@ -2055,7 +2058,7 @@ async fn finish_exit(job: &WorkerJob, mut evidence: TerminalEvidence, diff: Opti
         // Recovery replays the retained outcome at the next sequence.
         // Checkpoint it before optional work without publishing a second
         // terminal event or changing live inventory while the scan runs.
-        if let Some(store) = &job.recovery_store {
+        let can_scan = if let Some(store) = &job.recovery_store {
             let mut checkpoint = job.summary().await;
             checkpoint.state = match evidence.state {
                 TerminalState::Completed => JobState::Completed,
@@ -2063,11 +2066,15 @@ async fn finish_exit(job: &WorkerJob, mut evidence: TerminalEvidence, diff: Opti
                 _ => unreachable!("only ordinary exits request stats"),
             };
             checkpoint.terminal = Some(evidence.clone());
-            if let Err(error) = store.save(&checkpoint).await {
+            store.save(&checkpoint).await.inspect_err(|error| {
                 tracing::error!(execution_id = %job.execution_id, %error, "Could not checkpoint worker exit");
-            }
+            }).is_ok()
+        } else {
+            true
+        };
+        if can_scan {
+            evidence.diff_stats = diff.compute().await;
         }
-        evidence.diff_stats = diff.compute().await;
         if evidence.diff_stats.is_none() {
             tracing::debug!(execution_id = %job.execution_id, "Worker diff unavailable, using coordinator fallback");
         }
@@ -3268,6 +3275,34 @@ mod tests {
         drop(claim);
         let status = cancellation.await.unwrap();
         assert_eq!(status.terminal.unwrap().state, TerminalState::Completed);
+    }
+
+    #[tokio::test]
+    async fn turn_diff_skips_scan_when_exit_checkpoint_cannot_be_saved() {
+        let (temp, _, workspace) = fixture();
+        let state = temp.path().join("state");
+        let supervisor = ExecutionSupervisor::with_recovery(
+            PathAuthority::new(temp.path().join("shared")).unwrap(),
+            RecoveryStore::new(&state).await.unwrap(),
+            temp.path().join("mcp-config"),
+            reqwest::Url::parse("http://coordinator:3334").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut request = dispatch(
+            &workspace,
+            "no-checkpoint",
+            "while [ ! -f go ]; do sleep 0.01; done",
+        );
+        request.diff_targets = Some(BTreeMap::new());
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        fs::rename(&state, temp.path().join("previous")).unwrap();
+        fs::write(&state, "unwritable store").unwrap();
+        fs::write(workspace.join("go"), "").unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
     }
 
     #[cfg(unix)]

@@ -26,5 +26,7 @@
 
 - [x] T015 Isolate blocking Git library reads in a bounded worker subprocess and cover loose-ref pipes and command-line status overrides.
 
+- [x] T016 Skip advisory work on failed exit checkpoints and compare Git status settings including case matching and global attributes.
+
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.
