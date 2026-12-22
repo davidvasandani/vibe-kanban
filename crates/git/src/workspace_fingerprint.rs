@@ -26,7 +26,7 @@ pub type Stamp = Option<(u64, u64)>;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Fingerprint(pub Vec<Stamp>);
 
-const STAMPS_PER_REPO: usize = 8;
+const STAMPS_PER_REPO: usize = 9;
 
 impl Fingerprint {
     /// A successful automatic commit changes the index and current branch
@@ -120,6 +120,8 @@ pub fn compute(probes: &[RepoProbe]) -> Fingerprint {
         stamps.push(stamp(&common.join("refs/heads").join(target)));
         stamps.push(stamp(&common.join("refs/remotes").join(target)));
         stamps.push(stamp(&common.join("refs/remotes/origin").join(target)));
+        // Completing a merge can advance the merge base without moving the target.
+        stamps.push(stamp(&gitdir.join("MERGE_HEAD")));
     }
     Fingerprint(stamps)
 }
@@ -225,6 +227,19 @@ mod tests {
         let changed = compute(&probes);
         baseline.note_commits(&changed, &[true]);
         assert_ne!(baseline, changed);
+    }
+
+    #[test]
+    fn completing_a_merge_still_requires_a_fresh_comparison() {
+        let dir = repo();
+        let probes = probe(dir.path());
+        let marker = dir.path().join(".git/MERGE_HEAD");
+        fs::write(&marker, "other parent").unwrap();
+        let mut before = compute(&probes);
+        fs::remove_file(marker).unwrap();
+        let after = compute(&probes);
+        before.note_commits(&after, &[true]);
+        assert_ne!(before, after);
     }
 
     #[test]

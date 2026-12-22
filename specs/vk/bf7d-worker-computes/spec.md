@@ -15,6 +15,7 @@
 ## Clarifications
 - A finished turn includes normal nonzero exits. Synthetic failures, forced termination and reattachment without the original generation can use fallback.
 - Counts are compared against the target. Automatic commit eligibility is based on uncommitted changes against HEAD, including a reversal of an earlier commit even if the target diff is empty.
+- The worker runs the existing automatic commit preflight at exit. Its status determines the repositories selected for that turn. A later in-place edit in a previously clean repository can remain uncommitted until the next turn, as with an edit arriving after the former local preflight. Never rescan every tracked file on the coordinator to extend this boundary. Known mutations and changed metadata invalidate the result.
 - The zero-status criterion covers the successful completion path. Independent worktree mutations, explicit user operations and safety refreshes retain their existing behavior.
 - The remote finalizer has no separate remote-sync scan. Local sync stays unchanged.
 

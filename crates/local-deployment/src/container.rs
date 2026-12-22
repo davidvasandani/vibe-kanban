@@ -2909,6 +2909,24 @@ impl LocalContainerService {
         }
     }
 
+    /// Advisory metadata must not hold session admission on a stuck NFS
+    /// mount. A missing fingerprint invalidates the snapshot for the queue.
+    async fn completion_fingerprint(
+        &self,
+        workspace: &Workspace,
+    ) -> Option<git::workspace_fingerprint::Fingerprint> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            services::services::workspace_fingerprint::compute_for_workspace(
+                &self.db.pool,
+                workspace,
+            ),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn commit_turn_changes(
         &self,
         ctx: &ExecutionContext,
@@ -2930,14 +2948,12 @@ impl LocalContainerService {
             .ok_or_else(|| ContainerError::Other(anyhow!("Container reference not found")))?;
         let workspace_root = PathBuf::from(container_ref);
 
-        // An invalidation or external edit during delivery or the message
-        // lookup can make even a previously clean repository dirty.
+        // The worker ran the automatic commit preflight at process exit.
+        // Its status, not the stat fingerprint, defines the turn's dirty
+        // set. Later out-of-band writes are not part of that preflight.
+        // Reject it when a known mutation or changed stamp intervened.
         let worker = if let Some(published) = worker {
-            let current = services::services::workspace_fingerprint::compute_for_workspace(
-                &self.db.pool,
-                &ctx.workspace,
-            )
-            .await;
+            let current = self.completion_fingerprint(&ctx.workspace).await;
             WORKSPACE_DIFF_STATS
                 .check_worker_fingerprint(
                     ctx.workspace.id,
@@ -2965,7 +2981,7 @@ impl LocalContainerService {
             return Ok(Vec::new());
         }
 
-        let committed = self.commit_repos(repos_with_changes, &message);
+        let committed = self.commit_repos(repos_with_changes, &message, worker.is_some());
         if !committed.is_empty() {
             // A clustered workspace's branch reaches the registered checkout
             // only through the background mirror: ask for it now, without
@@ -2987,7 +3003,12 @@ impl LocalContainerService {
         Ok(committed)
     }
 
-    fn commit_repos(&self, repos_with_changes: Vec<(Repo, PathBuf)>, message: &str) -> Vec<String> {
+    fn commit_repos(
+        &self,
+        repos_with_changes: Vec<(Repo, PathBuf)>,
+        message: &str,
+        worker_checked: bool,
+    ) -> Vec<String> {
         let mut committed = Vec::new();
 
         for (repo, worktree_path) in repos_with_changes {
@@ -2997,7 +3018,12 @@ impl LocalContainerService {
                 &worktree_path
             );
 
-            match self.git().commit_prechecked(&worktree_path, message) {
+            let result = if worker_checked {
+                self.git().commit_prechecked(&worktree_path, message)
+            } else {
+                self.git().commit(&worktree_path, message)
+            };
+            match result {
                 Ok(true) => {
                     committed.push(repo.name.clone());
                     tracing::info!("Committed changes in repo '{}'", repo.name);
@@ -4463,11 +4489,7 @@ impl LocalContainerService {
                 if !committed.is_empty()
                     && let Some(snapshot) = &published
                 {
-                    let fp = services::services::workspace_fingerprint::compute_for_workspace(
-                        &self.db.pool,
-                        &ctx.workspace,
-                    )
-                    .await;
+                    let fp = self.completion_fingerprint(&ctx.workspace).await;
                     let mut names: Vec<_> = ctx.repos.iter().map(|repo| &repo.name).collect();
                     names.sort_unstable();
                     let changed: Vec<_> = names

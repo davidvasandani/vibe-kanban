@@ -1693,7 +1693,7 @@ mod tests {
     fn worker_commit_hints_expire_on_external_edits_and_target_moves() {
         let cache = DiffStatsCache::new(1);
         let id = Uuid::new_v4();
-        let initial = Fingerprint(vec![None; 8]);
+        let initial = Fingerprint(vec![None; 9]);
         for (changed, commits) in [(0, vec![]), (5, vec![true])] {
             let generation = cache
                 .store_if_current(
