@@ -15,8 +15,14 @@ function renderChatBox(overrides: {
   selectedSessionId?: string;
   isDraftLoading?: boolean;
   issueSimpleId?: string;
+  interruptible?: boolean;
+  reviewOnly?: boolean;
 }) {
   const onSend = vi.fn();
+  const onQueue = vi.fn();
+  const onInterrupt = vi.fn();
+  const onStop = vi.fn();
+  let submit = () => {};
   const hasSession = "selectedSessionId" in overrides;
   render(
     <SessionChatBox
@@ -24,12 +30,21 @@ function renderChatBox(overrides: {
       issueSimpleId={overrides.issueSimpleId}
       editor={{ value: overrides.value ?? "", onChange: vi.fn() }}
       isDraftLoading={overrides.isDraftLoading ?? false}
-      renderEditor={() => <div data-testid="editor" />}
+      renderEditor={({ onCmdEnter, disabled }) => {
+        submit = onCmdEnter;
+        return <textarea data-testid="editor" disabled={disabled} />;
+      }}
+      reviewComments={
+        overrides.reviewOnly
+          ? { count: 1, previewMarkdown: "fix", onClear: vi.fn() }
+          : undefined
+      }
       actions={{
         onSend,
-        onQueue: vi.fn(),
+        onQueue,
+        onInterrupt: overrides.interruptible ? onInterrupt : undefined,
         onCancelQueue: vi.fn(),
-        onStop: vi.fn(),
+        onStop,
         onPasteFiles: vi.fn(),
       }}
       session={{
@@ -42,12 +57,81 @@ function renderChatBox(overrides: {
       }}
     />,
   );
-  return { onSend };
+  return { onSend, onQueue, onInterrupt, onStop, submit };
 }
 
 // Without an i18n provider, t() returns the key, so match the key or the
 // translated label.
 const sendButton = () => screen.getByRole("button", { name: /(^|\.)send$/i });
+
+describe("running follow-up delivery", () => {
+  const active = {
+    selectedSessionId: "s1",
+    status: "running",
+    value: "correction",
+    interruptible: true,
+  } as const;
+  const interrupt = () =>
+    screen.queryByRole("button", { name: /interrupt(?: & send)?$/i });
+
+  it("keeps Queue as the shortcut and makes interruption explicit", async () => {
+    const { onQueue, onInterrupt, onStop, onSend, submit } =
+      renderChatBox(active);
+    submit();
+    await userEvent.click(screen.getByRole("button", { name: /queue$/i }));
+    expect(onQueue).toHaveBeenCalledTimes(2);
+    expect(onInterrupt).not.toHaveBeenCalled();
+    await userEvent.click(interrupt()!);
+    expect(onInterrupt).toHaveBeenCalledTimes(1);
+    expect(onQueue).toHaveBeenCalledTimes(2);
+    expect(onStop).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: /stop$/i }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows edits but blocks submission during queue cancellation", () => {
+    const { submit, onQueue, onInterrupt, onSend } = renderChatBox({
+      ...active,
+      status: "queue-loading",
+    });
+    expect(screen.getByTestId("editor")).toBeEnabled();
+    submit();
+    expect(onQueue).not.toHaveBeenCalled();
+    expect(onInterrupt).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("allows review comments alone", () => {
+    renderChatBox({ ...active, value: "", reviewOnly: true });
+    expect(interrupt()).toBeEnabled();
+  });
+
+  it.each([{ value: "  " }, { isDraftLoading: true }])(
+    "blocks an empty or unrestored draft %o",
+    (override) => {
+      renderChatBox({ ...active, ...override });
+      expect(interrupt()).toBeDisabled();
+    },
+  );
+
+  it("omits Interrupt without a running agent in this session", () => {
+    renderChatBox({ ...active, interruptible: false });
+    expect(interrupt()).not.toBeInTheDocument();
+  });
+
+  it.each([
+    "queued",
+    "idle",
+    "interrupting",
+    "stopping",
+    "sending",
+    "queue-loading",
+  ] as const)("omits Interrupt when %s", (status) => {
+    renderChatBox({ ...active, status });
+    expect(interrupt()).not.toBeInTheDocument();
+  });
+});
 
 describe("SessionChatBox – sending the prefilled (placeholder) prompt", () => {
   it("enables Continue with an empty editor in an existing session", async () => {

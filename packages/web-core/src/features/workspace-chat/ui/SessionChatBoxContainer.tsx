@@ -100,14 +100,13 @@ const RESUME_INTERRUPTED_PROMPT =
 /** What a successful send clears, captured when the send starts. */
 interface SendCleanup {
   clearsComposer: boolean;
-  isSlashCommand: boolean;
+  clearSubmittedComments?: () => void;
   /** Composer text at send time; a later edit is never cleared. */
   composerText: string | null;
 }
 
 const NO_SEND_CLEANUP: SendCleanup = {
   clearsComposer: false,
-  isSlashCommand: false,
   composerText: null,
 };
 
@@ -117,11 +116,13 @@ function computeExecutionStatus(params: {
   isStopping: boolean;
   isQueueLoading: boolean;
   isSendingFollowUp: boolean;
+  isInterrupting: boolean;
   isQueued: boolean;
   isAttemptRunning: boolean;
 }): ExecutionStatus {
   if (params.isInFeedbackMode) return 'feedback';
   if (params.isInEditMode) return 'edit';
+  if (params.isInterrupting) return 'interrupting';
   if (params.isStopping) return 'stopping';
   if (params.isQueueLoading) return 'queue-loading';
   if (params.isSendingFollowUp) return 'sending';
@@ -490,6 +491,7 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     isScratchLoading,
     hasInitialValue,
     saveToScratch,
+    saveInterruptDraft,
     clearDraft,
     cancelDebouncedSave,
     handleMessageChange,
@@ -570,15 +572,14 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     isQueued,
     queuedMessage,
     queuedConfig,
-    isQueueLoading,
+    isQueueLoading: isQueueMutating,
     queueMessage,
     cancelQueue,
     refreshQueueStatus,
   } = useSessionQueueInteraction({ sessionId });
-
   // How to finish a send once it succeeds, for the send in flight and for a
   // send that recovery resends later (the composer may hold its prompt).
-  const sendCleanupRef = useRef<SendCleanup>(NO_SEND_CLEANUP);
+  const pendingCleanups = useRef(new Map<string, SendCleanup>());
   const recoveryCleanupRef = useRef<SendCleanup>(NO_SEND_CLEANUP);
   const startRecoveryRef = useRef<
     | ((
@@ -590,7 +591,8 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   >(null);
   const handleFollowUpFailed = useCallback(
     (prompt: string, error: unknown, originSessionId: string) => {
-      const cleanup = sendCleanupRef.current;
+      const cleanup =
+        pendingCleanups.current.get(originSessionId) ?? NO_SEND_CLEANUP;
       if (startRecoveryRef.current?.(prompt, error, originSessionId)) {
         recoveryCleanupRef.current = cleanup;
       }
@@ -602,6 +604,9 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   const {
     send,
     isSending,
+    isInterrupting,
+    isPreparingQueue,
+    submitQueue,
     error: sendError,
     clearError,
   } = useSessionSend({
@@ -610,21 +615,25 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     isNewSessionMode,
     onSelectSession,
     executorConfig,
+    beforeInterrupt: executorConfig
+      ? () => saveInterruptDraft(localMessage, executorConfig)
+      : undefined,
     onFollowUpAccepted: reconcileExecutionProcess,
     onFollowUpFailed: handleFollowUpFailed,
   });
 
-  const sessionHasRunningAgent = useMemo(
+  const isQueueLoading = isPreparingQueue || isQueueMutating;
+  const runningAgentId = useMemo(
     () =>
-      Boolean(sessionId) &&
-      processes.some(
+      processes.find(
         (process) =>
           process.session_id === sessionId &&
           process.run_reason === 'codingagent' &&
           process.status === ExecutionProcessStatus.running
-      ),
+      )?.id,
     [processes, sessionId]
   );
+  const sessionHasRunningAgent = Boolean(runningAgentId);
   const restartInProgressRef = useRef(false);
   const [isRestartingForMcp, setIsRestartingForMcp] = useState(false);
 
@@ -696,9 +705,6 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
         setLocalMessage('');
         clearUploadedAttachments();
         if (isNewSessionMode) await clearDraft();
-        if (!cleanup.isSlashCommand) {
-          reviewContext?.clearComments();
-        }
       }
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -712,7 +718,6 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
       clearUploadedAttachments,
       isNewSessionMode,
       clearDraft,
-      reviewContext,
       onScrollToBottom,
     ]
   );
@@ -728,11 +733,14 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     async (prompt: string) => {
       const cleanup = recoveryCleanupRef.current;
       const originSessionId = currentSessionIdRef.current;
-      sendCleanupRef.current = cleanup;
+      if (originSessionId)
+        pendingCleanups.current.set(originSessionId, cleanup);
       onScrollToBottom('auto');
       const success = await send(prompt);
-      // The composer, attachments and review comments now belong to whatever
-      // session is shown; clear them only if that is still the origin.
+      if (originSessionId) pendingCleanups.current.delete(originSessionId);
+      // Review comments belong to the workspace. Only the composer and
+      // attachments depend on which session is currently selected.
+      if (success) cleanup.clearSubmittedComments?.();
       if (success && currentSessionIdRef.current === originSessionId) {
         clearError();
         const keepsComposer =
@@ -776,9 +784,10 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   startRecoveryRef.current = startRecovery;
 
   const handleSend = useCallback(
-    async (explicitPrompt?: string) => {
+    async (explicitPrompt?: string, interruptProcessId?: string) => {
+      if (interruptProcessId && !localMessage.trim() && !reviewMarkdown) return;
       if (
-        explicitPrompt !== undefined &&
+        (explicitPrompt !== undefined || interruptProcessId) &&
         (!hasInitialValue || isScratchLoading)
       )
         return;
@@ -800,20 +809,27 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
       dismissRecovery();
       const cleanup = {
         clearsComposer: true,
-        isSlashCommand,
+        clearSubmittedComments: isSlashCommand
+          ? undefined
+          : reviewContext?.clearSubmittedComments,
         composerText: localMessage,
       };
-      sendCleanupRef.current = cleanup;
-      const success = await send(prompt);
-      if (success) {
+      if (sessionId) pendingCleanups.current.set(sessionId, cleanup);
+      const success = await send(prompt, interruptProcessId);
+      if (sessionId) pendingCleanups.current.delete(sessionId);
+      if (!success) return;
+      cleanup.clearSubmittedComments?.();
+      if (isNewSessionMode || currentSessionIdRef.current === sessionId) {
         await completeSuccessfulSend(cleanup);
       }
     },
     [
       onScrollToBottom,
       send,
+      sessionId,
       localMessage,
       reviewMarkdown,
+      reviewContext,
       isNewSessionMode,
       hasInitialValue,
       isScratchLoading,
@@ -836,7 +852,6 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   const handleResumeInterrupted = useCallback(async () => {
     onScrollToBottom('auto');
     dismissRecovery();
-    sendCleanupRef.current = NO_SEND_CLEANUP;
     await send(RESUME_INTERRUPTED_PROMPT);
   }, [send, onScrollToBottom, dismissRecovery]);
 
@@ -865,24 +880,42 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     // Allow queueing if there's a message OR review comments, and we have a config
     if ((!localMessage.trim() && !reviewMarkdown) || !executorConfig) return;
 
-    const { prompt } = buildAgentPrompt(localMessage, [reviewMarkdown]);
+    const { prompt, isSlashCommand } = buildAgentPrompt(localMessage, [
+      reviewMarkdown,
+    ]);
 
     cancelDebouncedSave();
     // The queued message supersedes any refused send awaiting recovery.
     dismissRecovery();
-    await saveToScratch(localMessage, executorConfig);
-    await queueMessage(prompt, executorConfig);
+    try {
+      const submitted = await submitQueue(async () => {
+        await saveToScratch(localMessage, executorConfig);
+        await queueMessage(prompt, executorConfig);
+      });
+      if (!submitted) return;
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : 'Failed to queue message'
+      );
+      return;
+    }
+    if (!isSlashCommand) reviewContext?.clearSubmittedComments();
+    if (currentSessionIdRef.current !== sessionId) return;
+    clearError();
 
-    // Clear local state after queueing (same as handleSend)
-    setLocalMessage('');
-    clearUploadedAttachments();
-    reviewContext?.clearComments();
+    if (localMessageRef.current === localMessage) {
+      setLocalMessage('');
+      clearUploadedAttachments();
+    }
   }, [
     dismissRecovery,
     localMessage,
     reviewMarkdown,
     executorConfig,
+    sessionId,
     queueMessage,
+    submitQueue,
+    clearError,
     cancelDebouncedSave,
     saveToScratch,
     setLocalMessage,
@@ -1354,6 +1387,7 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     isStopping,
     isQueueLoading,
     isSendingFollowUp: isSending,
+    isInterrupting,
     isQueued,
     isAttemptRunning,
   });
@@ -1505,6 +1539,13 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
       actions={{
         onSend: handleSend,
         onQueue: handleQueueMessage,
+        onInterrupt:
+          runningAgentId &&
+          !isNewSessionMode &&
+          executorConfig &&
+          !isRestartingForMcp
+            ? () => handleSend(undefined, runningAgentId)
+            : undefined,
         onCancelQueue: handleCancelQueue,
         onStop: stopExecution,
         onPasteFiles: uploadFiles,
@@ -1629,7 +1670,7 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
       }
       localAttachments={localAttachments}
       dropzone={{ getRootProps, getInputProps, isDragActive }}
-      modelSelector={modelSelectorNode}
+      modelSelector={isInterrupting ? undefined : modelSelectorNode}
     />
   );
 }

@@ -401,6 +401,8 @@
       "send": "发送",
       "sending": "发送中",
       "queue": "加入队列",
+      "interrupt": "中断并发送",
+      "interrupting": "正在中断…",
       "cancelQueue": "取消队列",
       "requestChanges": "请求更改",
       "approve": "批准",

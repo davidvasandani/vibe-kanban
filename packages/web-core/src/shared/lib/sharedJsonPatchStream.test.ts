@@ -12,6 +12,7 @@ vi.mock('@/shared/providers/HostIdProvider', () => ({
 
 import {
   acquireSharedJsonPatchStream,
+  invalidateSharedJsonPatchStream,
   resetSharedJsonPatchStreamsForTests,
   STREAM_LINGER_MS,
 } from './sharedJsonPatchStream';
@@ -45,6 +46,24 @@ describe('SharedJsonPatchStream', () => {
   afterEach(() => {
     resetSharedJsonPatchStreamsForTests();
     vi.useRealTimers();
+  });
+
+  it('does not restore a lingering draft after a confirmed write', async () => {
+    const socket = new FakeSocket();
+    transport.open.mockResolvedValue(socket);
+    const stream = acquire();
+    const unsubscribe = stream.subscribe(vi.fn());
+    await flush();
+    socket.send({
+      JsonPatch: [{ op: 'replace', path: '/value', value: 'sent' }],
+    });
+    socket.send({ Ready: true });
+    unsubscribe();
+    expect(acquire().getSnapshot().data?.value).toBe('sent');
+    invalidateSharedJsonPatchStream('/api/fixture', null);
+    expect(acquire().getSnapshot().isInitialized).toBe(false);
+    await vi.advanceTimersByTimeAsync(STREAM_LINGER_MS);
+    expect(socket.close).toHaveBeenCalledOnce();
   });
 
   it('opens one socket for many subscribers and delivers to all of them', async () => {

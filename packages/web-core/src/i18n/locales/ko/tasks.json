@@ -401,6 +401,8 @@
       "send": "보내기",
       "sending": "보내는 중",
       "queue": "대기열에 추가",
+      "interrupt": "중단 후 전송",
+      "interrupting": "중단 중…",
       "cancelQueue": "대기열 취소",
       "requestChanges": "변경 요청",
       "approve": "승인",

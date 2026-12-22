@@ -68,10 +68,20 @@ pub async fn create_scratch(
     Ok(ResponseJson(ApiResponse::success(scratch)))
 }
 
+#[derive(Deserialize)]
+pub struct ScratchWrite {
+    #[serde(flatten)]
+    update: UpdateScratch,
+    expected: Option<Scratch>,
+}
+
 pub async fn update_scratch(
     State(deployment): State<DeploymentImpl>,
     Path(ScratchPath { scratch_type, id }): Path<ScratchPath>,
-    Json(payload): Json<UpdateScratch>,
+    Json(ScratchWrite {
+        update: payload,
+        expected,
+    }): Json<ScratchWrite>,
 ) -> Result<ResponseJson<ApiResponse<Scratch>>, ApiError> {
     // Reject edits to draft_follow_up if a message is queued for this workspace
     if matches!(scratch_type, ScratchType::DraftFollowUp)
@@ -87,6 +97,19 @@ pub async fn update_scratch(
         .payload
         .validate_type(scratch_type)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    if let Some(previous) = expected {
+        if previous.id != id || previous.scratch_type() != scratch_type {
+            return Err(ApiError::BadRequest("Draft identity mismatch".into()));
+        }
+        let saved = previous
+            .update_if_unchanged(&deployment.db().pool, &payload)
+            .await?
+            .ok_or_else(|| {
+                ApiError::Conflict("Draft changed. Reload before interrupting.".into())
+            })?;
+        return Ok(ResponseJson(ApiResponse::success(saved)));
+    }
 
     // Upsert: creates if not exists, updates if exists
     let scratch = Scratch::update(&deployment.db().pool, id, &scratch_type, &payload).await?;

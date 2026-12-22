@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ScratchType, Scratch, UpdateScratch } from 'shared/types';
+import { ScratchType, type Scratch, type UpdateScratch } from 'shared/types';
 import type { UseScratchResult } from './useScratch';
 
 const STORAGE_PREFIX = 'vk-scratch';
@@ -53,6 +53,15 @@ export function localStorageScratchUpdate(
   id: string,
   update: UpdateScratch
 ): boolean {
+  return persistLocalScratch(scratchType, id, update) !== null;
+}
+
+export function persistLocalScratch(
+  scratchType: ScratchType,
+  id: string,
+  update: UpdateScratch,
+  expected?: Scratch | null
+): Scratch | null {
   const key = buildStorageKey(scratchType, id);
   const previousRaw = (() => {
     try {
@@ -62,13 +71,19 @@ export function localStorageScratchUpdate(
     }
   })();
 
+  if (
+    expected !== undefined &&
+    previousRaw !== (expected ? JSON.stringify(expected) : null)
+  ) {
+    throw new Error('Draft changed. Reload before interrupting.');
+  }
   const next = buildScratchEntry(id, update, readFromStorage(key));
   const nextRaw = JSON.stringify(next);
 
   try {
     localStorage.setItem(key, nextRaw);
   } catch {
-    return false;
+    return null;
   }
 
   try {
@@ -84,7 +99,24 @@ export function localStorageScratchUpdate(
     // Notifying other listeners is best-effort; the write already landed.
   }
 
-  return true;
+  return next;
+}
+
+// Existing-session sends clear the server scratch on dispatch. Remote web
+// keeps a separate browser draft that may now belong to a background session.
+export function clearSubmittedLocalDraft(submitted: Scratch) {
+  const key = buildStorageKey(ScratchType.DRAFT_FOLLOW_UP, submitted.id);
+  try {
+    // Preserve even same-text edits to the model, variant or permissions.
+    const oldValue = localStorage.getItem(key);
+    if (oldValue !== JSON.stringify(submitted)) return;
+    localStorage.removeItem(key);
+    window.dispatchEvent(
+      new StorageEvent('storage', { key, oldValue, newValue: null })
+    );
+  } catch {
+    // A cleanup failure cannot turn a dispatched message into a failed send.
+  }
 }
 
 interface UseLocalStorageScratchOptions {

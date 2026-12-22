@@ -98,7 +98,7 @@ pub async fn supersede_mcp_session_restart(session_id: uuid::Uuid, deployment: &
         .await;
 }
 
-fn has_active_mcp_session_restart(session_id: uuid::Uuid) -> bool {
+pub(super) fn has_active_mcp_session_restart(session_id: uuid::Uuid) -> bool {
     ACTIVE_MCP_SESSION_RESTARTS
         .lock()
         .expect("MCP session restart lock poisoned")
@@ -149,9 +149,15 @@ async fn queue_mcp_restart_impl(
     };
     // A reservation is deliberately invisible to finalization until the second
     // authoritative running-state check completes.
-    let reservation = deployment
-        .queued_message_service()
-        .reserve_mcp_restart(session.id, data);
+    let reservation = services::services::container::with_session_admission(session.id, async {
+        super::interrupt::ensure_available(session.id)?;
+        Ok::<_, ApiError>(
+            deployment
+                .queued_message_service()
+                .reserve_mcp_restart(session.id, data),
+        )
+    })
+    .await?;
     let mut reservation_guard = RestartReservationGuard {
         service: deployment.queued_message_service().clone(),
         session_id: session.id,
@@ -281,7 +287,7 @@ async fn start_restart_message(
                 force_when_dirty: None,
                 perform_git_reset: None,
             },
-            false,
+            super::FollowUpMode::Immediate,
             Some(&mut admission),
         )
         .await;
@@ -559,6 +565,7 @@ async fn queue_message_admitted(
     deployment: DeploymentImpl,
     payload: QueueMessageRequest,
 ) -> Result<ResponseJson<ApiResponse<QueueStatus>>, ApiError> {
+    super::interrupt::ensure_available(session.id)?;
     if !ExecutionProcess::has_running_non_persistent_for_session(&deployment.db().pool, session.id)
         .await?
         && !deployment

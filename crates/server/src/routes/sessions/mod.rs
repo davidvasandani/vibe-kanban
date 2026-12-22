@@ -1,4 +1,5 @@
 pub mod history;
+mod interrupt;
 pub mod queue;
 pub mod review;
 
@@ -183,7 +184,13 @@ pub async fn follow_up(
 ) -> Result<ResponseJson<ApiResponse<FollowUpResult>>, ApiError> {
     with_session_admission(
         session.id,
-        follow_up_inner(session, deployment, payload, true, None),
+        follow_up_inner(
+            session,
+            deployment,
+            payload,
+            FollowUpMode::QueueIfBusy,
+            None,
+        ),
     )
     .await
 }
@@ -195,20 +202,52 @@ pub async fn follow_up_now(
 ) -> Result<ResponseJson<ApiResponse<FollowUpResult>>, ApiError> {
     with_session_admission(
         session.id,
-        follow_up_inner(session, deployment, payload, false, None),
+        follow_up_inner(session, deployment, payload, FollowUpMode::Immediate, None),
     )
     .await
+}
+
+async fn validate_executor(
+    pool: &sqlx::SqlitePool,
+    session: &Session,
+    config: &ExecutorConfig,
+) -> Result<(), ApiError> {
+    // Validate executor matches session if session has prior executions
+    let expected_executor: Option<String> =
+        ExecutionProcess::latest_executor_profile_for_session(pool, session.id)
+            .await?
+            .map(|profile| profile.executor.to_string())
+            .or_else(|| session.executor.clone());
+
+    if let Some(expected) = expected_executor {
+        let actual = config.profile_id().executor.to_string();
+        if expected != actual {
+            return Err(ApiError::Session(SessionError::ExecutorMismatch {
+                expected,
+                actual,
+            }));
+        }
+    }
+
+    Ok(())
+}
+
+enum FollowUpMode {
+    QueueIfBusy,
+    Immediate,
+    Interrupt,
 }
 
 async fn follow_up_inner(
     session: Session,
     deployment: DeploymentImpl,
     payload: CreateFollowUpAttempt,
-    queue_busy: bool,
+    mode: FollowUpMode,
     restart: Option<&mut services::services::queued_message::RestartAdmission<'_>>,
 ) -> Result<ResponseJson<ApiResponse<FollowUpResult>>, ApiError> {
     let pool = &deployment.db().pool;
 
+    interrupt::ensure_available(session.id)?;
     // Load workspace from session
     let workspace = Workspace::find_by_id(pool, session.workspace_id)
         .await?
@@ -220,22 +259,7 @@ async fn follow_up_inner(
 
     let executor_profile_id = payload.executor_config.profile_id();
 
-    // Validate executor matches session if session has prior executions
-    let expected_executor: Option<String> =
-        ExecutionProcess::latest_executor_profile_for_session(pool, session.id)
-            .await?
-            .map(|profile| profile.executor.to_string())
-            .or_else(|| session.executor.clone());
-
-    if let Some(expected) = expected_executor {
-        let actual = executor_profile_id.executor.to_string();
-        if expected != actual {
-            return Err(ApiError::Session(SessionError::ExecutorMismatch {
-                expected,
-                actual,
-            }));
-        }
-    }
+    validate_executor(pool, &session, &payload.executor_config).await?;
 
     let running =
         ExecutionProcess::has_running_non_persistent_for_session(pool, session.id).await?;
@@ -245,7 +269,7 @@ async fn follow_up_inner(
             .session_turn_unsettled(session.id)
             .await?
     {
-        if !queue_busy || payload.retry_process_id.is_some() {
+        if !matches!(mode, FollowUpMode::QueueIfBusy) || payload.retry_process_id.is_some() {
             return Err(ContainerError::SessionBusy(session.id).into());
         }
         if !deployment.queued_message_service().queue_message_if_empty(
@@ -328,7 +352,10 @@ async fn follow_up_inner(
 
     // Clear the draft follow-up scratch on successful spawn
     // This ensures the scratch is wiped even if the user navigates away quickly
-    if let Err(e) = Scratch::delete(pool, session.id, &ScratchType::DraftFollowUp).await {
+    // An interrupt owns its own conditional cleanup using the submitted revision.
+    if !matches!(mode, FollowUpMode::Interrupt)
+        && let Err(e) = Scratch::delete(pool, session.id, &ScratchType::DraftFollowUp).await
+    {
         // Log but don't fail the request - scratch deletion is best-effort
         tracing::debug!(
             "Failed to delete draft follow-up scratch for session {}: {}",
@@ -361,6 +388,37 @@ pub async fn reset_process(
         .await?;
 
     Ok(ResponseJson(ApiResponse::success(())))
+}
+
+// Setup and review prepare their actions outside admission. Check again at
+// launch so neither can take the gap between an interrupt's stop and send.
+async fn start_if_idle(
+    deployment: &DeploymentImpl,
+    workspace: &Workspace,
+    session: &Session,
+    action: &ExecutorAction,
+    reason: ExecutionProcessRunReason,
+) -> Result<ExecutionProcess, ApiError> {
+    with_session_admission(session.id, async {
+        interrupt::ensure_available(session.id)?;
+        if ExecutionProcess::has_running_non_persistent_processes_for_workspace(
+            &deployment.db().pool,
+            workspace.id,
+        )
+        .await?
+            || deployment
+                .container()
+                .session_turn_unsettled(session.id)
+                .await?
+        {
+            return Err(ContainerError::SessionBusy(session.id).into());
+        }
+        Ok(deployment
+            .container()
+            .start_execution(workspace, session, action, &reason)
+            .await?)
+    })
+    .await
 }
 
 pub async fn run_setup_script(
@@ -398,15 +456,14 @@ pub async fn run_setup_script(
         }
     };
 
-    let execution_process = deployment
-        .container()
-        .start_execution(
-            &workspace,
-            &session,
-            &executor_action,
-            &ExecutionProcessRunReason::SetupScript,
-        )
-        .await?;
+    let execution_process = start_if_idle(
+        &deployment,
+        &workspace,
+        &session,
+        &executor_action,
+        ExecutionProcessRunReason::SetupScript,
+    )
+    .await?;
 
     deployment
         .track_if_analytics_allowed(
@@ -426,6 +483,7 @@ pub fn router(deployment: &DeploymentImpl) -> Router<DeploymentImpl> {
         .route("/messages", get(get_session_messages))
         .route("/history", get(history::get_session_history))
         .route("/follow-up", post(follow_up))
+        .route("/interrupt", post(interrupt::interrupt))
         .route("/reset", post(reset_process))
         .route("/setup", post(run_setup_script))
         .route("/review", post(review::start_review))
