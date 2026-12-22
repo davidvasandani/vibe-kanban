@@ -123,7 +123,11 @@
       "confirmAction": "停止、遷移並重新啟動",
       "updated": "伺服器親和性已更新",
       "updateFailed": "無法更新伺服器親和性",
-      "restartFailed": "親和性已變更，但工作無法重新啟動"
+      "restartFailed": "親和性已變更，但工作無法重新啟動",
+      "resourceClass": "資源類別",
+      "resourceClassHeavy": "重型 ({{peak}} GiB)",
+      "resourceClassNormal": "一般",
+      "placementReason": "放置原因"
     },
     "title": "工作區",
     "searchPlaceholder": "搜尋...",

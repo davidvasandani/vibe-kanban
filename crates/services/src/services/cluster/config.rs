@@ -14,6 +14,8 @@ pub const HEARTBEAT_INTERVAL_SECONDS_ENV: &str = "VK_CLUSTER_HEARTBEAT_INTERVAL_
 pub const LEASE_DURATION_SECONDS_ENV: &str = "VK_CLUSTER_LEASE_DURATION_SECONDS";
 pub const LOAD_WEIGHT_ENV: &str = "VK_CLUSTER_LOAD_WEIGHT";
 pub const ACTIVE_EXECUTION_WEIGHT_ENV: &str = "VK_CLUSTER_ACTIVE_EXECUTION_WEIGHT";
+/// Score points per GiB of memory headroom when placing a heavy workspace.
+pub const MEMORY_WEIGHT_ENV: &str = "VK_CLUSTER_MEMORY_WEIGHT";
 
 const DEFAULT_SHARED_ROOT: &str = "/srv/vibe-kanban-shared";
 const DEFAULT_EXPECTED_FILESYSTEM_ID: &str = "172.16.0.99:/var/nfs/shared/VibeKanban";
@@ -21,11 +23,15 @@ const DEFAULT_HEARTBEAT_INTERVAL_SECONDS: u64 = 10;
 const DEFAULT_LEASE_DURATION_SECONDS: u64 = 30;
 const DEFAULT_LOAD_WEIGHT: f64 = 1.0;
 const DEFAULT_ACTIVE_EXECUTION_WEIGHT: f64 = 1.0;
+const DEFAULT_MEMORY_WEIGHT: f64 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SchedulingWeights {
     pub load: f64,
     pub active_executions: f64,
+    /// Only applies to heavy workspaces: each GiB of projected memory
+    /// headroom subtracts this many points from a worker's score.
+    pub memory: f64,
 }
 
 impl Default for SchedulingWeights {
@@ -33,6 +39,7 @@ impl Default for SchedulingWeights {
         Self {
             load: DEFAULT_LOAD_WEIGHT,
             active_executions: DEFAULT_ACTIVE_EXECUTION_WEIGHT,
+            memory: DEFAULT_MEMORY_WEIGHT,
         }
     }
 }
@@ -131,6 +138,9 @@ impl ClusterConfig {
         if let Some(value) = nonempty(lookup(ACTIVE_EXECUTION_WEIGHT_ENV)) {
             config.scheduling_weights.active_executions =
                 parse_weight(ACTIVE_EXECUTION_WEIGHT_ENV, &value)?;
+        }
+        if let Some(value) = nonempty(lookup(MEMORY_WEIGHT_ENV)) {
+            config.scheduling_weights.memory = parse_weight(MEMORY_WEIGHT_ENV, &value)?;
         }
 
         config.validate()?;
@@ -273,6 +283,7 @@ mod tests {
             (LEASE_DURATION_SECONDS_ENV, "45"),
             (LOAD_WEIGHT_ENV, "2.5"),
             (ACTIVE_EXECUTION_WEIGHT_ENV, "3"),
+            (MEMORY_WEIGHT_ENV, "0.5"),
         ])
         .unwrap();
 
@@ -288,6 +299,7 @@ mod tests {
             SchedulingWeights {
                 load: 2.5,
                 active_executions: 3.0,
+                memory: 0.5,
             }
         );
     }

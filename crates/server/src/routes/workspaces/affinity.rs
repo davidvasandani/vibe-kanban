@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{Extension, Json, extract::State, response::Json as ResponseJson};
 use chrono::Utc;
@@ -24,7 +24,10 @@ use executors::{
     profile::ExecutorConfig,
 };
 use serde::{Deserialize, Serialize};
-use services::services::container::ContainerService;
+use services::services::{
+    cluster::{PLACEMENT_LOCK, PlacementDemand, demand::HEAVY_ACTIVITY_WINDOW},
+    container::ContainerService,
+};
 use ts_rs::TS;
 use utils::response::ApiResponse;
 use uuid::Uuid;
@@ -32,7 +35,8 @@ use uuid::Uuid;
 use crate::{DeploymentImpl, error::ApiError};
 
 pub const WORKSPACE_AFFINITY_MIGRATION_PROMPT: &str = "Vibe Kanban moved this workspace to another execution server. Review the current working tree, git state, and prior conversation, then continue the unfinished task without repeating work that is already complete. Preserve existing user changes and report any state you cannot reconcile.";
-const ABANDONED_OPERATION_MINUTES: i64 = 10;
+/// Shared with heavy placement counts, which ignore claims this old.
+const ABANDONED_OPERATION_MINUTES: i64 = db::models::workspace::AFFINITY_CLAIM_ABANDONED_MINUTES;
 
 #[derive(Debug, Clone, Deserialize, TS)]
 pub struct UpdateWorkspaceAffinityRequest {
@@ -545,6 +549,14 @@ async fn replay_operation(
     }
 }
 
+/// What the scheduler decided for this move, recorded with the claim so heavy
+/// counts and recovery see the same demand and explanation (VAS-1460).
+#[derive(Clone, Copy, Default)]
+struct ClaimedSchedule<'a> {
+    constraints: Option<&'a serde_json::Value>,
+    reason: Option<&'a str>,
+}
+
 async fn claim_operation(
     pool: &sqlx::SqlitePool,
     operation_id: Uuid,
@@ -552,12 +564,14 @@ async fn claim_operation(
     request: &UpdateWorkspaceAffinityRequest,
     source_execution_id: Option<Uuid>,
     selected_worker_node_id: Option<Uuid>,
+    scheduled: ClaimedSchedule<'_>,
 ) -> Result<(), ApiError> {
     let inserted = sqlx::query(
         r#"INSERT OR IGNORE INTO workspace_affinity_operations
            (operation_id, workspace_id, source_execution_id, requested_worker_node_id,
-            run_on_coordinator, restart_running, selected_worker_node_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            run_on_coordinator, restart_running, selected_worker_node_id,
+            placement_constraints, placement_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(operation_id)
     .bind(workspace_id)
@@ -566,6 +580,8 @@ async fn claim_operation(
     .bind(request.run_on_coordinator)
     .bind(request.restart_running)
     .bind(selected_worker_node_id)
+    .bind(scheduled.constraints.map(sqlx::types::Json))
+    .bind(scheduled.reason)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -678,6 +694,8 @@ pub async fn update_workspace_affinity(
     let mut resumed_source_execution_id = None;
     let mut resuming_operation_id = None;
     let mut resumed_target_worker_id = None;
+    let mut resumed_constraints: Option<serde_json::Value> = None;
+    let mut resumed_reason: Option<String> = None;
     if let Some((
         active_operation_id,
         stored_worker_id,
@@ -686,6 +704,8 @@ pub async fn update_workspace_affinity(
         source_execution_id,
         selected_worker_node_id,
         stale,
+        claimed_constraints,
+        claimed_reason,
     )) = sqlx::query_as::<
         _,
         (
@@ -696,11 +716,14 @@ pub async fn update_workspace_affinity(
             Option<Uuid>,
             Option<Uuid>,
             bool,
+            Option<sqlx::types::Json<serde_json::Value>>,
+            Option<String>,
         ),
     >(
         r#"SELECT operation_id, requested_worker_node_id, run_on_coordinator,
                   restart_running, source_execution_id, selected_worker_node_id,
-                  updated_at <= datetime('now', '-10 minutes')
+                  updated_at <= datetime('now', '-10 minutes'),
+                  placement_constraints, placement_reason
            FROM workspace_affinity_operations
            WHERE workspace_id = ? AND status = 'claimed'"#,
     )
@@ -725,6 +748,8 @@ pub async fn update_workspace_affinity(
             resumed_source_execution_id = source_execution_id;
             resuming_operation_id = Some(active_operation_id);
             resumed_target_worker_id = selected_worker_node_id;
+            resumed_constraints = claimed_constraints.map(|value| value.0);
+            resumed_reason = claimed_reason;
         } else {
             return Err(ApiError::Conflict(
                 "A server affinity migration is already in progress for this workspace".into(),
@@ -807,25 +832,75 @@ pub async fn update_workspace_affinity(
         .as_ref()
         .map(executor_config)
         .transpose()?;
+    let mut scheduled_reason = None;
+    let mut scheduled_demand = None;
+    // A new (not resumed) move to a worker selects and then durably claims
+    // its target under the placement lock, the same lock creation uses, so a
+    // concurrent placement counts this workspace on its new worker. Released
+    // right after the claim: never held across process teardown or dispatch.
+    let placement_guard =
+        if intent != AffinityIntent::Coordinator && resuming_operation_id.is_none() {
+            Some(PLACEMENT_LOCK.lock().await)
+        } else {
+            None
+        };
     let scheduled_target_worker_node_id = if intent == AffinityIntent::Coordinator {
         None
     } else {
-        let workers = WorkerNode::fetch_all(pool).await?;
         let config = config.as_ref().ok_or_else(|| {
             ApiError::Conflict(
                 "No coding-agent execution exists to determine worker capabilities".into(),
             )
         })?;
-        let selected = deployment
+        // The demand recorded at creation, or (for workspaces placed before
+        // VAS-1460) the demand its repositories declare now.
+        // A resumed move keeps the demand its claim was scheduled with, so a
+        // repository setting changed meanwhile cannot alter what commits.
+        let demand = match placement
+            .placement_constraints
+            .as_ref()
+            .map(|constraints| &constraints.0)
+            .or(resumed_constraints.as_ref())
+            .and_then(PlacementDemand::from_constraints)
+        {
+            Some(demand) => demand,
+            None => PlacementDemand::from_repos(
+                &WorkspaceRepo::find_repos_for_workspace(pool, workspace.id).await?,
+            ),
+        };
+        let now = Utc::now();
+        let workers = WorkerNode::fetch_all(pool).await?;
+        let heavy_load = if demand.is_heavy() && intent.requested_worker_node_id().is_none() {
+            WorkspacePlacement::heavy_counts_by_worker(
+                pool,
+                now - HEAVY_ACTIVITY_WINDOW,
+                Some(workspace.id),
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
+        let decision = deployment
             .worker_scheduler()
-            .select(
+            .place(
                 &workers,
                 &config.profile_id().to_string(),
                 intent.requested_worker_node_id(),
+                demand,
+                &heavy_load,
+                // Leases are judged after the reads above, which may have waited.
                 Utc::now(),
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        Some(selected.id)
+        // A resumed operation keeps the target it already claimed and the
+        // reason recorded with it; a fresh decision could name another worker.
+        scheduled_reason = if resumed_target_worker_id.is_some() {
+            resumed_reason.clone()
+        } else {
+            Some(decision.reason)
+        };
+        scheduled_demand = Some(demand);
+        Some(decision.worker.id)
     };
     let target_worker_node_id = resumed_target_worker_id.or(scheduled_target_worker_node_id);
     let changes_effective_target = match target_worker_node_id {
@@ -923,7 +998,11 @@ pub async fn update_workspace_affinity(
         }
     }
 
+    let scheduled_constraints = scheduled_demand.map(|demand| demand.to_constraints());
     if resuming_operation_id.is_none() {
+        // The claim carries the demand so heavy counts see this move on its
+        // target before the reassignment commits (legacy workspaces have no
+        // stored demand until then).
         claim_operation(
             pool,
             operation_id,
@@ -931,9 +1010,14 @@ pub async fn update_workspace_affinity(
             &request,
             running.first().map(|process| process.id),
             target_worker_node_id,
+            ClaimedSchedule {
+                constraints: scheduled_constraints.as_ref(),
+                reason: scheduled_reason.as_deref(),
+            },
         )
         .await?;
     }
+    drop(placement_guard);
 
     let result = async {
         // The claim serializes coordinators, but validation above happened
@@ -1140,11 +1224,15 @@ pub async fn update_workspace_affinity(
                 placement.worker_node_id,
                 worker_node_id,
                 intent.requested_worker_node_id(),
-                if intent.requested_worker_node_id().is_some() {
-                    "manual worker affinity update"
+                &if intent.requested_worker_node_id().is_some() {
+                    "manual worker affinity update".to_owned()
                 } else {
-                    "automatic worker affinity update"
+                    automatic_affinity_reason(scheduled_reason.as_deref())
                 },
+                // Placements from before VAS-1460 carry no demand; record the
+                // demand this move was scheduled with so later heavy counts
+                // include the workspace.
+                scheduled_constraints.as_ref(),
             )
             .await?
         } else {
@@ -1279,6 +1367,16 @@ pub async fn update_workspace_affinity(
             }
             Err(error)
         }
+    }
+}
+
+/// The reason recorded for an automatic affinity move: the scheduler's own
+/// account when it chose the worker in this request, otherwise (a resumed
+/// operation) the generic label.
+fn automatic_affinity_reason(scheduled: Option<&str>) -> String {
+    match scheduled {
+        Some(reason) => format!("automatic worker affinity update: {reason}"),
+        None => "automatic worker affinity update".to_owned(),
     }
 }
 

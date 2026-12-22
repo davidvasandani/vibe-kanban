@@ -14,7 +14,11 @@ use db::models::{
 };
 use deployment::Deployment;
 use executors::profile::ExecutorConfig;
-use services::services::{container::ContainerService, github_credentials};
+use services::services::{
+    cluster::{PLACEMENT_LOCK, PlacementDemand, demand::HEAVY_ACTIVITY_WINDOW},
+    container::ContainerService,
+    github_credentials,
+};
 use utils::response::ApiResponse;
 use uuid::Uuid;
 
@@ -360,10 +364,12 @@ async fn run_create_and_start_workspace(
         .load_managed_workspace(workspace)
         .await?;
 
+    let mut repo_rows = Vec::with_capacity(repos.len());
     for repo in &repos {
         let repo_row = Repo::find_by_id(&deployment.db().pool, repo.repo_id)
             .await?
             .ok_or(db::models::repo::RepoError::NotFound)?;
+        repo_rows.push(repo_row.clone());
         let credentials = github_credentials::resolve_for_repo(
             &deployment.db().pool,
             deployment.git(),
@@ -478,29 +484,50 @@ async fn run_create_and_start_workspace(
     )
     .await;
     if deployment.cluster_config().enabled && placement_intent != PlacementIntent::Coordinator {
-        let workers = WorkerNode::fetch_all(&deployment.db().pool).await?;
+        let pool = &deployment.db().pool;
+        let demand = PlacementDemand::from_repos(&repo_rows);
         let executor_profile = executor_config.profile_id().to_string();
         let requested_worker_node_id = placement_intent.requested_worker_node_id();
-        let selected = deployment
+        // Count, select and reserve under one lock so a workspace created at
+        // the same instant sees this reservation (VAS-1460).
+        let _placement_guard = PLACEMENT_LOCK.lock().await;
+        let workers = WorkerNode::fetch_all(pool).await?;
+        let now = Utc::now();
+        let heavy_load = if demand.is_heavy() {
+            WorkspacePlacement::heavy_counts_by_worker(
+                pool,
+                now - HEAVY_ACTIVITY_WINDOW,
+                Some(workspace.id),
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
+        // Leases are judged after the reads above, which may have waited.
+        let decision = deployment
             .worker_scheduler()
-            .select(
+            .place(
                 &workers,
                 &executor_profile,
                 requested_worker_node_id,
+                demand,
+                &heavy_load,
                 Utc::now(),
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        tracing::info!(
+            workspace_id = %workspace.id,
+            worker = %decision.worker.hostname,
+            reason = %decision.reason,
+            "placed workspace"
+        );
         let reserved = WorkspacePlacement::reserve(
-            &deployment.db().pool,
+            pool,
             workspace.id,
-            selected.id,
+            decision.worker.id,
             requested_worker_node_id,
-            None,
-            Some(if requested_worker_node_id.is_some() {
-                "manual worker selection"
-            } else {
-                "automatic scheduler selection"
-            }),
+            Some(&demand.to_constraints()),
+            Some(&decision.reason),
         )
         .await?;
         if !reserved {

@@ -117,8 +117,15 @@ prior refusal or prove which process caused it.
 Client-side recovery from such a refusal (typed 503, server suggestions,
 bounded backoff) is in [[refused-execution-recovery]].
 
+## Related
+
+- Memory-aware placement is covered in [[memory-aware-placement]]. Heavy
+  placement sets admission-refusing workers aside whenever an accepting
+  worker exists, instead of relying on the +1000 penalty alone.
+
 ## Contributed by
 
 - `vk/f268-harden-cluster-w`
 - `vk/bdd8-debug-vk-load`
 - `vk/bde2-graceful-degrada`
+- `vk/d9bd-vas-1460-memory`

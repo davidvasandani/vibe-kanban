@@ -123,7 +123,11 @@
       "confirmAction": "停止、迁移并重启",
       "updated": "服务器亲和性已更新",
       "updateFailed": "无法更新服务器亲和性",
-      "restartFailed": "亲和性已更改，但任务无法重新启动"
+      "restartFailed": "亲和性已更改，但任务无法重新启动",
+      "resourceClass": "资源类别",
+      "resourceClassHeavy": "重型 ({{peak}} GiB)",
+      "resourceClassNormal": "普通",
+      "placementReason": "放置原因"
     },
     "title": "工作区",
     "searchPlaceholder": "搜索...",

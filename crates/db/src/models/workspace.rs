@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use executors::actions::{ExecutorAction, ExecutorActionType};
 use serde::{Deserialize, Serialize};
@@ -122,6 +124,11 @@ pub struct CreateWorkspace {
     pub name: Option<String>,
 }
 
+/// An affinity claim that is not waiting on a source execution is abandoned
+/// once it has not been updated for this long. The affinity route expires
+/// such claims; heavy placement counts ignore them.
+pub const AFFINITY_CLAIM_ABANDONED_MINUTES: i64 = 10;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Type, TS)]
 #[sqlx(type_name = "workspace_placement_state", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
@@ -198,6 +205,94 @@ impl WorkspacePlacement {
         .await
     }
 
+    /// Heavy workspaces currently counted against each worker (VAS-1460).
+    ///
+    /// Claimed affinity migrations that the affinity route would expire as
+    /// abandoned ([`AFFINITY_CLAIM_ABANDONED_MINUTES`]) are not counted;
+    /// restart migrations awaiting recovery are counted until they commit.
+    ///
+    /// A workspace counts when it is not archived and its stored
+    /// `placement_constraints` say `heavy`, and either
+    /// - it is assigned to the worker in a live placement state and was placed
+    ///   since `since`, has a running (or indeterminate) execution, or had an
+    ///   execution start or finish since `since`; or
+    /// - a claimed affinity migration is moving it to the worker. That target
+    ///   is durable before the old execution is stopped, so a placement made
+    ///   meanwhile already sees the incoming workspace.
+    ///
+    /// A workspace mid-migration counts on both workers, which errs toward
+    /// headroom. `exclude` leaves out a workspace being re-placed so it does
+    /// not count against itself.
+    pub async fn heavy_counts_by_worker(
+        pool: &SqlitePool,
+        since: DateTime<Utc>,
+        exclude: Option<Uuid>,
+    ) -> Result<HashMap<Uuid, u32>, sqlx::Error> {
+        // Stored timestamps use SQLite's `datetime()` text while the bound
+        // value is RFC 3339; `julianday` compares both formats correctly.
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            r#"
+            SELECT worker_node_id, COUNT(DISTINCT workspace_id)
+            FROM (
+              SELECT w.id AS workspace_id, w.worker_node_id AS worker_node_id
+              FROM workspaces w
+              WHERE w.archived = FALSE
+                AND w.worker_node_id IS NOT NULL
+                AND w.placement_state IN ('reserved', 'provisioning', 'ready')
+                AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
+                AND (?2 IS NULL OR w.id != ?2)
+                AND (
+                  julianday(w.placed_at) >= julianday(?1)
+                  OR EXISTS (
+                    SELECT 1
+                    FROM sessions s
+                    JOIN execution_processes ep ON ep.session_id = s.id
+                    WHERE s.workspace_id = w.id
+                      AND (
+                        ep.status IN ('running', 'indeterminate')
+                        OR julianday(ep.started_at) >= julianday(?1)
+                        OR julianday(ep.completed_at) >= julianday(?1)
+                      )
+                  )
+                )
+              UNION
+              SELECT w.id, op.selected_worker_node_id
+              FROM workspace_affinity_operations op
+              JOIN workspaces w ON w.id = op.workspace_id
+              WHERE op.status = 'claimed'
+                AND op.selected_worker_node_id IS NOT NULL
+                -- A restart migration with a source execution never expires:
+                -- it waits for recovery to commit its target, so it reserves
+                -- that target until then. Any other claim the affinity route
+                -- would expire as abandoned (same rule as its
+                -- `expire_abandoned_operations`) reserves nothing.
+                AND (
+                  (op.restart_running = 1 AND op.source_execution_id IS NOT NULL)
+                  OR op.updated_at > datetime('now', ?3 || ' minutes')
+                )
+                AND w.archived = FALSE
+                AND json_extract(
+                      COALESCE(w.placement_constraints, op.placement_constraints),
+                      '$.resource_class'
+                    ) = 'heavy'
+                AND (?2 IS NULL OR w.id != ?2)
+            )
+            GROUP BY worker_node_id
+            "#,
+        )
+        .bind(since)
+        .bind(exclude)
+        .bind(-AFFINITY_CLAIM_ABANDONED_MINUTES)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(worker_node_id, count)| {
+                (worker_node_id, u32::try_from(count).unwrap_or(u32::MAX))
+            })
+            .collect())
+    }
+
     pub async fn reserve(
         pool: &SqlitePool,
         workspace_id: Uuid,
@@ -240,6 +335,10 @@ impl WorkspacePlacement {
         worker_node_id: Uuid,
         requested_worker_node_id: Option<Uuid>,
         reason: &str,
+        // Demand this move was scheduled with. Recorded only when the
+        // workspace has none yet (placed before VAS-1460), and only together
+        // with a successful reassignment.
+        constraints_if_missing: Option<&serde_json::Value>,
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             r#"
@@ -249,6 +348,7 @@ impl WorkspacePlacement {
                 placed_at = datetime('now', 'subsec'),
                 placement_reason = ?,
                 requested_worker_node_id = ?,
+                placement_constraints = COALESCE(placement_constraints, ?),
                 updated_at = datetime('now', 'subsec')
             WHERE id = ?
               AND placement_state != 'local'
@@ -258,6 +358,7 @@ impl WorkspacePlacement {
         .bind(worker_node_id)
         .bind(reason)
         .bind(requested_worker_node_id)
+        .bind(constraints_if_missing.map(Json))
         .bind(workspace_id)
         .bind(expected_worker_node_id)
         .execute(pool)
@@ -2079,6 +2180,312 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heavy_counts_cover_the_activity_window_archive_and_exclusion() {
+        use crate::models::session::{CreateSession, Session};
+
+        let pool = test_pool().await;
+        let now = Utc::now();
+        let worker_id = Uuid::new_v4();
+        WorkerNode::upsert_heartbeat(
+            &pool,
+            &UpsertWorkerNode {
+                id: worker_id,
+                hostname: "think5".into(),
+                worker_version: "1".into(),
+                vibe_version: "1".into(),
+                capabilities: serde_json::json!({}),
+                resource_snapshot: serde_json::json!({}),
+                labels: serde_json::json!({}),
+                mount_status: WorkerMountStatus::Healthy,
+                mount_message: None,
+                heartbeat_at: now,
+                lease_expires_at: now + chrono::Duration::seconds(30),
+            },
+        )
+        .await
+        .unwrap();
+        let heavy = serde_json::json!({"resource_class": "heavy"});
+        let normal = serde_json::json!({"resource_class": "normal"});
+
+        let place = |constraints: serde_json::Value| {
+            let pool = pool.clone();
+            async move {
+                let workspace = Workspace::create(
+                    &pool,
+                    &CreateWorkspace {
+                        branch: format!("vk/heavy-{}", Uuid::new_v4()),
+                        name: None,
+                    },
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    WorkspacePlacement::reserve(
+                        &pool,
+                        workspace.id,
+                        worker_id,
+                        None,
+                        Some(&constraints),
+                        Some("automatic"),
+                    )
+                    .await
+                    .unwrap()
+                );
+                workspace.id
+            }
+        };
+        let age = |id: Uuid, hours: i64| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE workspaces SET placed_at = datetime('now', ?) WHERE id = ?")
+                    .bind(format!("-{hours} hours"))
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let since = now - chrono::Duration::hours(2);
+        let count = || {
+            let pool = pool.clone();
+            async move {
+                WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                    .await
+                    .unwrap()
+                    .get(&worker_id)
+                    .copied()
+                    .unwrap_or(0)
+            }
+        };
+
+        // Recently placed heavy workspace counts; a normal one never does.
+        let fresh = place(heavy.clone()).await;
+        place(normal).await;
+        assert_eq!(count().await, 1);
+
+        // Placed long ago with no activity: no longer counts.
+        let stale = place(heavy.clone()).await;
+        age(stale, 5).await;
+        assert_eq!(count().await, 1);
+
+        // An old placement with a running execution counts again.
+        let session_id = Uuid::new_v4();
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: None,
+                name: None,
+            },
+            session_id,
+            stale,
+        )
+        .await
+        .unwrap();
+        let execution_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO execution_processes (id, session_id, run_reason, status, started_at)
+             VALUES (?, ?, 'codingagent', 'running', datetime('now', '-4 hours'))",
+        )
+        .bind(execution_id)
+        .bind(session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count().await, 2);
+
+        // Exclusion leaves out the workspace being re-placed.
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, Some(fresh))
+                .await
+                .unwrap()
+                .get(&worker_id)
+                .copied(),
+            Some(1)
+        );
+
+        // A claimed affinity migration counts on its target worker too.
+        let target_id = Uuid::new_v4();
+        WorkerNode::upsert_heartbeat(
+            &pool,
+            &UpsertWorkerNode {
+                id: target_id,
+                hostname: "think1".into(),
+                worker_version: "1".into(),
+                vibe_version: "1".into(),
+                capabilities: serde_json::json!({}),
+                resource_snapshot: serde_json::json!({}),
+                labels: serde_json::json!({}),
+                mount_status: WorkerMountStatus::Healthy,
+                mount_message: None,
+                heartbeat_at: now,
+                lease_expires_at: now + chrono::Duration::seconds(30),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_affinity_operations
+               (operation_id, workspace_id, restart_running, selected_worker_node_id)
+             VALUES (?, ?, 0, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fresh)
+        .bind(target_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let counts = WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+            .await
+            .unwrap();
+        assert_eq!(counts.get(&target_id), Some(&1));
+        assert_eq!(counts.get(&worker_id), Some(&2));
+
+        // A legacy workspace (no stored demand) moving under a claim that
+        // carries heavy demand counts on its target too.
+        let legacy_moving = place(serde_json::Value::Null).await;
+        sqlx::query("UPDATE workspaces SET placement_constraints = NULL WHERE id = ?")
+            .bind(legacy_moving)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_affinity_operations
+               (operation_id, workspace_id, restart_running, selected_worker_node_id,
+                placement_constraints)
+             VALUES (?, ?, 0, ?, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(legacy_moving)
+        .bind(target_id)
+        .bind(sqlx::types::Json(&heavy))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let counts = WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+            .await
+            .unwrap();
+        assert_eq!(counts.get(&target_id), Some(&2));
+        assert_eq!(counts.get(&worker_id), Some(&2), "stored demand is absent");
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(legacy_moving)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // An abandoned claim (no source execution, idle past the expiry
+        // threshold) reserves nothing.
+        sqlx::query(
+            "UPDATE workspace_affinity_operations
+             SET updated_at = datetime('now', '-11 minutes')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                .await
+                .unwrap()
+                .get(&target_id),
+            None
+        );
+
+        // A restart migration awaiting recovery keeps reserving its target
+        // however long recovery takes.
+        sqlx::query(
+            "UPDATE workspace_affinity_operations
+             SET restart_running = 1, source_execution_id = NULL,
+                 updated_at = datetime('now', '-5 hours')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                .await
+                .unwrap()
+                .get(&target_id),
+            None,
+            "a restart claim without a source execution can be expired"
+        );
+        sqlx::query("UPDATE workspace_affinity_operations SET source_execution_id = ?")
+            .bind(execution_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                .await
+                .unwrap()
+                .get(&target_id),
+            Some(&1),
+            "a restart claim awaiting recovery reserves its target"
+        );
+
+        // Legacy placements get their scheduled demand recorded on a
+        // successful move, and never overwrite stored demand.
+        let legacy = place(serde_json::Value::Null).await;
+        sqlx::query("UPDATE workspaces SET placement_constraints = NULL WHERE id = ?")
+            .bind(legacy)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            WorkspacePlacement::reassign(
+                &pool,
+                legacy,
+                Some(worker_id),
+                worker_id,
+                None,
+                "automatic worker affinity update",
+                Some(&heavy),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            WorkspacePlacement::reassign(
+                &pool,
+                legacy,
+                Some(worker_id),
+                worker_id,
+                None,
+                "automatic worker affinity update",
+                Some(&serde_json::json!({"resource_class": "normal"})),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            WorkspacePlacement::find(&pool, legacy)
+                .await
+                .unwrap()
+                .unwrap()
+                .placement_constraints
+                .map(|value| value.0),
+            Some(heavy.clone())
+        );
+        assert_eq!(count().await, 3);
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(legacy)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workspace_affinity_operations SET status = 'completed'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Archived workspaces never count.
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(fresh)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 1);
+    }
+
+    #[tokio::test]
     async fn placement_is_sticky_and_transitions_forward() {
         let pool = test_pool().await;
         let workspace = Workspace::create(
@@ -2187,6 +2594,7 @@ mod tests {
                 replacement_id,
                 Some(replacement_id),
                 "manual worker affinity update",
+                None,
             )
             .await
             .unwrap()
@@ -2199,6 +2607,7 @@ mod tests {
                 worker_id,
                 Some(worker_id),
                 "stale update",
+                None,
             )
             .await
             .unwrap()

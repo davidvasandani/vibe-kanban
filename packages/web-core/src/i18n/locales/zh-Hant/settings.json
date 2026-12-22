@@ -729,6 +729,18 @@
         "unsavedChanges": "您有未儲存的變更",
         "discard": "放棄",
         "confirmSwitch": "您有未儲存的變更。確定要切換儲存庫嗎？您的變更將會遺失。"
+      },
+      "resourceClass": {
+        "label": "工作區資源類別",
+        "helper": "在 worker 叢集中的放置方式。重型儲存庫（例如大型 Rust 建置）只會放置在有足夠記憶體再容納一個重型工作區的 worker 上；若都沒有空間，工作區仍會在餘量最大的 worker 上啟動。",
+        "normal": "一般",
+        "heavy": "重型",
+        "peak": {
+          "label": "預計峰值記憶體 (GiB)",
+          "helper": "此儲存庫的一個工作區所需的峰值記憶體。留空則使用預設值 10 GiB。",
+          "invalid": "預計峰值記憶體必須是正數 GiB。"
+        },
+        "unsupported": "此伺服器未儲存資源類別。它可能執行的是舊版 Vibe Kanban；請更新後重試。"
       }
     },
     "relay": {

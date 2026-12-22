@@ -212,7 +212,11 @@
       "confirmAction": "Stop, migrate, and restart",
       "updated": "Server affinity updated",
       "updateFailed": "Failed to update server affinity",
-      "restartFailed": "Affinity changed, but the task could not be restarted"
+      "restartFailed": "Affinity changed, but the task could not be restarted",
+      "resourceClass": "Resource class",
+      "resourceClassHeavy": "Heavy ({{peak}} GiB)",
+      "resourceClassNormal": "Normal",
+      "placementReason": "Placement reason"
     },
     "activeCount_one": "{{count}} active workspace",
     "activeCount_other": "{{count}} active workspaces",

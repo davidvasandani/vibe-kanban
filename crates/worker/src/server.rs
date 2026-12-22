@@ -148,7 +148,11 @@ impl CoordinatorClient {
                 supervisor.active_execution_count().await,
                 supervisor.pressure_status(),
             ),
-            labels: BTreeMap::new(),
+            // `vars()` panics on a non-Unicode entry anywhere in the
+            // environment; such entries cannot be labels, so skip them.
+            labels: worker_labels(std::env::vars_os().filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            })),
             mount,
         };
         let response: LeaseResponse = self.post(REGISTER_PATH, &registration).await?;
@@ -326,31 +330,59 @@ fn resolve_hostname(env: Option<String>, kernel: Option<String>, etc: Option<Str
 
 fn resource_snapshot(active_execution_count: u32, pressure: PressureStatus) -> ResourceSnapshot {
     let load_1m = load_average_1m().unwrap_or(0.0);
-    let available_memory_bytes = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|value| {
-            value.lines().find_map(|line| {
-                let kib = line
-                    .strip_prefix("MemAvailable:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()?;
-                kib.checked_mul(1024)
-            })
-        })
-        .unwrap_or(0);
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    let meminfo_bytes = |field: &str| {
+        meminfo
+            .as_deref()
+            .and_then(|text| meminfo_field_bytes(text, field))
+    };
+    let available_memory_bytes = meminfo_bytes("MemAvailable:").unwrap_or(0);
+    // Unknown stays `None`: the scheduler must not read an unreadable total
+    // as a zero-memory node.
+    let total_memory_bytes = meminfo_bytes("MemTotal:");
     ResourceSnapshot {
         cpu_count: std::thread::available_parallelism()
             .map(|count| count.get().try_into().unwrap_or(u32::MAX))
             .unwrap_or(1),
         load_1m,
         available_memory_bytes,
+        total_memory_bytes,
         active_execution_count,
         memory_pressure_full_avg60: pressure.memory_full_avg60,
         io_pressure_full_avg60: pressure.io_full_avg60,
         admission_refusing: pressure.admission_refusing,
     }
+}
+
+/// A `/proc/meminfo` field (reported in kB) in bytes.
+fn meminfo_field_bytes(meminfo: &str, field: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        line.strip_prefix(field)?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    })
+}
+
+/// Prefix of the environment variables a worker forwards as labels.
+pub const WORKER_LABEL_ENV_PREFIX: &str = "VK_WORKER_LABEL_";
+
+/// Worker labels from `VK_WORKER_LABEL_<KEY>=<value>`, keyed by the
+/// lowercased `<KEY>`. Homelab sets e.g. `VK_WORKER_LABEL_COMPUTE`; before
+/// VAS-1460 the worker registered with no labels at all, so these never
+/// reached `/api/worker-nodes`. Empty keys and values are skipped.
+pub fn worker_labels(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(name, value)| {
+            let key = name
+                .strip_prefix(WORKER_LABEL_ENV_PREFIX)?
+                .to_ascii_lowercase();
+            let value = value.trim();
+            (!key.is_empty() && !value.is_empty()).then(|| (key, value.to_owned()))
+        })
+        .collect()
 }
 
 /// One-minute load average. The scheduler places work on the lowest reported
@@ -381,6 +413,45 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn worker_labels_come_from_prefixed_env_with_lowercased_keys() {
+        let vars = [
+            ("VK_WORKER_LABEL_COMPUTE", "think-cluster"),
+            ("VK_WORKER_LABEL_Memory_Class", " large "),
+            ("VK_WORKER_LABEL_EMPTY", "  "),
+            ("VK_WORKER_LABEL_", "no-key"),
+            ("VK_WORKER_NODE_ID", "not-a-label"),
+            ("PATH", "/bin"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+
+        assert_eq!(
+            worker_labels(vars),
+            BTreeMap::from([
+                ("compute".to_owned(), "think-cluster".to_owned()),
+                ("memory_class".to_owned(), "large".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn meminfo_fields_are_read_in_bytes_and_missing_is_none() {
+        let meminfo = "MemTotal:       16303428 kB\nMemFree:          812340 kB\nMemAvailable:    9123456 kB\n";
+        assert_eq!(
+            meminfo_field_bytes(meminfo, "MemTotal:"),
+            Some(16_303_428 * 1024)
+        );
+        assert_eq!(
+            meminfo_field_bytes(meminfo, "MemAvailable:"),
+            Some(9_123_456 * 1024)
+        );
+        assert_eq!(meminfo_field_bytes(meminfo, "SwapTotal:"), None);
+        assert_eq!(
+            meminfo_field_bytes("MemTotal: garbage kB", "MemTotal:"),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn loads_base64_seed_without_exposing_it() {

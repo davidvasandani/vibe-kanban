@@ -22,6 +22,8 @@ import { useExecutionProcessesContext } from '@/shared/hooks/useExecutionProcess
 import {
   AUTOMATIC_PLACEMENT,
   COORDINATOR_PLACEMENT,
+  describePlacementConstraints,
+  formatGib,
   serializeWorkspacePlacement,
 } from '@/shared/lib/workspacePlacement';
 
@@ -83,6 +85,17 @@ export function ServerAffinitySectionContainer({
       : t('workspaces.serverAffinity.unassigned'));
   const isLocal =
     !placement || placement.placement_state === WorkspacePlacementState.local;
+  // Why the workspace is where it is: the demand the scheduler saw and its
+  // own account of the choice, shown verbatim (VAS-1460).
+  const demand = describePlacementConstraints(placement?.placement_constraints);
+  const resourceClassLabel = !demand
+    ? null
+    : demand.resourceClass === 'heavy'
+      ? t('workspaces.serverAffinity.resourceClassHeavy', {
+          peak: formatGib(demand.peakGib ?? 10),
+        })
+      : t('workspaces.serverAffinity.resourceClassNormal');
+  const placementReason = isLocal ? null : placement?.placement_reason;
 
   const mutation = useMutation({
     mutationFn: ({
@@ -204,6 +217,26 @@ export function ServerAffinitySectionContainer({
           {currentLabel}
         </span>
       </div>
+      {resourceClassLabel && (
+        <div className="contents">
+          <span className="text-low">
+            {t('workspaces.serverAffinity.resourceClass')}
+          </span>
+          <span className="min-w-0 truncate text-normal">
+            {resourceClassLabel}
+          </span>
+        </div>
+      )}
+      {placementReason && (
+        <div className="contents">
+          <span className="self-start text-low">
+            {t('workspaces.serverAffinity.placementReason')}
+          </span>
+          <span className="min-w-0 whitespace-pre-wrap break-words text-normal">
+            {placementReason}
+          </span>
+        </div>
+      )}
       {isLocal ? (
         <p className="col-span-2 text-low">
           {t('workspaces.serverAffinity.localDescription')}

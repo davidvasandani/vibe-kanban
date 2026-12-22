@@ -729,6 +729,18 @@
         "unsavedChanges": "Vous avez des modifications non enregistrées",
         "discard": "Abandonner",
         "confirmSwitch": "Vous avez des modifications non enregistrées. Êtes-vous sûr de vouloir changer de dépôt ? Vos modifications seront perdues."
+      },
+      "resourceClass": {
+        "label": "Classe de ressources de l'espace de travail",
+        "helper": "Placement dans un cluster de workers. Les dépôts lourds (grosses compilations Rust, par exemple) ne sont placés que sur des workers ayant assez de mémoire pour un autre espace lourd ; si aucun n'a de place, l'espace démarre quand même sur le worker ayant le plus de marge.",
+        "normal": "Normal",
+        "heavy": "Lourd",
+        "peak": {
+          "label": "Mémoire maximale attendue (Gio)",
+          "helper": "Mémoire maximale nécessaire à un espace de travail de ce dépôt. Laisser vide pour la valeur par défaut de 10 Gio.",
+          "invalid": "La mémoire maximale attendue doit être un nombre positif de Gio."
+        },
+        "unsupported": "Ce serveur n'a pas enregistré la classe de ressources. Il exécute peut-être une ancienne version de Vibe Kanban ; mettez-le à jour et réessayez."
       }
     },
     "relay": {

@@ -11,7 +11,13 @@ import { useAllOrganizationProjects } from '@/shared/hooks/useAllOrganizationPro
 import { getProjectRepoDefaults } from '@/shared/hooks/useProjectRepoDefaults';
 import { ApiError } from '@/shared/lib/api';
 import { defineModal } from '@/shared/lib/modals';
+import { RepoResourceClass } from 'shared/types';
 import type { Repo, UpdateRepo } from 'shared/types';
+import {
+  parseGibInput,
+  peakBytesToGibInput,
+  resourceSettingsSaved,
+} from '@/shared/lib/workspacePlacement';
 import { SearchableDropdownContainer } from '@/shared/components/ui-new/containers/SearchableDropdownContainer';
 import { FolderPickerDialog } from '@/shared/dialogs/shared/FolderPickerDialog';
 import { Button } from '@vibe/ui/components/Button';
@@ -37,6 +43,7 @@ import {
   SettingsInput,
   SettingsTextarea,
   SettingsCheckbox,
+  SettingsSelect,
   SettingsSaveBar,
 } from './SettingsComponents';
 import { useSettingsMachineClient } from './SettingsHostContext';
@@ -53,6 +60,9 @@ interface RepoScriptsFormState {
   copy_files: string;
   local_pipeline_artifacts: boolean;
   dev_server_script: string;
+  resource_class: RepoResourceClass;
+  /** Expected heavy peak as typed, in GiB; empty means the default. */
+  expected_peak_memory_gib: string;
 }
 
 function repoToFormState(repo: Repo): RepoScriptsFormState {
@@ -67,6 +77,12 @@ function repoToFormState(repo: Repo): RepoScriptsFormState {
     copy_files: repo.copy_files ?? '',
     local_pipeline_artifacts: repo.local_pipeline_artifacts,
     dev_server_script: repo.dev_server_script ?? '',
+    // An older backend omits the resource fields; treat them as defaults.
+    resource_class:
+      (repo as Partial<Repo>).resource_class ?? RepoResourceClass.normal,
+    expected_peak_memory_gib: peakBytesToGibInput(
+      (repo as Partial<Repo>).expected_peak_memory_bytes ?? null
+    ),
   };
 }
 
@@ -335,6 +351,10 @@ export function ReposSettingsSection({
 
     if (hasUnsavedChanges) return;
 
+    // Refresh the saved baseline with the draft: edit detection compares
+    // against it, so a stale baseline after a refetch (e.g. a class changed
+    // through MCP) would make a real edit look unchanged.
+    setSelectedRepo(nextRepo);
     setDraft(repoToFormState(nextRepo));
   }, [repos, selectedRepoId, hasUnsavedChanges]);
 
@@ -346,17 +366,62 @@ export function ReposSettingsSection({
     setSuccess(false);
 
     try {
+      // Send resource fields only when edited here: the peak field shows a
+      // rounded GiB value (re-sending it would rewrite the stored bytes), and
+      // an unrelated save must not revert values saved elsewhere.
+      const baseline = repoToFormState(selectedRepo);
+      const classEdited = draft.resource_class !== baseline.resource_class;
+      // The peak field is only shown (and only meaningful) for heavy repos;
+      // a stale draft value behind a hidden field must not block saving.
+      const peakEdited =
+        draft.resource_class === RepoResourceClass.heavy &&
+        draft.expected_peak_memory_gib !== baseline.expected_peak_memory_gib;
+      const peak = peakEdited
+        ? parseGibInput(draft.expected_peak_memory_gib)
+        : ({ ok: true, bytes: null } as const);
+      if (!peak.ok) {
+        setError(t('settings.repos.resourceClass.peak.invalid'));
+        return;
+      }
+      // Only fields edited in this form are sent, so a save cannot revert a
+      // value another client (MCP, REST, another tab) changed meanwhile.
+      const edited = <K extends keyof RepoScriptsFormState>(key: K) =>
+        draft[key] !== baseline[key];
       const updateData: UpdateRepo = {
-        display_name: draft.display_name.trim() || null,
-        default_working_dir: draft.default_working_dir.trim() || null,
-        default_target_branch: draft.default_target_branch.trim() || null,
-        setup_script: draft.setup_script.trim() || null,
-        cleanup_script: draft.cleanup_script.trim() || null,
-        archive_script: draft.archive_script.trim() || null,
-        copy_files: draft.copy_files.trim() || null,
-        local_pipeline_artifacts: draft.local_pipeline_artifacts,
-        parallel_setup_script: draft.parallel_setup_script,
-        dev_server_script: draft.dev_server_script.trim() || null,
+        ...(edited('display_name')
+          ? { display_name: draft.display_name.trim() || null }
+          : {}),
+        ...(edited('default_working_dir')
+          ? { default_working_dir: draft.default_working_dir.trim() || null }
+          : {}),
+        ...(edited('default_target_branch')
+          ? {
+              default_target_branch: draft.default_target_branch.trim() || null,
+            }
+          : {}),
+        ...(edited('setup_script')
+          ? { setup_script: draft.setup_script.trim() || null }
+          : {}),
+        ...(edited('cleanup_script')
+          ? { cleanup_script: draft.cleanup_script.trim() || null }
+          : {}),
+        ...(edited('archive_script')
+          ? { archive_script: draft.archive_script.trim() || null }
+          : {}),
+        ...(edited('copy_files')
+          ? { copy_files: draft.copy_files.trim() || null }
+          : {}),
+        ...(edited('local_pipeline_artifacts')
+          ? { local_pipeline_artifacts: draft.local_pipeline_artifacts }
+          : {}),
+        ...(edited('parallel_setup_script')
+          ? { parallel_setup_script: draft.parallel_setup_script }
+          : {}),
+        ...(edited('dev_server_script')
+          ? { dev_server_script: draft.dev_server_script.trim() || null }
+          : {}),
+        ...(classEdited ? { resource_class: draft.resource_class } : {}),
+        ...(peakEdited ? { expected_peak_memory_bytes: peak.bytes } : {}),
       };
 
       if (!machineClient) {
@@ -367,6 +432,12 @@ export function ReposSettingsSection({
         selectedRepo.id,
         updateData
       );
+      // A backend that predates resource classes ignores these fields and
+      // answers without them; do not report that as saved.
+      if (!resourceSettingsSaved(updateData, updatedRepo as Partial<Repo>)) {
+        setError(t('settings.repos.resourceClass.unsupported'));
+        return;
+      }
       setSelectedRepo(updatedRepo);
       setDraft(repoToFormState(updatedRepo));
       queryClient.setQueryData(reposQueryKey, (old: Repo[] | undefined) =>
@@ -718,6 +789,42 @@ export function ReposSettingsSection({
                 updateDraft({ local_pipeline_artifacts: checked })
               }
             />
+
+            <SettingsField
+              label={t('settings.repos.resourceClass.label')}
+              description={t('settings.repos.resourceClass.helper')}
+            >
+              <SettingsSelect
+                value={draft.resource_class}
+                options={[
+                  {
+                    value: RepoResourceClass.normal,
+                    label: t('settings.repos.resourceClass.normal'),
+                  },
+                  {
+                    value: RepoResourceClass.heavy,
+                    label: t('settings.repos.resourceClass.heavy'),
+                  },
+                ]}
+                onChange={(value) => updateDraft({ resource_class: value })}
+              />
+            </SettingsField>
+
+            {draft.resource_class === RepoResourceClass.heavy && (
+              <SettingsField
+                label={t('settings.repos.resourceClass.peak.label')}
+                description={t('settings.repos.resourceClass.peak.helper')}
+              >
+                <SettingsInput
+                  value={draft.expected_peak_memory_gib}
+                  onChange={(value) =>
+                    updateDraft({ expected_peak_memory_gib: value })
+                  }
+                  placeholder="10"
+                  error={!parseGibInput(draft.expected_peak_memory_gib).ok}
+                />
+              </SettingsField>
+            )}
           </SettingsCard>
 
           <SettingsSaveBar

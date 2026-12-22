@@ -1001,6 +1001,54 @@ through the driver's transaction API, so its depth tracking stays truthful.
 Regression tests reproduce the poisoned-connection state and fail without
 the guard.
 
+### LXIII. Placement ranks by declared demand, never refuses on soft signals, and explains itself
+Automatic worker placement happens before a workspace has used any resources,
+so live load alone cannot predict what it will need. Expected demand is
+*declared*, for example as a per-repository resource class. It is persisted
+on the placement it influenced (`placement_constraints`), so later readers see
+the same input the scheduler saw.
+
+1. **Hard rules, soft rules, and manual choice.**
+   - Hard eligibility (online, healthy mount, live lease, executor support)
+     is the only reason placement can fail.
+   - Memory headroom, pressure, and admission refusal are soft. They rank
+     workers or decide which ones "fit". When no eligible worker fits,
+     placement still succeeds on the best fallback and records why.
+   - A manual worker choice overrides every soft rule.
+2. **Unknown is not zero.** An older worker that does not report a resource
+   field is treated as unknown. That skips the check which depends on the
+   field. It does not make the worker look empty or full.
+3. **Concurrent placements.** Two placements on the coordinator must see
+   each other's reservations. Count the reservations and select a worker
+   under one process-wide lock, and hold it only across that DB work, never
+   across dispatch.
+4. **Every automatic placement records a reason.** The reason must be
+   readable by a human: which worker won, and on which resource argument.
+   The workspace's placement view shows it.
+
+Inputs come from the worker heartbeat, which is the evidence channel. They
+never come from the observability metrics stream (XIX).
+
+## Review: vk/d9bd-vas-1460-memory
+
+Applied `/speckit.constitution` and added LXIII. Memory-aware placement is also
+governed by these principles:
+
+- **II:** the scheduler unit tests in the issue's acceptance list are the
+  contract.
+- **III/VI:**
+  - extend `WorkerScheduler`, `placement_constraints`, and the repo
+    settings rather than adding a parallel scheduler;
+  - worker labels reuse the existing registration field.
+- **XVIII/XXII:** placement stays sticky, and only new or automatic
+  re-placements are affected.
+- **XIX:** the scheduler reads the heartbeat `resource_snapshot`, never
+  node-metrics.
+- **XXI:** placement reasons name the worker and the resource that decided
+  the choice.
+- **LXII:** only plain reads plus the existing compare-and-set reserve, with
+  no hand-rolled transactions.
+
 ## Review: vk/3ffa-upgrade-codex-mo
 
 Applied `/speckit.constitution`: principles II (exact catalog regression

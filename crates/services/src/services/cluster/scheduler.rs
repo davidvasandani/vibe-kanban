@@ -1,9 +1,14 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use db::models::worker_node::{WorkerMountStatus, WorkerNode, WorkerNodeStatus};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::{ClusterConfig, SchedulingWeights};
+use super::{
+    ClusterConfig, SchedulingWeights,
+    demand::{GIB, HEAVY_MEMORY_BUDGET_FRACTION, PlacementDemand, format_gib},
+};
 
 /// Added to the score of a worker that reports `admission_refusing`.
 const ADMISSION_REFUSING_PENALTY: f64 = 1_000.0;
@@ -29,6 +34,54 @@ pub enum SchedulingError {
     },
 }
 
+pub const MANUAL_SELECTION_REASON: &str = "manual worker selection";
+pub const AUTOMATIC_SELECTION_REASON: &str = "automatic scheduler selection";
+
+/// The worker chosen for a workspace and a human-readable account of why,
+/// persisted as `placement_reason` so a surprising placement explains itself.
+#[derive(Debug, Clone)]
+pub struct PlacementDecision<'a> {
+    pub worker: &'a WorkerNode,
+    pub reason: String,
+}
+
+/// How a heavy workspace would sit on one worker.
+#[derive(Debug, Clone, Copy)]
+struct HeavyFit {
+    /// Heavy workspaces already counted against the worker.
+    existing: u32,
+    total_memory_bytes: Option<f64>,
+    /// `(existing + 1) × peak` fits in the heavy budget. Always true when the
+    /// worker's total memory is unknown: unknown is not zero (an older worker
+    /// that does not report it skips the admission check).
+    fits: bool,
+    /// Projected memory headroom after placing this workspace, in bytes.
+    /// Negative when over-committed. Zero (neutral) when nothing is known.
+    headroom_bytes: f64,
+    /// Whether any memory reading backs `headroom_bytes`.
+    headroom_measured: bool,
+}
+
+impl HeavyFit {
+    /// The memory evidence behind a decision, for its placement reason.
+    /// Unknown readings are said to be unknown, never shown as numbers.
+    fn describe(&self) -> String {
+        let headroom = if self.headroom_measured {
+            format!(
+                "{} GiB headroom after placement",
+                format_gib(self.headroom_bytes)
+            )
+        } else {
+            "no memory reading".to_owned()
+        };
+        let budget = match self.total_memory_bytes {
+            Some(total) => format!("{} GiB total", format_gib(total)),
+            None => "total memory unknown, budget check skipped".to_owned(),
+        };
+        format!("{headroom}, {budget}, {} heavy already", self.existing)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerScheduler {
     weights: SchedulingWeights,
@@ -45,6 +98,9 @@ impl WorkerScheduler {
         Self { weights }
     }
 
+    /// Select a worker for normal demand. Kept for callers that have no
+    /// declared demand; identical to [`Self::place`] with
+    /// [`PlacementDemand::Normal`].
     pub fn select<'a>(
         &self,
         workers: &'a [WorkerNode],
@@ -52,6 +108,33 @@ impl WorkerScheduler {
         requested_worker_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<&'a WorkerNode, SchedulingError> {
+        self.place(
+            workers,
+            executor_profile,
+            requested_worker_id,
+            PlacementDemand::Normal,
+            &HashMap::new(),
+            now,
+        )
+        .map(|decision| decision.worker)
+    }
+
+    /// Place a workspace with the given declared demand.
+    ///
+    /// `heavy_load` counts, per worker, the heavy workspaces already placed
+    /// there that are still active (see `HEAVY_ACTIVITY_WINDOW`). Placement
+    /// fails only on hard eligibility; memory rules rank and filter but never
+    /// refuse, because placement is sticky and a constrained node beats a
+    /// failed workspace (constitution LXIII).
+    pub fn place<'a>(
+        &self,
+        workers: &'a [WorkerNode],
+        executor_profile: &str,
+        requested_worker_id: Option<Uuid>,
+        demand: PlacementDemand,
+        heavy_load: &HashMap<Uuid, u32>,
+        now: DateTime<Utc>,
+    ) -> Result<PlacementDecision<'a>, SchedulingError> {
         if let Some(worker_node_id) = requested_worker_id {
             let worker = workers
                 .iter()
@@ -59,7 +142,10 @@ impl WorkerScheduler {
                 .ok_or(SchedulingError::RequestedWorkerNotFound { worker_node_id })?;
 
             return match eligibility(worker, executor_profile, now) {
-                Ok(()) => Ok(worker),
+                Ok(()) => Ok(PlacementDecision {
+                    worker,
+                    reason: MANUAL_SELECTION_REASON.to_owned(),
+                }),
                 Err(reason) => Err(SchedulingError::RequestedWorkerIneligible {
                     worker_node_id,
                     reason,
@@ -67,17 +153,122 @@ impl WorkerScheduler {
             };
         }
 
-        workers
+        let eligible: Vec<&WorkerNode> = workers
             .iter()
             .filter(|worker| eligibility(worker, executor_profile, now).is_ok())
-            .min_by(|left, right| {
-                self.score(left)
-                    .total_cmp(&self.score(right))
+            .collect();
+        if eligible.is_empty() {
+            return Err(SchedulingError::NoEligibleWorkers {
+                executor_profile: executor_profile.to_owned(),
+            });
+        }
+
+        let PlacementDemand::Heavy { peak_bytes } = demand else {
+            let worker = eligible
+                .into_iter()
+                .min_by(|left, right| {
+                    self.score(left)
+                        .total_cmp(&self.score(right))
+                        .then_with(|| left.id.cmp(&right.id))
+                })
+                .expect("eligible is non-empty");
+            return Ok(PlacementDecision {
+                worker,
+                reason: AUTOMATIC_SELECTION_REASON.to_owned(),
+            });
+        };
+
+        let peak = peak_bytes as f64;
+        // A worker refusing admission would reject the first dispatch. Rank
+        // memory only among accepting workers when any exist, so a refusing
+        // node cannot win just because it is the only one with headroom; keep
+        // it as a last resort so placement still never fails.
+        let accepting: Vec<&WorkerNode> = eligible
+            .iter()
+            .copied()
+            .filter(|worker| !refusing_admission(worker))
+            .collect();
+        let skipped_refusing = !accepting.is_empty() && accepting.len() < eligible.len();
+        let pool = if accepting.is_empty() {
+            eligible.clone()
+        } else {
+            accepting
+        };
+        let candidates: Vec<(&WorkerNode, HeavyFit, f64)> = pool
+            .into_iter()
+            .map(|worker| {
+                let fit = heavy_fit(worker, peak, heavy_load);
+                (worker, fit, self.heavy_score(worker, &fit))
+            })
+            .collect();
+
+        if let Some((worker, fit, _)) = candidates.iter().filter(|(_, fit, _)| fit.fits).min_by(
+            |(left, _, left_score), (right, _, right_score)| {
+                left_score
+                    .total_cmp(right_score)
+                    .then_with(|| left.id.cmp(&right.id))
+            },
+        ) {
+            return Ok(PlacementDecision {
+                worker,
+                reason: format!(
+                    "heavy workspace (peak {} GiB): placed on {}, the best memory-weighted score among workers within the heavy memory budget ({})",
+                    format_gib(peak),
+                    worker.hostname,
+                    fit.describe(),
+                ),
+            });
+        }
+
+        // Nothing fits. Never refuse: take the most headroom (the least
+        // over-committed worker), then the largest known total memory. When
+        // refusing workers were set aside, say so: one of them may have had
+        // headroom.
+        let scope = if skipped_refusing {
+            let refusing_fit = eligible.iter().any(|worker| {
+                refusing_admission(worker) && heavy_fit(worker, peak, heavy_load).fits
+            });
+            if refusing_fit {
+                "no accepting worker had heavy headroom (workers refusing admission were skipped)"
+            } else {
+                "no accepting worker had heavy headroom"
+            }
+        } else {
+            "no worker had heavy headroom"
+        };
+        let (worker, fit, _) = candidates
+            .iter()
+            .min_by(|(left, left_fit, _), (right, right_fit, _)| {
+                right_fit
+                    .headroom_bytes
+                    .total_cmp(&left_fit.headroom_bytes)
+                    .then_with(|| {
+                        right_fit
+                            .total_memory_bytes
+                            .unwrap_or(0.0)
+                            .total_cmp(&left_fit.total_memory_bytes.unwrap_or(0.0))
+                    })
+                    .then_with(|| self.score(left).total_cmp(&self.score(right)))
                     .then_with(|| left.id.cmp(&right.id))
             })
-            .ok_or_else(|| SchedulingError::NoEligibleWorkers {
-                executor_profile: executor_profile.to_owned(),
-            })
+            .expect("candidates is non-empty");
+        Ok(PlacementDecision {
+            worker,
+            reason: format!(
+                "{scope}; placed on {}, the least over-committed ({}, peak {} GiB)",
+                worker.hostname,
+                fit.describe(),
+                format_gib(peak),
+            ),
+        })
+    }
+
+    /// The normal score, minus a reward for projected memory headroom, plus
+    /// memory pressure (percent of wall time stalled). The headroom term is
+    /// what lets a busier large-memory worker beat an idle small one.
+    fn heavy_score(&self, worker: &WorkerNode, fit: &HeavyFit) -> f64 {
+        let pressure = metric(worker, "memory_pressure_full_avg60").unwrap_or(0.0);
+        self.score(worker) - self.weights.memory * (fit.headroom_bytes / GIB as f64) + pressure
     }
 
     fn score(&self, worker: &WorkerNode) -> f64 {
@@ -88,12 +279,7 @@ impl WorkerScheduler {
         // the workspace's first dispatch; rank it after every other eligible
         // worker, but keep it eligible so placement never fails merely
         // because every node is busy.
-        let refusing = worker
-            .resource_snapshot
-            .get("admission_refusing")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        let penalty = if refusing {
+        let penalty = if refusing_admission(worker) {
             ADMISSION_REFUSING_PENALTY
         } else {
             0.0
@@ -107,6 +293,41 @@ impl WorkerScheduler {
             }
             _ => f64::INFINITY,
         }
+    }
+}
+
+fn refusing_admission(worker: &WorkerNode) -> bool {
+    worker
+        .resource_snapshot
+        .get("admission_refusing")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+fn heavy_fit(worker: &WorkerNode, peak: f64, heavy_load: &HashMap<Uuid, u32>) -> HeavyFit {
+    let existing = heavy_load.get(&worker.id).copied().unwrap_or(0);
+    // A reported zero is not a measurement; treat it as unknown.
+    let total = metric(worker, "total_memory_bytes").filter(|total| *total > 0.0);
+    let available = metric(worker, "available_memory_bytes").filter(|bytes| *bytes > 0.0);
+    let claimed = f64::from(existing + 1) * peak;
+    let budget_headroom = total.map(|total| total * HEAVY_MEMORY_BUDGET_FRACTION - claimed);
+    // Live available memory catches what the budget cannot see (normal
+    // workspaces, the worker itself), but not a heavy workspace reserved
+    // moments ago whose build has not started, so it only ever lowers the
+    // budget's estimate.
+    let available_headroom = available.map(|available| available - peak);
+    let headroom_bytes = match (budget_headroom, available_headroom) {
+        (Some(budget), Some(available)) => budget.min(available),
+        (Some(budget), None) => budget,
+        (None, Some(available)) => available,
+        (None, None) => 0.0,
+    };
+    HeavyFit {
+        existing,
+        total_memory_bytes: total,
+        fits: budget_headroom.is_none_or(|headroom| headroom >= 0.0),
+        headroom_bytes,
+        headroom_measured: budget_headroom.is_some() || available_headroom.is_some(),
     }
 }
 
@@ -282,6 +503,7 @@ mod tests {
     use sqlx::types::Json;
 
     use super::*;
+    use crate::services::cluster::demand::GIB;
 
     fn worker(id: u128, now: DateTime<Utc>) -> WorkerNode {
         WorkerNode {
@@ -431,6 +653,7 @@ mod tests {
         let load_scheduler = WorkerScheduler::with_weights(SchedulingWeights {
             load: 10.0,
             active_executions: 1.0,
+            ..SchedulingWeights::default()
         });
         assert_eq!(
             load_scheduler
@@ -443,6 +666,7 @@ mod tests {
         let execution_scheduler = WorkerScheduler::with_weights(SchedulingWeights {
             load: 1.0,
             active_executions: 10.0,
+            ..SchedulingWeights::default()
         });
         assert_eq!(
             execution_scheduler
@@ -586,6 +810,283 @@ mod tests {
                 .to_string()
                 .starts_with(&format!("Execution server {id} is not registered"))
         );
+    }
+
+    // ---- VAS-1460: memory-aware placement for heavy workspaces ----
+
+    const HEAVY: PlacementDemand = PlacementDemand::Heavy {
+        peak_bytes: 10 * GIB,
+    };
+
+    fn sized(id: u128, now: DateTime<Utc>, snapshot: Value) -> WorkerNode {
+        let mut node = worker(id, now);
+        node.resource_snapshot = Json(snapshot);
+        node
+    }
+
+    /// think1: 63 GiB, busier. think5: 15 GiB, idle. The issue's fleet.
+    fn fleet(now: DateTime<Utc>) -> [WorkerNode; 2] {
+        [
+            sized(
+                1,
+                now,
+                json!({
+                    "load_1m": 4.0,
+                    "active_execution_count": 3,
+                    "total_memory_bytes": 63 * GIB,
+                    "available_memory_bytes": 50 * GIB,
+                }),
+            ),
+            sized(
+                5,
+                now,
+                json!({
+                    "load_1m": 0.1,
+                    "active_execution_count": 0,
+                    "total_memory_bytes": 15 * GIB,
+                    "available_memory_bytes": 13 * GIB,
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn two_heavy_workspaces_in_a_row_never_share_a_small_worker() {
+        let now = Utc::now();
+        let workers = fleet(now);
+        let think1 = workers[0].id;
+        let think5 = workers[1].id;
+        let scheduler = WorkerScheduler::with_weights(SchedulingWeights::default());
+
+        // The idle 15 GiB node would win on load alone.
+        assert_eq!(
+            scheduler.select(&workers, "codex", None, now).unwrap().id,
+            think5
+        );
+
+        let first = scheduler
+            .place(&workers, "codex", None, HEAVY, &HashMap::new(), now)
+            .unwrap();
+        assert_eq!(first.worker.id, think1, "{}", first.reason);
+        assert!(
+            first
+                .reason
+                .starts_with("heavy workspace (peak 10.0 GiB): placed on think1,"),
+            "{}",
+            first.reason
+        );
+
+        let mut load = HashMap::from([(first.worker.id, 1)]);
+        let second = scheduler
+            .place(&workers, "codex", None, HEAVY, &load, now)
+            .unwrap();
+        assert_eq!(second.worker.id, think1, "{}", second.reason);
+
+        // Even if the first heavy workspace had landed on think5 (manual
+        // affinity, say), the next one must not join it there.
+        load = HashMap::from([(think5, 1)]);
+        let third = scheduler
+            .place(&workers, "codex", None, HEAVY, &load, now)
+            .unwrap();
+        assert_eq!(third.worker.id, think1, "{}", third.reason);
+    }
+
+    #[test]
+    fn normal_workspaces_still_balance_by_load_and_executions() {
+        let now = Utc::now();
+        let workers = fleet(now);
+        let scheduler = WorkerScheduler::with_weights(SchedulingWeights::default());
+        let heavy_everywhere = HashMap::from([(workers[0].id, 3), (workers[1].id, 3)]);
+
+        let decision = scheduler
+            .place(
+                &workers,
+                "codex",
+                None,
+                PlacementDemand::Normal,
+                &heavy_everywhere,
+                now,
+            )
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[1].id);
+        assert_eq!(decision.reason, AUTOMATIC_SELECTION_REASON);
+    }
+
+    #[test]
+    fn when_no_worker_fits_placement_succeeds_on_the_largest_with_a_reason() {
+        let now = Utc::now();
+        let workers = fleet(now);
+        let scheduler = WorkerScheduler::with_weights(SchedulingWeights::default());
+        // think1 already carries four heavy workspaces: 5 × 10 GiB > 44.1 GiB.
+        let load = HashMap::from([(workers[0].id, 4), (workers[1].id, 1)]);
+
+        let decision = scheduler
+            .place(&workers, "codex", None, HEAVY, &load, now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[0].id);
+        assert_eq!(
+            decision.reason,
+            "no worker had heavy headroom; placed on think1, the least over-committed \
+             (-5.9 GiB headroom after placement, 63.0 GiB total, 4 heavy already, peak 10.0 GiB)"
+        );
+
+        // A peak larger than any node's budget still places.
+        let huge = PlacementDemand::Heavy {
+            peak_bytes: 100 * GIB,
+        };
+        let decision = scheduler
+            .place(&workers, "codex", None, huge, &HashMap::new(), now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[0].id);
+        assert!(decision.reason.starts_with("no worker had heavy headroom"));
+    }
+
+    #[test]
+    fn unknown_total_memory_skips_the_admission_check_and_is_not_zero() {
+        let now = Utc::now();
+        // An older worker: no total_memory_bytes at all.
+        let old = sized(
+            3,
+            now,
+            json!({"load_1m": 0.2, "active_execution_count": 0, "available_memory_bytes": 12 * GIB}),
+        );
+        // A small node whose budget is already full.
+        let full = sized(
+            5,
+            now,
+            json!({"load_1m": 0.1, "active_execution_count": 0, "total_memory_bytes": 15 * GIB}),
+        );
+        let scheduler = WorkerScheduler::with_weights(SchedulingWeights::default());
+        let load = HashMap::from([(old.id, 2), (full.id, 1)]);
+
+        let pair = [old.clone(), full];
+        let decision = scheduler
+            .place(&pair, "codex", None, HEAVY, &load, now)
+            .unwrap();
+        assert_eq!(decision.worker.id, old.id, "{}", decision.reason);
+        assert!(decision.reason.starts_with("heavy workspace"));
+
+        // Alone, the older worker is placed as fitting, not as the fallback
+        // that a zero total would have produced.
+        let decision = scheduler
+            .place(
+                std::slice::from_ref(&old),
+                "codex",
+                None,
+                HEAVY,
+                &HashMap::new(),
+                now,
+            )
+            .unwrap();
+        assert!(
+            decision.reason.starts_with("heavy workspace"),
+            "{}",
+            decision.reason
+        );
+
+        assert!(
+            decision.reason.contains(
+                "2.0 GiB headroom after placement, total memory unknown, budget check skipped"
+            ),
+            "{}",
+            decision.reason
+        );
+
+        // A null total, as a stored older snapshot may read, is unknown too.
+        let null_total = sized(
+            4,
+            now,
+            json!({"load_1m": 0.2, "active_execution_count": 0, "total_memory_bytes": null}),
+        );
+        let single = [null_total];
+        let decision = scheduler
+            .place(&single, "codex", None, HEAVY, &HashMap::new(), now)
+            .unwrap();
+        assert!(
+            decision.reason.starts_with("heavy workspace"),
+            "{}",
+            decision.reason
+        );
+        assert!(
+            decision
+                .reason
+                .contains("(no memory reading, total memory unknown"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn manual_selection_overrides_memory_rules() {
+        let now = Utc::now();
+        let workers = fleet(now);
+        let scheduler = WorkerScheduler::with_weights(SchedulingWeights::default());
+        let load = HashMap::from([(workers[1].id, 1)]);
+
+        let decision = scheduler
+            .place(&workers, "codex", Some(workers[1].id), HEAVY, &load, now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[1].id);
+        assert_eq!(decision.reason, MANUAL_SELECTION_REASON);
+    }
+
+    #[test]
+    fn heavy_placement_still_ranks_a_refusing_worker_last_and_weighs_pressure() {
+        let now = Utc::now();
+        let mut workers = fleet(now);
+        workers[0].resource_snapshot.0["admission_refusing"] = json!(true);
+        let scheduler = WorkerScheduler::with_weights(SchedulingWeights::default());
+
+        // think1 refuses admission: think5 still fits one heavy workspace.
+        let decision = scheduler
+            .place(&workers, "codex", None, HEAVY, &HashMap::new(), now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[1].id, "{}", decision.reason);
+
+        // Even when only the refusing worker has heavy headroom, an accepting
+        // worker wins (as the no-fit fallback) over a node that would reject
+        // the first dispatch.
+        let full = HashMap::from([(workers[1].id, 1)]);
+        let decision = scheduler
+            .place(&workers, "codex", None, HEAVY, &full, now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[1].id, "{}", decision.reason);
+        assert!(
+            decision.reason.starts_with(
+                "no accepting worker had heavy headroom (workers refusing admission were skipped); placed on think5"
+            ),
+            "{}",
+            decision.reason
+        );
+
+        // A refusing worker is still used when it is the only one.
+        let only = [workers[0].clone()];
+        let decision = scheduler
+            .place(&only, "codex", None, HEAVY, &HashMap::new(), now)
+            .unwrap();
+        assert_eq!(decision.worker.id, workers[0].id);
+
+        // Two equal large nodes: the one under memory pressure loses.
+        let calm = sized(
+            2,
+            now,
+            json!({"load_1m": 1.0, "active_execution_count": 0, "total_memory_bytes": 63 * GIB}),
+        );
+        let stalled = sized(
+            1,
+            now,
+            json!({
+                "load_1m": 1.0,
+                "active_execution_count": 0,
+                "total_memory_bytes": 63 * GIB,
+                "memory_pressure_full_avg60": 12.5
+            }),
+        );
+        let pair = [stalled, calm];
+        let decision = scheduler
+            .place(&pair, "codex", None, HEAVY, &HashMap::new(), now)
+            .unwrap();
+        assert_eq!(decision.worker.id, Uuid::from_u128(2));
     }
 
     #[test]

@@ -31,6 +31,37 @@ pub enum RepoError {
     Database(#[from] sqlx::Error),
     #[error("Repository not found")]
     NotFound,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Declared resource demand of a repository's workspaces (VAS-1460).
+///
+/// Placement happens when a workspace is created, before any build runs, so
+/// the scheduler cannot learn what a workspace will need from live load. A
+/// `Heavy` repository (a large Rust workspace, for example) makes the scheduler
+/// place its workspaces only where memory headroom allows another one.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TS,
+    sqlx::Type,
+)]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+#[ts(use_ts_enum)]
+pub enum RepoResourceClass {
+    #[default]
+    Normal,
+    Heavy,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize, TS)]
@@ -50,6 +81,15 @@ pub struct Repo {
     /// Keep pipeline design artifacts (`specs/vk/`) out of git: workspace
     /// setup adds them to the repository's `info/exclude`.
     pub local_pipeline_artifacts: bool,
+    /// Declared resource demand used by cluster placement. Defaults when
+    /// absent so an MCP client can still read a backend that predates it.
+    #[serde(default)]
+    pub resource_class: RepoResourceClass,
+    /// Expected peak memory of one workspace when `resource_class` is heavy.
+    /// `None` means the scheduler default (10 GiB).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub expected_peak_memory_bytes: Option<i64>,
     #[ts(type = "Date")]
     pub created_at: DateTime<Utc>,
     #[ts(type = "Date")]
@@ -137,6 +177,32 @@ pub struct UpdateRepo {
     )]
     #[ts(optional, type = "boolean | null")]
     pub local_pipeline_artifacts: Option<Option<bool>>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resource_class: Option<RepoResourceClass>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    #[ts(optional, type = "number | null")]
+    pub expected_peak_memory_bytes: Option<Option<i64>>,
+}
+
+impl UpdateRepo {
+    /// An expected peak must be a positive byte count; `null` clears it.
+    pub fn validate(&self) -> Result<(), RepoError> {
+        if let Some(Some(bytes)) = self.expected_peak_memory_bytes
+            && bytes <= 0
+        {
+            return Err(RepoError::Invalid(format!(
+                "expected_peak_memory_bytes must be positive, got {bytes}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Repo {
@@ -158,6 +224,8 @@ impl Repo {
                       default_target_branch,
                       default_working_dir,
                       local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                      resource_class as "resource_class!: RepoResourceClass",
+                      expected_peak_memory_bytes,
                       created_at as "created_at!: DateTime<Utc>",
                       updated_at as "updated_at!: DateTime<Utc>"
                FROM repos
@@ -200,6 +268,8 @@ impl Repo {
                       default_target_branch,
                       default_working_dir,
                       local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                      resource_class as "resource_class!: RepoResourceClass",
+                      expected_peak_memory_bytes,
                       created_at as "created_at!: DateTime<Utc>",
                       updated_at as "updated_at!: DateTime<Utc>"
                FROM repos
@@ -259,6 +329,8 @@ impl Repo {
                          default_target_branch,
                          default_working_dir,
                          local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                         resource_class as "resource_class!: RepoResourceClass",
+                         expected_peak_memory_bytes,
                          created_at as "created_at!: DateTime<Utc>",
                          updated_at as "updated_at!: DateTime<Utc>""#,
             id,
@@ -286,6 +358,8 @@ impl Repo {
                       default_target_branch,
                       default_working_dir,
                       local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                      resource_class as "resource_class!: RepoResourceClass",
+                      expected_peak_memory_bytes,
                       created_at as "created_at!: DateTime<Utc>",
                       updated_at as "updated_at!: DateTime<Utc>"
                FROM repos
@@ -313,6 +387,8 @@ impl Repo {
                       r.default_target_branch,
                       r.default_working_dir,
                       r.local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                      r.resource_class as "resource_class!: RepoResourceClass",
+                      r.expected_peak_memory_bytes,
                       r.created_at as "created_at!: DateTime<Utc>",
                       r.updated_at as "updated_at!: DateTime<Utc>"
                FROM repos r
@@ -362,6 +438,7 @@ impl Repo {
         id: Uuid,
         payload: &UpdateRepo,
     ) -> Result<Self, RepoError> {
+        payload.validate()?;
         let existing = Self::find_by_id(pool, id)
             .await?
             .ok_or(RepoError::NotFound)?;
@@ -409,6 +486,12 @@ impl Repo {
             None => existing.local_pipeline_artifacts,
             Some(v) => v.unwrap_or(false),
         };
+        // Resource settings are resolved inside the UPDATE rather than from
+        // `existing`: an update that omits them (e.g. a script edit) must not
+        // revert a class another client saved after `existing` was read.
+        let resource_class = payload.resource_class;
+        let set_peak = payload.expected_peak_memory_bytes.is_some();
+        let expected_peak_memory_bytes = payload.expected_peak_memory_bytes.flatten();
 
         sqlx::query_as!(
             Repo,
@@ -423,8 +506,11 @@ impl Repo {
                    default_target_branch = $8,
                    default_working_dir = $9,
                    local_pipeline_artifacts = $10,
+                   resource_class = COALESCE($11, resource_class),
+                   expected_peak_memory_bytes = CASE WHEN $12 THEN $13
+                                                     ELSE expected_peak_memory_bytes END,
                    updated_at = datetime('now', 'subsec')
-               WHERE id = $11
+               WHERE id = $14
                RETURNING id as "id!: Uuid",
                          path,
                          name,
@@ -438,6 +524,8 @@ impl Repo {
                          default_target_branch,
                          default_working_dir,
                          local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                         resource_class as "resource_class!: RepoResourceClass",
+                         expected_peak_memory_bytes,
                          created_at as "created_at!: DateTime<Utc>",
                          updated_at as "updated_at!: DateTime<Utc>""#,
             display_name,
@@ -450,10 +538,132 @@ impl Repo {
             default_target_branch,
             default_working_dir,
             local_pipeline_artifacts,
+            resource_class,
+            set_peak,
+            expected_peak_memory_bytes,
             id
         )
         .fetch_one(pool)
         .await
         .map_err(RepoError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_peak_must_be_positive_and_null_clears_it() {
+        let update =
+            |json: serde_json::Value| -> UpdateRepo { serde_json::from_value(json).unwrap() };
+
+        assert!(update(serde_json::json!({})).validate().is_ok());
+        assert!(
+            update(serde_json::json!({"expected_peak_memory_bytes": null}))
+                .validate()
+                .is_ok()
+        );
+        let clear = update(serde_json::json!({"expected_peak_memory_bytes": null}));
+        assert_eq!(clear.expected_peak_memory_bytes, Some(None));
+        assert!(
+            update(serde_json::json!({"expected_peak_memory_bytes": 10_737_418_240i64}))
+                .validate()
+                .is_ok()
+        );
+        for invalid in [0i64, -1] {
+            assert!(matches!(
+                update(serde_json::json!({"expected_peak_memory_bytes": invalid})).validate(),
+                Err(RepoError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_repo_from_an_older_backend_deserializes_as_normal() {
+        let repo: Repo = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "path": "/repo",
+            "name": "repo",
+            "display_name": "repo",
+            "setup_script": null,
+            "cleanup_script": null,
+            "archive_script": null,
+            "copy_files": null,
+            "parallel_setup_script": false,
+            "dev_server_script": null,
+            "default_target_branch": null,
+            "default_working_dir": null,
+            "local_pipeline_artifacts": false,
+            "created_at": "2026-12-22T00:00:00Z",
+            "updated_at": "2026-12-22T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(repo.resource_class, RepoResourceClass::Normal);
+        assert_eq!(repo.expected_peak_memory_bytes, None);
+    }
+
+    #[test]
+    fn resource_class_round_trips_lowercase_and_defaults_to_normal() {
+        assert_eq!(RepoResourceClass::default(), RepoResourceClass::Normal);
+        let update: UpdateRepo = serde_json::from_value(serde_json::json!({
+            "resource_class": "heavy"
+        }))
+        .unwrap();
+        assert_eq!(update.resource_class, Some(RepoResourceClass::Heavy));
+        assert_eq!(
+            serde_json::to_value(RepoResourceClass::Normal).unwrap(),
+            serde_json::json!("normal")
+        );
+    }
+
+    #[tokio::test]
+    async fn updates_that_omit_resource_fields_keep_the_saved_ones() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let repo = Repo::find_or_create(&pool, Path::new("/tmp/vk-resource-class"), "repo")
+            .await
+            .unwrap();
+        let update =
+            |json: serde_json::Value| -> UpdateRepo { serde_json::from_value(json).unwrap() };
+
+        let saved = Repo::update(
+            &pool,
+            repo.id,
+            &update(serde_json::json!({
+                "resource_class": "heavy",
+                "expected_peak_memory_bytes": 12i64 << 30
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.resource_class, RepoResourceClass::Heavy);
+        assert_eq!(saved.expected_peak_memory_bytes, Some(12 << 30));
+
+        // A script-only edit leaves both resource fields as saved.
+        let saved = Repo::update(
+            &pool,
+            repo.id,
+            &update(serde_json::json!({"setup_script": "x"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.resource_class, RepoResourceClass::Heavy);
+        assert_eq!(saved.expected_peak_memory_bytes, Some(12 << 30));
+
+        // An explicit null clears the peak; the class stays.
+        let saved = Repo::update(
+            &pool,
+            repo.id,
+            &update(serde_json::json!({"expected_peak_memory_bytes": null})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.resource_class, RepoResourceClass::Heavy);
+        assert_eq!(saved.expected_peak_memory_bytes, None);
     }
 }
