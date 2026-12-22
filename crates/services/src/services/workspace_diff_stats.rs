@@ -788,17 +788,31 @@ impl DiffStatsCache {
     /// dirty and queue a recompute. Does nothing else; never awaits git.
     pub fn note_changed(&self, workspace_id: Uuid, work: RefreshWork) {
         self.invalidate(workspace_id);
+        self.queue_dirty(workspace_id, work);
+    }
+
+    /// A follow-up can start between invalidation and enqueue. Refresh that
+    /// generation without invalidating its worker or a newer publication.
+    pub fn queue_dirty(&self, workspace_id: Uuid, work: RefreshWork) {
         let slot = self.slots.entry(workspace_id).or_default().clone();
-        let visible = slot
-            .view(Instant::now())
-            .viewed_ago
-            .is_some_and(|ago| ago <= VISIBLE_WINDOW);
+        let generation = slot.generation.load(Ordering::Acquire);
+        let view = slot.view(Instant::now());
+        if !view.dirty && !view.never_computed {
+            return;
+        }
+        let visible = view.viewed_ago.is_some_and(|ago| ago <= VISIBLE_WINDOW);
         let priority = if visible {
             Priority::VisibleDirty
         } else {
             Priority::Dirty
         };
-        self.enqueue(workspace_id, Action::Recompute(priority), work);
+        self.enqueue_with(
+            workspace_id,
+            Action::Recompute(priority),
+            work,
+            Some(generation),
+            false,
+        );
     }
 
     /// A client opened the workspace: mark it viewed and, unless it was
@@ -862,7 +876,7 @@ impl DiffStatsCache {
         // running (checked under the queue lock, so two racing polls cannot
         // both slip a job in); a genuine mutation does, through `note_changed`.
         if action != Action::Skip && !in_flight {
-            self.enqueue_with(workspace_id, action, work(), Some(generation));
+            self.enqueue_with(workspace_id, action, work(), Some(generation), true);
         }
         let queued = queued || in_flight;
         StatsSnapshot {
@@ -874,7 +888,7 @@ impl DiffStatsCache {
     /// Queue a job (one entry per workspace: a repeat keeps the stronger kind
     /// and the higher priority) and start workers up to the bound.
     fn enqueue(&self, workspace_id: Uuid, action: Action, work: RefreshWork) {
-        self.enqueue_with(workspace_id, action, work, None);
+        self.enqueue_with(workspace_id, action, work, None, false);
     }
 
     /// Drop a poll decision superseded by a publication or another refresh.
@@ -884,15 +898,16 @@ impl DiffStatsCache {
         workspace_id: Uuid,
         action: Action,
         work: RefreshWork,
-        poll_generation: Option<u64>,
+        expected_generation: Option<u64>,
+        poll: bool,
     ) {
         let slot = self.slots.entry(workspace_id).or_default().clone();
         let spawn_worker = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let generation = slot.generation.load(Ordering::Acquire);
-            if poll_generation.is_some_and(|expected| {
-                expected != generation || queue.in_flight.contains(&workspace_id)
-            }) {
+            if expected_generation.is_some_and(|expected| expected != generation)
+                || (poll && queue.in_flight.contains(&workspace_id))
+            {
                 return;
             }
             queue.seq += 1;
@@ -1698,7 +1713,7 @@ mod tests {
     fn worker_commit_hints_expire_on_external_edits_and_target_moves() {
         let cache = DiffStatsCache::new(1);
         let id = Uuid::new_v4();
-        let initial = Fingerprint(vec![None; 9]);
+        let initial = Fingerprint(vec![None; 10]);
         for (changed, commits) in [(0, vec![]), (5, vec![true])] {
             let generation = cache
                 .store_if_current(
@@ -1726,6 +1741,34 @@ mod tests {
             ));
             assert_ne!(generation, cache.generation(id));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_after_handoff_preserves_the_follow_up_worker_generation() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let first = cache.begin_worker_turn(id, true);
+        cache.invalidate(id); // first exit without counts
+        cache.invalidate(id); // follow-up starts during handoff
+        let next = cache.begin_worker_turn(id, true);
+        cache.queue_dirty(id, work(&calls, &fp, 3, Duration::ZERO));
+        drop(first);
+        settle().await;
+        let snapshot = cache.plan_for_request(id, true, unreachable_work);
+        assert_eq!(snapshot.stats.unwrap().files_changed, 3);
+        assert!(
+            cache
+                .store_if_current(id, next.generation, &outcome(4, true), None)
+                .is_some()
+        );
+        cache.queue_dirty(id, unreachable_work());
+        settle().await;
+        let snapshot = cache.plan_for_request(id, false, unreachable_work);
+        assert_eq!(snapshot.stats.unwrap().files_changed, 4);
+        assert!(!snapshot.stale);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]

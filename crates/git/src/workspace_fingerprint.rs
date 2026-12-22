@@ -16,6 +16,7 @@
 
 use std::{
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -33,7 +34,7 @@ impl Fingerprint {
     /// ref. Keep every other pre-scan stamp so an intervening target move
     /// or external file creation is still detected on the next check.
     pub fn note_commits(&mut self, after: &Self, committed: &[bool]) {
-        if self.0.len() != after.0.len() || self.0.len() != committed.len() * STAMPS_PER_REPO {
+        if self.0.len() != after.0.len() || self.0.len() != committed.len() * STAMPS_PER_REPO + 1 {
             return;
         }
         for (i, changed) in committed.iter().enumerate() {
@@ -90,6 +91,50 @@ fn resolve_git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((gitdir, common))
 }
 
+// Ignore rules and status settings can differ between service accounts
+// even when all repository metadata lives on the same share. Compare the
+// effective global values without spawning Git or sending file contents.
+fn status_settings(config: &git2::Config, default_ignore: PathBuf) -> Stamp {
+    let mut hash = DefaultHasher::new();
+    match config.get_string("status.showUntrackedFiles") {
+        Ok(value) => value.hash(&mut hash),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+        Err(_) => return None,
+    }
+    let ignore = match config.get_path("core.excludesFile") {
+        Ok(path) if path.is_absolute() => path,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => default_ignore,
+        _ => return None,
+    };
+    match fs::metadata(&ignore) {
+        Ok(meta) if meta.is_file() && meta.len() <= 1024 * 1024 => {
+            let rules = fs::read(ignore).ok()?;
+            rules.hash(&mut hash);
+            Some((hash.finish(), rules.len() as u64))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((hash.finish(), 0)),
+        _ => None,
+    }
+}
+
+fn global_status_stamp() -> Stamp {
+    // libgit2's default config search doesn't honor these CLI overrides.
+    if [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    status_settings(
+        &git2::Config::open_default().ok()?,
+        dirs::config_dir()?.join("git/ignore"),
+    )
+}
+
 /// Blocking: stat the watched paths of every probe. Never spawns git.
 pub fn compute(probes: &[RepoProbe]) -> Fingerprint {
     let mut stamps = Vec::new();
@@ -123,7 +168,15 @@ pub fn compute(probes: &[RepoProbe]) -> Fingerprint {
         // Completing a merge can advance the merge base without moving the target.
         stamps.push(stamp(&gitdir.join("MERGE_HEAD")));
     }
+    stamps.push(global_status_stamp());
     Fingerprint(stamps)
+}
+
+/// A worker may only vouch for commit eligibility with known status settings.
+pub fn compute_for_worker(probes: &[RepoProbe]) -> Option<Fingerprint> {
+    let fp = compute(probes);
+    fp.0.last().copied().flatten()?;
+    Some(fp)
 }
 
 #[cfg(test)]
@@ -156,6 +209,22 @@ mod tests {
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn service_account_ignore_rules_and_status_settings_must_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let ignore = dir.path().join("ignore");
+        let config_path = dir.path().join("config");
+        fs::write(&config_path, "").unwrap();
+        let mut config = git2::Config::open(&config_path).unwrap();
+        fs::write(&ignore, "*.log").unwrap();
+        let first = status_settings(&config, ignore.clone()).unwrap();
+        fs::write(&ignore, "*.tmp").unwrap();
+        let second = status_settings(&config, ignore.clone()).unwrap();
+        assert_ne!(first, second);
+        config.set_str("status.showUntrackedFiles", "no").unwrap();
+        assert_ne!(second, status_settings(&config, ignore).unwrap());
     }
 
     #[test]

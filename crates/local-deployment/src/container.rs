@@ -4552,10 +4552,10 @@ impl LocalContainerService {
                     );
                 }
             }
-            if published
-                .is_none_or(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) != p.generation)
-            {
-                note_workspace_changed(&self.db.pool, &self.git, &ctx.workspace);
+            let fallback = published
+                .is_none_or(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) != p.generation);
+            if fallback {
+                WORKSPACE_DIFF_STATS.invalidate(ctx.workspace.id);
             }
             if ctx.execution_process.status == ExecutionProcessStatus::Completed
                 && let Err(error) = self.try_start_next_action(&ctx).await
@@ -4597,6 +4597,18 @@ impl LocalContainerService {
             }
             self.drain_after_parallel_setup(&ctx).await;
             self.update_after_head_commits(execution_id).await;
+            // Starting a follow-up invalidates the prior generation. Queue
+            // fallback after that handoff so its refresh is not discarded.
+            if fallback && ctx.workspace.container_ref.is_some() {
+                WORKSPACE_DIFF_STATS.queue_dirty(
+                    ctx.workspace.id,
+                    services::services::workspace_diff_stats::refresh_work(
+                        self.db.pool.clone(),
+                        self.git.clone(),
+                        ctx.workspace.clone(),
+                    ),
+                );
+            }
             // Publish settled ownership before releasing admission. Dropping
             // this task's handle detaches it; the remaining tail only closes logs.
             self.exit_monitor_handles

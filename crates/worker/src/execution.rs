@@ -1916,7 +1916,7 @@ impl TurnDiff {
     }
 
     fn scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
-        use git::workspace_fingerprint::{RepoProbe, compute};
+        use git::workspace_fingerprint::{RepoProbe, compute_for_worker};
         let git = git::GitService::new();
         let probes = self
             .targets
@@ -1929,7 +1929,7 @@ impl TurnDiff {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut stats = WorkerDiffStats {
-            fingerprint: compute(&probes).0,
+            fingerprint: compute_for_worker(&probes)?.0,
             files_changed: 0,
             lines_added: 0,
             lines_removed: 0,

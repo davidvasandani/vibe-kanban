@@ -20,5 +20,7 @@
 
 - [x] T012 Checkpoint exit evidence before scanning in crates/worker/src/execution.rs, aggregate diffs one file at a time in crates/git/src/lib.rs and retain pending slots in crates/services/src/services/workspace_diff_stats.rs.
 
+- [x] T013 Preserve fallback after a follow-up starts and compare service accounts’ global excludes and untracked-file settings before accepting a worker snapshot.
+
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.
