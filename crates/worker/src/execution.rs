@@ -1871,7 +1871,7 @@ impl TurnDiff {
         .ok()?
     }
 
-    fn worktree(&self, name: &str) -> Option<PathBuf> {
+    fn worktree(&self, name: &str, deadline: std::time::Instant) -> Option<PathBuf> {
         // Admission predates the agent's writes. Recheck both the directory
         // and its Git registration, including the admin directory itself.
         if Path::new(name).file_name()? != std::ffi::OsStr::new(name) {
@@ -1885,7 +1885,7 @@ impl TurnDiff {
         {
             return None;
         }
-        match WorktreeLinkage::probe(&path, &self.shared_root) {
+        let authorized = match WorktreeLinkage::probe(&path, &self.shared_root) {
             LinkageStatus::OwnRepository if !std::fs::exists(dot_git.join("commondir")).ok()? => {
                 Some(path)
             }
@@ -1898,7 +1898,21 @@ impl TurnDiff {
                 (admin.parent()? == common_dir.join("worktrees")).then_some(path)
             }
             _ => None,
-        }
+        }?;
+        // core.worktree can redirect a repository even with a valid .git.
+        let root = git::GitCli::new()
+            .git_within(
+                &authorized,
+                ["rev-parse", "--show-toplevel"],
+                None,
+                deadline.checked_duration_since(std::time::Instant::now())?,
+            )
+            .ok()?;
+        (Path::new(root.trim_end_matches(['\r', '\n']))
+            .canonicalize()
+            .ok()?
+            == authorized)
+            .then_some(authorized)
     }
 
     fn scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
@@ -1909,7 +1923,7 @@ impl TurnDiff {
             .iter()
             .map(|(name, target)| {
                 Some(RepoProbe {
-                    worktree: self.worktree(name)?,
+                    worktree: self.worktree(name, deadline)?,
                     target_branch: target.clone(),
                 })
             })
@@ -3201,6 +3215,28 @@ mod tests {
             "OTHER".into(),
             outside.join(".git").to_string_lossy().into_owned(),
         );
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
+    }
+
+    #[tokio::test]
+    async fn turn_diff_rejects_redirected_worktree() {
+        let (temp, supervisor, workspace) = fixture();
+        let repo = workspace.join("repo");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&repo)
+            .unwrap();
+        git::GitCli::new()
+            .git(
+                &repo,
+                ["config", "core.worktree", temp.path().to_str().unwrap()],
+            )
+            .unwrap();
+        let mut request = dispatch(&workspace, "redirected-root", "exit 0");
         request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
         let id = request.execution_id;
         supervisor.dispatch(request).await.unwrap();

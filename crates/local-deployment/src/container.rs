@@ -2930,11 +2930,26 @@ impl LocalContainerService {
             .ok_or_else(|| ContainerError::Other(anyhow!("Container reference not found")))?;
         let workspace_root = PathBuf::from(container_ref);
 
-        // Commit-message lookup awaits the database. An invalidation
-        // during that wait makes the worker's dirty set unsafe to reuse.
-        let repos_with_changes = match worker
-            .filter(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) == p.generation)
-        {
+        // An invalidation or external edit during delivery or the message
+        // lookup can make even a previously clean repository dirty.
+        let worker = if let Some(published) = worker {
+            let current = services::services::workspace_fingerprint::compute_for_workspace(
+                &self.db.pool,
+                &ctx.workspace,
+            )
+            .await;
+            WORKSPACE_DIFF_STATS
+                .check_worker_fingerprint(
+                    ctx.workspace.id,
+                    published.generation,
+                    current.as_ref(),
+                    &[],
+                )
+                .then_some(published)
+        } else {
+            None
+        };
+        let repos_with_changes = match worker {
             // Only use names to select known repositories. Never construct
             // a coordinator path from a string returned by the worker.
             Some(published) => ctx
@@ -4447,23 +4462,22 @@ impl LocalContainerService {
                 // refs moved by successful automatic commits.
                 if !committed.is_empty()
                     && let Some(snapshot) = &published
-                    && let Some(fp) =
-                        services::services::workspace_fingerprint::compute_for_workspace(
-                            &self.db.pool,
-                            &ctx.workspace,
-                        )
-                        .await
                 {
+                    let fp = services::services::workspace_fingerprint::compute_for_workspace(
+                        &self.db.pool,
+                        &ctx.workspace,
+                    )
+                    .await;
                     let mut names: Vec<_> = ctx.repos.iter().map(|repo| &repo.name).collect();
                     names.sort_unstable();
                     let changed: Vec<_> = names
                         .into_iter()
                         .map(|name| committed.contains(name))
                         .collect();
-                    WORKSPACE_DIFF_STATS.note_auto_commit(
+                    WORKSPACE_DIFF_STATS.check_worker_fingerprint(
                         ctx.workspace.id,
                         snapshot.generation,
-                        &fp,
+                        fp.as_ref(),
                         &changed,
                     );
                 }

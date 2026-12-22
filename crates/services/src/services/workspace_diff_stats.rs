@@ -738,22 +738,33 @@ impl DiffStatsCache {
             .then_some(generation.wrapping_add(1))
     }
 
-    /// Record post-commit stat stamps only if this is still the same turn.
-    pub fn note_auto_commit(
+    /// Recheck before using the worker's dirty set, and again after a commit.
+    /// An external edit or a commit advancing the target needs a new scan.
+    pub fn check_worker_fingerprint(
         &self,
         workspace_id: Uuid,
         generation: u64,
-        after: &Fingerprint,
+        current: Option<&Fingerprint>,
         committed: &[bool],
-    ) {
-        if let Some(slot) = self.slots.get(&workspace_id) {
-            let mut meta = slot.meta();
-            if slot.generation.load(Ordering::Acquire) == generation
-                && let Some(before) = &mut meta.fingerprint
-            {
+    ) -> bool {
+        let Some(slot) = self.slots.get(&workspace_id) else {
+            return false;
+        };
+        let mut meta = slot.meta();
+        if slot.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        if let (Some(before), Some(after)) = (&mut meta.fingerprint, current) {
+            if !committed.is_empty() {
                 before.note_commits(after, committed);
             }
+            if before == after {
+                return true;
+            }
         }
+        slot.generation.fetch_add(1, Ordering::AcqRel);
+        meta.dirty = true;
+        false
     }
 
     /// Mark every listed workspace dirty (e.g. their diff target moved).
@@ -1675,6 +1686,28 @@ mod tests {
             cache.plan_for_request(id, true, || work(&calls, &fp, 4, Duration::ZERO));
             settle().await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn worker_commit_hints_expire_on_external_edits_and_target_moves() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        let initial = Fingerprint(vec![None; 8]);
+        for (changed, commits) in [(0, vec![]), (5, vec![true])] {
+            let generation = cache
+                .store_if_current(
+                    id,
+                    cache.generation(id),
+                    &outcome(1, true),
+                    Some(initial.clone()),
+                )
+                .unwrap();
+            assert!(cache.check_worker_fingerprint(id, generation, Some(&initial), &[]));
+            let mut current = initial.clone();
+            current.0[changed] = Some((1, 2));
+            assert!(!cache.check_worker_fingerprint(id, generation, Some(&current), &commits));
+            assert_ne!(generation, cache.generation(id));
         }
     }
 

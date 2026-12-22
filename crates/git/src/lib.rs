@@ -506,6 +506,17 @@ impl GitService {
     ) -> Result<(Vec<Diff>, bool), GitServiceError> {
         // Use Git CLI to compute diff vs base to avoid sparse false deletions
         let repo = Repository::open(worktree_path)?;
+        if deadline.is_some()
+            && repo
+                .workdir()
+                .and_then(|p| p.canonicalize().ok())
+                .as_deref()
+                != Some(worktree_path)
+        {
+            return Err(GitServiceError::InvalidRepository(
+                "redirected worktree".into(),
+            ));
+        }
         let base_tree = repo
             .find_commit(base_commit.as_oid())?
             .tree()
