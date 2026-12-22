@@ -67,7 +67,7 @@ function pushStats(
   );
 }
 
-function initialize(archived: boolean) {
+function initialize(archived: boolean, epoch: string | null = 'a') {
   const workspace = {
     id: 'one',
     name: 'Workspace',
@@ -82,7 +82,12 @@ function initialize(archived: boolean) {
   message(archived, {
     JsonPatch: [
       { op: 'replace', path: '/workspaces', value: { one: workspace } },
-      { op: 'add', path: '/summary_stats', value: {} },
+      ...(epoch
+        ? [
+            { op: 'add', path: '/stats_epoch', value: epoch },
+            { op: 'add', path: '/summary_stats', value: {} },
+          ]
+        : []),
     ],
   });
   message(archived, { Ready: true });
@@ -120,12 +125,12 @@ function summary(overrides: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
   };
 }
 
-function response(summaries: WorkspaceSummary[]) {
+function response(summaries: WorkspaceSummary[], epoch: string | null = 'a') {
   return {
     ok: true,
     json: async () => ({
       success: true,
-      data: { summaries },
+      data: { summaries, stats_epoch: epoch ?? undefined },
     }),
   };
 }
@@ -281,6 +286,63 @@ it('repairs a missed push when the poll reads a newer row after starting', async
   expect(latest.workspaces[0].filesChanged).toBe(8);
 });
 
+it('preserves a push across a cold reconnect until a newer snapshot clears it', async () => {
+  await render();
+  pushStats(false, 2, 5);
+  act(() => initialize(false, 'b'));
+  expect(latest.workspaces[0].filesChanged).toBe(5);
+  request.mockRejectedValue(new Error('offline'));
+  await refresh();
+  expect(latest.workspaces[0].filesChanged).toBe(5);
+  request.mockResolvedValue(
+    response(
+      [
+        summary({
+          stats_revision: 0,
+          files_changed: null,
+          lines_added: null,
+          lines_removed: null,
+        }),
+      ],
+      'b'
+    )
+  );
+  await refresh();
+  expect(latest.workspaces[0].filesChanged).toBeUndefined();
+});
+
+it('accepts a restarted coordinator’s low revision over a delayed old response', async () => {
+  await render();
+  pushStats(false, 100, 5);
+  let finish!: (value: ReturnType<typeof response>) => void;
+  request.mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  await flush(60_000);
+  act(() => initialize(false, 'b'));
+  pushStats(false, 1, 7);
+  expect(latest.workspaces[0].filesChanged).toBe(7);
+  finish(response([summary({ stats_revision: 101 })]));
+  await flush();
+  expect(latest.workspaces[0].filesChanged).toBe(7);
+  request.mockResolvedValue(response([summary({ stats_revision: 2 })], 'b'));
+  await refresh();
+  expect(latest.workspaces[0].filesChanged).toBe(3);
+});
+
+it('returns to HTTP counts after a rollback to an unversioned server', async () => {
+  await render();
+  pushStats(false, 100, 5);
+  act(() => initialize(false, null));
+  request.mockResolvedValue(
+    response([summary({ stats_revision: undefined })], null)
+  );
+  await refresh();
+  expect(latest.workspaces[0].filesChanged).toBe(3);
+});
+
 const failures = [
   ['HTTP', () => Promise.resolve({ ok: false, status: 503 })],
   ['network', () => Promise.reject(new Error('offline'))],
@@ -422,6 +484,7 @@ it('isolates host switches and late responses even when workspace IDs match', as
     queryKey: workspaceSummaryKeys.all,
   });
   await flush();
+  pushStats(false, 3, 5);
   host.id = 'second-host';
   request.mockRejectedValue(new Error('new host unavailable'));
   await render();

@@ -343,6 +343,10 @@ impl EventService {
             "value": workspaces_map
         }, {
             "op": "add",
+            "path": "/stats_epoch",
+            "value": WORKSPACE_DIFF_STATS.epoch()
+        }, {
+            "op": "add",
             "path": "/summary_stats",
             "value": summary_stats
         }]);
@@ -581,6 +585,7 @@ mod tests {
                 panic!("expected workspace snapshot");
             };
             json_patch::patch(document, &snapshot).unwrap();
+            assert_eq!(document["stats_epoch"], json!(WORKSPACE_DIFF_STATS.epoch()));
             assert_eq!(document["summary_stats"], json!({}));
             assert!(matches!(stream.next().await, Some(Ok(LogMsg::Ready))));
         }
@@ -634,7 +639,8 @@ mod tests {
             panic!("expected addition");
         };
         json_patch::patch(&mut state, &remove).unwrap();
-        assert_eq!(state, json!({"workspaces": {}, "summary_stats": {}}));
+        assert_eq!(state["workspaces"], json!({}));
+        assert_eq!(state["summary_stats"], json!({}));
         json_patch::patch(&mut archived_state, &add).unwrap();
         assert_eq!(archived_state["summary_stats"][&key], expected);
     }

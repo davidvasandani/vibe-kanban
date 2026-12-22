@@ -1339,7 +1339,7 @@ pr_number: bigint | null,
  */
 pr_url: string | null, affinity: WorkspaceAffinitySummary, };
 
-export type WorkspaceSummaryResponse = { summaries: Array<WorkspaceSummary>, };
+export type WorkspaceSummaryResponse = { stats_epoch: string, summaries: Array<WorkspaceSummary>, };
 
 export type DiffStats = { files_changed: number, lines_added: number, lines_removed: number, };
 

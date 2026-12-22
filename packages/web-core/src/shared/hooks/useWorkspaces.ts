@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useJsonPatchWsStream } from '@/shared/hooks/useJsonPatchWsStream';
 import { workspaceSummaryKeys } from '@/shared/hooks/workspaceSummaryKeys';
@@ -61,6 +61,7 @@ export interface UseWorkspacesResult {
 // State shape from the WebSocket stream
 type WorkspacesState = {
   workspaces: Record<string, WorkspaceWithStatus>;
+  stats_epoch?: string;
   summary_stats: Record<
     string,
     DiffStats & Pick<WorkspaceSummary, 'stats_revision' | 'stats_stale'>
@@ -73,12 +74,7 @@ function toSidebarWorkspace(
   summary: WorkspaceSummary | undefined,
   pushed: WorkspacesState['summary_stats'][string] | undefined
 ): SidebarWorkspace {
-  // A slow HTTP response can arrive after a push. Conversely, a later
-  // snapshot must be able to repair a missed update or clear old counts.
-  const stats =
-    pushed && pushed.stats_revision > (summary?.stats_revision ?? 0)
-      ? pushed
-      : summary;
+  const stats = pushed ?? summary;
   return {
     id: ws.id,
     name: ws.name ?? ws.branch, // Use name if available, fallback to branch
@@ -163,8 +159,9 @@ function withRequestTimeout(upstream: AbortSignal | undefined, ms: number) {
 async function fetchWorkspaceSummariesByArchived(
   archived: boolean,
   hostId: string | null,
-  signal?: AbortSignal
-): Promise<Map<string, WorkspaceSummary>> {
+  requestedEpoch: string | undefined,
+  signal: AbortSignal
+) {
   const basePath = hostId ? `/api/host/${hostId}` : '/api';
   const request = withRequestTimeout(signal, SUMMARY_REQUEST_TIMEOUT_MS);
 
@@ -196,7 +193,7 @@ async function fetchWorkspaceSummariesByArchived(
     for (const summary of data.data.summaries) {
       map.set(summary.workspace_id, summary);
     }
-    return map;
+    return { summaries: map, epoch: data.data.stats_epoch, requestedEpoch };
   };
 
   try {
@@ -226,10 +223,11 @@ function useWorkspaceList(archived: boolean, hostId: string | null) {
     initialData
   );
   const { data } = stream;
+  const epoch = data?.stats_epoch;
   const { data: snapshot } = useQuery({
     queryKey: workspaceSummaryKeys.byArchived(archived, hostId),
     queryFn: ({ signal }) =>
-      fetchWorkspaceSummariesByArchived(archived, hostId, signal),
+      fetchWorkspaceSummariesByArchived(archived, hostId, epoch, signal),
     enabled: stream.isInitialized,
     staleTime: 1000,
     refetchInterval: 60_000,
@@ -239,7 +237,39 @@ function useWorkspaceList(archived: boolean, hostId: string | null) {
 
   // Stats patches leave the workspace map intact. Keep sorting off that path.
   const rows = data?.workspaces;
-  const stats = data?.summary_stats;
+  // Keep the last push through a cold reconnect until the new coordinator
+  // supplies counts or a successful HTTP snapshot for the same list.
+  type Push = WorkspacesState['summary_stats'][string] & { epoch?: string };
+  const retained = useRef<{
+    endpoint: string;
+    stats: Record<string, Push>;
+  } | null>(null);
+  const stats = useMemo(() => {
+    const previous =
+      retained.current?.endpoint === endpoint
+        ? retained.current.stats
+        : undefined;
+    const merged: Record<string, Push> = {};
+    for (const id of Object.keys(rows ?? {})) {
+      const live = data?.summary_stats[id];
+      const push = live ? { ...live, epoch } : previous?.[id];
+      if (!push) continue;
+      // Compare revisions only within a coordinator. Across a restart,
+      // prefer the new socket over an old in-flight response. A poll
+      // started on this socket can also recover from a legacy rollback.
+      const newer =
+        !snapshot ||
+        (snapshot.epoch === push.epoch
+          ? push.stats_revision >
+            (snapshot.summaries.get(id)?.stats_revision ?? 0)
+          : snapshot.epoch !== epoch && snapshot.requestedEpoch !== epoch);
+      if (newer) merged[id] = push;
+    }
+    return merged;
+  }, [data?.summary_stats, rows, endpoint, epoch, snapshot]);
+  useLayoutEffect(() => {
+    retained.current = { endpoint, stats };
+  }, [endpoint, stats]);
   const sorted = useMemo(() => {
     if (!rows) return [];
     return Object.values(rows).sort((a, b) => {
@@ -252,7 +282,7 @@ function useWorkspaceList(archived: boolean, hostId: string | null) {
   const workspaces = useMemo(
     () =>
       sorted.map((ws) =>
-        toSidebarWorkspace(ws, snapshot?.get(ws.id), stats?.[ws.id])
+        toSidebarWorkspace(ws, snapshot?.summaries.get(ws.id), stats[ws.id])
       ),
     [sorted, snapshot, stats]
   );

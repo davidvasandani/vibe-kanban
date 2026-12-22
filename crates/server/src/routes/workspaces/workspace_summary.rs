@@ -111,6 +111,7 @@ fn affinity_kind(placement: Option<&WorkspacePlacement>) -> WorkspaceAffinityKin
 /// Response containing summaries for requested workspaces
 #[derive(Debug, Serialize, TS)]
 pub struct WorkspaceSummaryResponse {
+    pub stats_epoch: Uuid,
     pub summaries: Vec<WorkspaceSummary>,
 }
 
@@ -146,7 +147,10 @@ pub async fn get_workspace_summaries(
 
     if workspaces.is_empty() {
         return Ok(ResponseJson(ApiResponse::success(
-            WorkspaceSummaryResponse { summaries: vec![] },
+            WorkspaceSummaryResponse {
+                stats_epoch: WORKSPACE_DIFF_STATS.epoch(),
+                summaries: vec![],
+            },
         )));
     }
 
@@ -256,7 +260,10 @@ pub async fn get_workspace_summaries(
         .collect();
 
     Ok(ResponseJson(ApiResponse::success(
-        WorkspaceSummaryResponse { summaries },
+        WorkspaceSummaryResponse {
+            stats_epoch: WORKSPACE_DIFF_STATS.epoch(),
+            summaries,
+        },
     )))
 }
 

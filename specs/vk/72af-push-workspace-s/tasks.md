@@ -19,5 +19,14 @@
 - Frozen install and repository formatting completed. Focused ESLint and Prettier checks passed.
 - Type generation, the generated contract check and web-core type checking passed.
 - 48 focused Rust tests passed, including the turn-exit queue, superseded results, both list streams and an archive transition.
-- 23 Vitest cases passed across useWorkspaces and sharedJsonPatchStream, including a rendered sidebar row and simulated 60-second polling.
+- 29 Vitest cases passed across useWorkspaces and sharedJsonPatchStream, including a rendered sidebar row and simulated 60-second polling.
 - The timing test uses deterministic work in the real queue. Live NFS latency remains unmeasured.
+
+## Independent review
+
+Codex reviewed the full change against f7c68c33 after integration with the
+worker completion path. Review fixes cover per-row ordering, archive changes,
+generation fencing, queued work, reconnects, restarts and legacy HTTP fallback.
+The final review reported no significant correctness regressions. Its pending
+condition on generated types was verified by the generator check and the
+web-core type check.

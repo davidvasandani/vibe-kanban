@@ -302,6 +302,7 @@ impl Slot {
 /// Publish under the same short lock as invalidation. Readers subscribe to IDs
 /// and pick up the latest value, so a slow socket never holds up a refresh.
 struct Publications {
+    epoch: Uuid,
     revision: AtomicU64,
     sender: broadcast::Sender<Uuid>,
 }
@@ -611,9 +612,8 @@ impl DiffStatsCache {
     pub fn new(concurrency: usize) -> Self {
         Self {
             publications: Arc::new(Publications {
-                // Keep a new coordinator ahead of cached client snapshots after
-                // a restart. Only the initial seed depends on wall time.
-                revision: AtomicU64::new(chrono::Utc::now().timestamp_micros() as u64),
+                epoch: Uuid::new_v4(),
+                revision: AtomicU64::new(0),
                 sender: broadcast::channel(256).0,
             }),
             slots: Arc::new(DashMap::new()),
@@ -622,6 +622,11 @@ impl DiffStatsCache {
             queue: Arc::default(),
             refresh_concurrency: COORDINATOR_REFRESH_CONCURRENCY,
         }
+    }
+
+    /// Revisions are comparable only within a coordinator instance.
+    pub fn epoch(&self) -> Uuid {
+        self.publications.epoch
     }
 
     /// Lower bound for a snapshot that intentionally omits counts (idle
@@ -1660,7 +1665,7 @@ mod tests {
     fn remote_publication_cannot_outlive_its_generation_during_pruning() {
         let cache = DiffStatsCache::new(1);
         let id = Uuid::new_v4();
-        let mut updates = cache.subscribe();
+        let updates = cache.subscribe();
         let (_slot, generation) = cache.pin_generation(id);
         cache.maybe_prune();
         assert_eq!(cache.slot_count(), 1);
