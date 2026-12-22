@@ -270,7 +270,10 @@ impl WorkspacePlacement {
                   AND op.updated_at <= datetime('now', ?3 || ' minutes')
                 )
                 AND w.archived = FALSE
-                AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
+                AND json_extract(
+                      COALESCE(w.placement_constraints, op.placement_constraints),
+                      '$.resource_class'
+                    ) = 'heavy'
                 AND (?2 IS NULL OR w.id != ?2)
             )
             GROUP BY worker_node_id
@@ -2335,6 +2338,38 @@ mod tests {
             .unwrap();
         assert_eq!(counts.get(&target_id), Some(&1));
         assert_eq!(counts.get(&worker_id), Some(&2));
+
+        // A legacy workspace (no stored demand) moving under a claim that
+        // carries heavy demand counts on its target too.
+        let legacy_moving = place(serde_json::Value::Null).await;
+        sqlx::query("UPDATE workspaces SET placement_constraints = NULL WHERE id = ?")
+            .bind(legacy_moving)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_affinity_operations
+               (operation_id, workspace_id, restart_running, selected_worker_node_id,
+                placement_constraints)
+             VALUES (?, ?, 0, ?, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(legacy_moving)
+        .bind(target_id)
+        .bind(sqlx::types::Json(&heavy))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let counts = WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+            .await
+            .unwrap();
+        assert_eq!(counts.get(&target_id), Some(&2));
+        assert_eq!(counts.get(&worker_id), Some(&2), "stored demand is absent");
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(legacy_moving)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // An abandoned claim (no source execution, idle past the expiry
         // threshold) reserves nothing.

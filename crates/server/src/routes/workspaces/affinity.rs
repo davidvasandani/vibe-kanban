@@ -556,12 +556,14 @@ async fn claim_operation(
     request: &UpdateWorkspaceAffinityRequest,
     source_execution_id: Option<Uuid>,
     selected_worker_node_id: Option<Uuid>,
+    placement_constraints: Option<&serde_json::Value>,
 ) -> Result<(), ApiError> {
     let inserted = sqlx::query(
         r#"INSERT OR IGNORE INTO workspace_affinity_operations
            (operation_id, workspace_id, source_execution_id, requested_worker_node_id,
-            run_on_coordinator, restart_running, selected_worker_node_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            run_on_coordinator, restart_running, selected_worker_node_id,
+            placement_constraints)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(operation_id)
     .bind(workspace_id)
@@ -570,6 +572,7 @@ async fn claim_operation(
     .bind(request.run_on_coordinator)
     .bind(request.restart_running)
     .bind(selected_worker_node_id)
+    .bind(placement_constraints.map(sqlx::types::Json))
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -970,7 +973,11 @@ pub async fn update_workspace_affinity(
         }
     }
 
+    let scheduled_constraints = scheduled_demand.map(|demand| demand.to_constraints());
     if resuming_operation_id.is_none() {
+        // The claim carries the demand so heavy counts see this move on its
+        // target before the reassignment commits (legacy workspaces have no
+        // stored demand until then).
         claim_operation(
             pool,
             operation_id,
@@ -978,11 +985,11 @@ pub async fn update_workspace_affinity(
             &request,
             running.first().map(|process| process.id),
             target_worker_node_id,
+            scheduled_constraints.as_ref(),
         )
         .await?;
     }
     drop(placement_guard);
-    let scheduled_constraints = scheduled_demand.map(|demand| demand.to_constraints());
 
     let result = async {
         // The claim serializes coordinators, but validation above happened

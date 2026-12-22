@@ -229,6 +229,11 @@ impl McpServer {
             Ok(r) => r,
             Err(e) => return Ok(Self::tool_error(e)),
         };
+        if let Err(message) =
+            verify_resource_class_applied(resource_class.into(), peak_bytes, &repo)
+        {
+            return Self::err(message, None::<String>);
+        }
         McpServer::success(&UpdateRepoResourceClassResponse {
             success: true,
             repo_id: repo.id.to_string(),
@@ -325,9 +330,75 @@ impl McpServer {
     }
 }
 
+/// A backend that predates resource classes ignores the new fields and its
+/// response deserializes with the defaults, so success must be read back
+/// from the saved repo rather than assumed.
+fn verify_resource_class_applied(
+    requested_class: RepoResourceClass,
+    requested_peak_bytes: Option<i64>,
+    saved: &Repo,
+) -> Result<(), String> {
+    if saved.resource_class != requested_class
+        || saved.expected_peak_memory_bytes != requested_peak_bytes
+    {
+        return Err(format!(
+            "The backend did not save the resource class (requested {requested_class:?} with peak {requested_peak_bytes:?} bytes, saved {:?} with peak {:?} bytes). It may predate repository resource classes; update Vibe Kanban and retry.",
+            saved.resource_class, saved.expected_peak_memory_bytes
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo_response(extra: serde_json::Value) -> Repo {
+        let mut value = serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "path": "/repo",
+            "name": "vibe-kanban",
+            "display_name": "vibe-kanban",
+            "setup_script": null,
+            "cleanup_script": null,
+            "archive_script": null,
+            "copy_files": null,
+            "parallel_setup_script": false,
+            "dev_server_script": null,
+            "default_target_branch": null,
+            "default_working_dir": null,
+            "local_pipeline_artifacts": false,
+            "created_at": "2026-12-22T00:00:00Z",
+            "updated_at": "2026-12-22T00:00:00Z"
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_older_backend_that_ignored_the_class_is_reported_not_successful() {
+        // Pre-VAS-1460 backend: no resource fields in the response at all.
+        let old = repo_response(serde_json::json!({}));
+        let error =
+            verify_resource_class_applied(RepoResourceClass::Heavy, Some(10 * (1i64 << 30)), &old)
+                .unwrap_err();
+        assert!(error.contains("did not save the resource class"), "{error}");
+
+        // Asking for the default against an older backend is not an error.
+        assert!(verify_resource_class_applied(RepoResourceClass::Normal, None, &old).is_ok());
+
+        let current = repo_response(serde_json::json!({
+            "resource_class": "heavy",
+            "expected_peak_memory_bytes": 10i64 << 30
+        }));
+        assert!(
+            verify_resource_class_applied(RepoResourceClass::Heavy, Some(10 << 30), &current)
+                .is_ok()
+        );
+    }
 
     #[test]
     fn peak_gib_converts_to_bytes_and_rejects_nonsense() {
