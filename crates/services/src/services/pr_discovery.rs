@@ -666,6 +666,12 @@ impl Fingerprint {
             files.push(stamp(&Path::new(&home).join(".gitconfig")));
             files.push(stamp(&Path::new(&home).join(".config/git/config")));
         }
+        for var in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            if let Some(file) = std::env::var_os(var) {
+                files.push(stamp(Path::new(&file)));
+            }
+        }
+        files.push(stamp(Path::new("/etc/gitconfig")));
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             files.push(stamp(&Path::new(&xdg).join("git/config")));
         }
