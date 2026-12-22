@@ -78,9 +78,11 @@ export function formatGib(gib: number): string {
  * edited, so display rounding never rewrites a stored value.
  */
 export function peakBytesToGibInput(bytes: number | null): string {
-  return bytes === null
-    ? ''
-    : String(Math.round((bytes / BYTES_PER_GIB) * 1000) / 1000);
+  if (bytes === null) return '';
+  const gib = bytes / BYTES_PER_GIB;
+  const rounded = Math.round(gib * 1000) / 1000;
+  // A tiny positive peak must not display as an invalid 0.
+  return String(rounded > 0 ? rounded : Number(gib.toPrecision(6)));
 }
 
 /**
