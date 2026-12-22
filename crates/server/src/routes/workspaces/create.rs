@@ -503,6 +503,7 @@ async fn run_create_and_start_workspace(
         } else {
             HashMap::new()
         };
+        // Leases are judged after the reads above, which may have waited.
         let decision = deployment
             .worker_scheduler()
             .place(
@@ -511,7 +512,7 @@ async fn run_create_and_start_workspace(
                 requested_worker_node_id,
                 demand,
                 &heavy_load,
-                now,
+                Utc::now(),
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
         tracing::info!(

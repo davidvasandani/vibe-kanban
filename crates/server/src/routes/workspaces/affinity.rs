@@ -888,7 +888,8 @@ pub async fn update_workspace_affinity(
                 intent.requested_worker_node_id(),
                 demand,
                 &heavy_load,
-                now,
+                // Leases are judged after the reads above, which may have waited.
+                Utc::now(),
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
         // A resumed operation keeps the target it already claimed and the

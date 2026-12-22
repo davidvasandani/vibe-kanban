@@ -486,11 +486,12 @@ impl Repo {
             None => existing.local_pipeline_artifacts,
             Some(v) => v.unwrap_or(false),
         };
-        let resource_class = payload.resource_class.unwrap_or(existing.resource_class);
-        let expected_peak_memory_bytes = match &payload.expected_peak_memory_bytes {
-            None => existing.expected_peak_memory_bytes,
-            Some(v) => *v,
-        };
+        // Resource settings are resolved inside the UPDATE rather than from
+        // `existing`: an update that omits them (e.g. a script edit) must not
+        // revert a class another client saved after `existing` was read.
+        let resource_class = payload.resource_class;
+        let set_peak = payload.expected_peak_memory_bytes.is_some();
+        let expected_peak_memory_bytes = payload.expected_peak_memory_bytes.flatten();
 
         sqlx::query_as!(
             Repo,
@@ -505,10 +506,11 @@ impl Repo {
                    default_target_branch = $8,
                    default_working_dir = $9,
                    local_pipeline_artifacts = $10,
-                   resource_class = $11,
-                   expected_peak_memory_bytes = $12,
+                   resource_class = COALESCE($11, resource_class),
+                   expected_peak_memory_bytes = CASE WHEN $12 THEN $13
+                                                     ELSE expected_peak_memory_bytes END,
                    updated_at = datetime('now', 'subsec')
-               WHERE id = $13
+               WHERE id = $14
                RETURNING id as "id!: Uuid",
                          path,
                          name,
@@ -537,6 +539,7 @@ impl Repo {
             default_working_dir,
             local_pipeline_artifacts,
             resource_class,
+            set_peak,
             expected_peak_memory_bytes,
             id
         )
@@ -612,5 +615,55 @@ mod tests {
             serde_json::to_value(RepoResourceClass::Normal).unwrap(),
             serde_json::json!("normal")
         );
+    }
+
+    #[tokio::test]
+    async fn updates_that_omit_resource_fields_keep_the_saved_ones() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let repo = Repo::find_or_create(&pool, Path::new("/tmp/vk-resource-class"), "repo")
+            .await
+            .unwrap();
+        let update =
+            |json: serde_json::Value| -> UpdateRepo { serde_json::from_value(json).unwrap() };
+
+        let saved = Repo::update(
+            &pool,
+            repo.id,
+            &update(serde_json::json!({
+                "resource_class": "heavy",
+                "expected_peak_memory_bytes": 12i64 << 30
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.resource_class, RepoResourceClass::Heavy);
+        assert_eq!(saved.expected_peak_memory_bytes, Some(12 << 30));
+
+        // A script-only edit leaves both resource fields as saved.
+        let saved = Repo::update(
+            &pool,
+            repo.id,
+            &update(serde_json::json!({"setup_script": "x"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.resource_class, RepoResourceClass::Heavy);
+        assert_eq!(saved.expected_peak_memory_bytes, Some(12 << 30));
+
+        // An explicit null clears the peak; the class stays.
+        let saved = Repo::update(
+            &pool,
+            repo.id,
+            &update(serde_json::json!({"expected_peak_memory_bytes": null})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.resource_class, RepoResourceClass::Heavy);
+        assert_eq!(saved.expected_peak_memory_bytes, None);
     }
 }

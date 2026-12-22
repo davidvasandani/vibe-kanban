@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE repos\n               SET display_name = $1,\n                   setup_script = $2,\n                   cleanup_script = $3,\n                   archive_script = $4,\n                   copy_files = $5,\n                   parallel_setup_script = $6,\n                   dev_server_script = $7,\n                   default_target_branch = $8,\n                   default_working_dir = $9,\n                   local_pipeline_artifacts = $10,\n                   resource_class = $11,\n                   expected_peak_memory_bytes = $12,\n                   updated_at = datetime('now', 'subsec')\n               WHERE id = $13\n               RETURNING id as \"id!: Uuid\",\n                         path,\n                         name,\n                         display_name,\n                         setup_script,\n                         cleanup_script,\n                         archive_script,\n                         copy_files,\n                         parallel_setup_script as \"parallel_setup_script!: bool\",\n                         dev_server_script,\n                         default_target_branch,\n                         default_working_dir,\n                         local_pipeline_artifacts as \"local_pipeline_artifacts!: bool\",\n                         resource_class as \"resource_class!: RepoResourceClass\",\n                         expected_peak_memory_bytes,\n                         created_at as \"created_at!: DateTime<Utc>\",\n                         updated_at as \"updated_at!: DateTime<Utc>\"",
+  "query": "UPDATE repos\n               SET display_name = $1,\n                   setup_script = $2,\n                   cleanup_script = $3,\n                   archive_script = $4,\n                   copy_files = $5,\n                   parallel_setup_script = $6,\n                   dev_server_script = $7,\n                   default_target_branch = $8,\n                   default_working_dir = $9,\n                   local_pipeline_artifacts = $10,\n                   resource_class = COALESCE($11, resource_class),\n                   expected_peak_memory_bytes = CASE WHEN $12 THEN $13\n                                                     ELSE expected_peak_memory_bytes END,\n                   updated_at = datetime('now', 'subsec')\n               WHERE id = $14\n               RETURNING id as \"id!: Uuid\",\n                         path,\n                         name,\n                         display_name,\n                         setup_script,\n                         cleanup_script,\n                         archive_script,\n                         copy_files,\n                         parallel_setup_script as \"parallel_setup_script!: bool\",\n                         dev_server_script,\n                         default_target_branch,\n                         default_working_dir,\n                         local_pipeline_artifacts as \"local_pipeline_artifacts!: bool\",\n                         resource_class as \"resource_class!: RepoResourceClass\",\n                         expected_peak_memory_bytes,\n                         created_at as \"created_at!: DateTime<Utc>\",\n                         updated_at as \"updated_at!: DateTime<Utc>\"",
   "describe": {
     "columns": [
       {
@@ -90,7 +90,7 @@
       }
     ],
     "parameters": {
-      "Right": 13
+      "Right": 14
     },
     "nullable": [
       true,
@@ -112,5 +112,5 @@
       false
     ]
   },
-  "hash": "e12a9d12ac02307d2e0d7031f2d803e70b5febdcdf88b946f31090f3e1c07907"
+  "hash": "5a108fe386727379d113f361b7dbbca25600b7ae64b9a4d4fce9fca790ae1785"
 }

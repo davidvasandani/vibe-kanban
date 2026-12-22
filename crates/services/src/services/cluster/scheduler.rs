@@ -238,21 +238,19 @@ impl WorkerScheduler {
         };
         let (worker, fit, _) = candidates
             .iter()
-            .min_by(
-                |(left, left_fit, left_score), (right, right_fit, right_score)| {
-                    right_fit
-                        .headroom_bytes
-                        .total_cmp(&left_fit.headroom_bytes)
-                        .then_with(|| {
-                            right_fit
-                                .total_memory_bytes
-                                .unwrap_or(0.0)
-                                .total_cmp(&left_fit.total_memory_bytes.unwrap_or(0.0))
-                        })
-                        .then_with(|| left_score.total_cmp(right_score))
-                        .then_with(|| left.id.cmp(&right.id))
-                },
-            )
+            .min_by(|(left, left_fit, _), (right, right_fit, _)| {
+                right_fit
+                    .headroom_bytes
+                    .total_cmp(&left_fit.headroom_bytes)
+                    .then_with(|| {
+                        right_fit
+                            .total_memory_bytes
+                            .unwrap_or(0.0)
+                            .total_cmp(&left_fit.total_memory_bytes.unwrap_or(0.0))
+                    })
+                    .then_with(|| self.score(left).total_cmp(&self.score(right)))
+                    .then_with(|| left.id.cmp(&right.id))
+            })
             .expect("candidates is non-empty");
         Ok(PlacementDecision {
             worker,
