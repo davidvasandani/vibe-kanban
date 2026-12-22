@@ -148,7 +148,11 @@ impl CoordinatorClient {
                 supervisor.active_execution_count().await,
                 supervisor.pressure_status(),
             ),
-            labels: worker_labels(std::env::vars()),
+            // `vars()` panics on a non-Unicode entry anywhere in the
+            // environment; such entries cannot be labels, so skip them.
+            labels: worker_labels(std::env::vars_os().filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            })),
             mount,
         };
         let response: LeaseResponse = self.post(REGISTER_PATH, &registration).await?;

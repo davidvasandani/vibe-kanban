@@ -35,7 +35,8 @@ use uuid::Uuid;
 use crate::{DeploymentImpl, error::ApiError};
 
 pub const WORKSPACE_AFFINITY_MIGRATION_PROMPT: &str = "Vibe Kanban moved this workspace to another execution server. Review the current working tree, git state, and prior conversation, then continue the unfinished task without repeating work that is already complete. Preserve existing user changes and report any state you cannot reconcile.";
-const ABANDONED_OPERATION_MINUTES: i64 = 10;
+/// Shared with heavy placement counts, which ignore claims this old.
+const ABANDONED_OPERATION_MINUTES: i64 = db::models::workspace::AFFINITY_CLAIM_ABANDONED_MINUTES;
 
 #[derive(Debug, Clone, Deserialize, TS)]
 pub struct UpdateWorkspaceAffinityRequest {

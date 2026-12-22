@@ -361,9 +361,12 @@ export function ReposSettingsSection({
     try {
       // Send the peak only when its text was edited: the field shows a
       // rounded GiB value, and re-sending it would rewrite the stored bytes.
+      // The peak field is only shown (and only meaningful) for heavy repos;
+      // a stale draft value behind a hidden field must not block saving.
       const peakEdited =
+        draft.resource_class === RepoResourceClass.heavy &&
         draft.expected_peak_memory_gib !==
-        peakBytesToGibInput(selectedRepo.expected_peak_memory_bytes);
+          peakBytesToGibInput(selectedRepo.expected_peak_memory_bytes);
       const peak = peakEdited
         ? parseGibInput(draft.expected_peak_memory_gib)
         : ({

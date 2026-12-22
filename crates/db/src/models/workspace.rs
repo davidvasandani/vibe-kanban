@@ -124,6 +124,11 @@ pub struct CreateWorkspace {
     pub name: Option<String>,
 }
 
+/// An affinity claim that is not waiting on a source execution is abandoned
+/// once it has not been updated for this long. The affinity route expires
+/// such claims; heavy placement counts ignore them.
+pub const AFFINITY_CLAIM_ABANDONED_MINUTES: i64 = 10;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Type, TS)]
 #[sqlx(type_name = "workspace_placement_state", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
@@ -202,6 +207,10 @@ impl WorkspacePlacement {
 
     /// Heavy workspaces currently counted against each worker (VAS-1460).
     ///
+    /// Claimed affinity migrations older than
+    /// [`AFFINITY_CLAIM_ABANDONED_MINUTES`] that the affinity route would
+    /// expire are not counted.
+    ///
     /// A workspace counts when it is not archived and its stored
     /// `placement_constraints` say `heavy`, and either
     /// - it is assigned to the worker in a live placement state and was placed
@@ -252,6 +261,14 @@ impl WorkspacePlacement {
               JOIN workspaces w ON w.id = op.workspace_id
               WHERE op.status = 'claimed'
                 AND op.selected_worker_node_id IS NOT NULL
+                -- A claim the affinity route would expire as abandoned
+                -- (same rule as its `expire_abandoned_operations`) reserves
+                -- nothing, and no claim reserves beyond the activity window.
+                AND julianday(op.updated_at) >= julianday(?1)
+                AND NOT (
+                  (op.restart_running = 0 OR op.source_execution_id IS NULL)
+                  AND op.updated_at <= datetime('now', ?3 || ' minutes')
+                )
                 AND w.archived = FALSE
                 AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
                 AND (?2 IS NULL OR w.id != ?2)
@@ -261,6 +278,7 @@ impl WorkspacePlacement {
         )
         .bind(since)
         .bind(exclude)
+        .bind(-AFFINITY_CLAIM_ABANDONED_MINUTES)
         .fetch_all(pool)
         .await?;
         Ok(rows
@@ -2333,6 +2351,23 @@ mod tests {
             .unwrap();
         assert_eq!(counts.get(&target_id), Some(&1));
         assert_eq!(counts.get(&worker_id), Some(&2));
+
+        // An abandoned claim (no source execution, idle past the expiry
+        // threshold) reserves nothing.
+        sqlx::query(
+            "UPDATE workspace_affinity_operations
+             SET updated_at = datetime('now', '-11 minutes')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                .await
+                .unwrap()
+                .get(&target_id),
+            None
+        );
 
         // Legacy placements get their derived demand recorded once.
         let legacy = place(serde_json::Value::Null).await;
