@@ -637,11 +637,29 @@ struct Fingerprint {
     target_refs: [bool; 2],
 }
 
+/// The checkout's own git directory: `<path>/.git` itself, or the target of a
+/// linked worktree's `.git` file (`gitdir: <dir>`).
+fn checkout_git_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let dir = Path::new(text.strip_prefix("gitdir:")?.trim());
+    Some(if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        path.join(dir)
+    })
+}
+
 impl Fingerprint {
-    fn of(common_dir: &Path, target_branch: &str) -> Self {
+    fn of(path: &Path, common_dir: &Path, target_branch: &str) -> Self {
         let mut files = vec![
             stamp(&common_dir.join("config")),
             stamp(&common_dir.join("config.worktree")),
+            // With extensions.worktreeConfig a linked checkout reads its own.
+            checkout_git_dir(path).and_then(|dir| stamp(&dir.join("config.worktree"))),
             stamp(&common_dir.join("packed-refs")),
         ];
         if let Some(home) = std::env::var_os("HOME") {
@@ -698,7 +716,7 @@ impl ResolutionCache {
             target_branch.to_string(),
             workspace_branch.to_string(),
         );
-        let fingerprint = Fingerprint::of(&common_dir, target_branch);
+        let fingerprint = Fingerprint::of(path, &common_dir, target_branch);
         self.used
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1657,6 +1675,57 @@ mod tests {
         std::fs::remove_file(dir.path().join(".git/refs/remotes/origin/main")).unwrap();
         cache.resolve(&git, dir.path(), "origin/main", "feat");
         assert_eq!(computed(), 4);
+    }
+
+    #[test]
+    fn cache_sees_a_linked_worktrees_own_config() {
+        let dir = cache_repo();
+        run_git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        let linked = dir.path().join("linked");
+        run_git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                linked.to_str().unwrap(),
+            ],
+        );
+        run_git(dir.path(), &["config", "extensions.worktreeConfig", "true"]);
+        run_git(
+            dir.path(),
+            &["remote", "add", "fork", "https://github.com/me/repo.git"],
+        );
+        let git = GitService::new();
+        let cache = ResolutionCache::new();
+        let computed = || cache.computed.load(std::sync::atomic::Ordering::SeqCst);
+        cache.resolve(&git, &linked, "main", "feat");
+        cache.resolve(&git, &linked, "main", "feat");
+        assert_eq!(computed(), 1);
+        run_git(
+            &linked,
+            &["config", "--worktree", "branch.feat.pushRemote", "fork"],
+        );
+        let Resolution::Target(t) = cache.resolve(&git, &linked, "main", "feat") else {
+            panic!("target expected");
+        };
+        assert_eq!(computed(), 2);
+        assert_eq!(t.head_repo, "me/repo");
     }
 
     #[test]
