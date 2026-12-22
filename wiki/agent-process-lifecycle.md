@@ -319,49 +319,53 @@ for a row that launched (see `docs/knowledge-base/interrupted-worktree-recovery.
 `debug` and the route answered 200. So Stop looked like it did nothing, and
 only a coordinator restart (boot orphan cleanup) cleared the session.
 
-What exists now:
+### Stop and workspace restart after interrupted launch (`vk/6169-stop-and-workspa`)
 
-- **`ExecutionStartGuard`** (`services/container.rs`) covers the window. It
-  is registered **before** `ExecutionProcess::create`, because `create`
-  inserts the row and then awaits more work. Dropped while the start is still
-  preparing, it marks the row `Failed`.
-- **The start registry has phases**: `Preparing`, `Launching`, `Stopped`,
-  `LaunchInterrupted`. Transitions happen under the map's entry lock, which
-  is what makes stop and launch mutually exclusive.
-- **`begin_execution_launch(id)`** is the launch boundary. Call it
-  immediately before the first step that can make something run:
-  `ExecutionWorkerJob::create_pending` on the cluster path, and before the
-  warm server is claimed or a process spawned on the local path. It returns
-  `false` if a stop already ended the execution. A new launch path must call
-  it too, or a stopped start can launch through that path.
-- **`resolve_unowned_stop(id, pgid)`** decides what a stop does with an
-  ownerless row. Launch evidence (a `pgid`, or an interrupted launch) keeps
-  the row `Running` for boot recovery. A start that is preparing and under
-  `ABANDONED_START_AFTER` (120 s), or that is launching, answers "still
-  starting". Otherwise the row is ended with the requested status, and a
-  preparing start loses its right to launch in the same step.
-- **`ExecutionProcess::terminalize_if_unlaunched`** is the only write these
-  paths use. One statement requires `running`, a null `pgid` and no worker
-  job, so it cannot overwrite a terminal state or end a turn that launched.
+`ExecutionStartGuard` registers before `ExecutionProcess::create_tracking_insert`.
+That insert exposes the prompt before the subsequent repository state writes
+and readback. Dropping the guard during preparation schedules a conditional
+failure. Stop can revoke preparation after 120 seconds. It leaves a `Stopped`
+entry until the live guard exits so a delayed start cannot resume and launch.
 
-Traps found in review (Codex, three rounds):
+Call `begin_execution_launch` immediately before the first operation that
+could make something run. The registry lock serializes this transition with
+Stop. Both launch paths reject an unowned stop while the launcher is live.
+The difference after cancellation is the order of durable evidence.
 
-- "No durable launch evidence yet" is not "cannot launch". The `pgid` is
-  written after the spawn and the worker job after preflight. Any check that
-  reads durable evidence and then writes leaves a gap in which the start can
-  launch. The boundary has to be crossed in memory, before the launch.
-- On the local path a caller can be dropped after the process started and
-  before its `pgid` was recorded. Marking that row failed hides it from boot
-  recovery and its work snapshot. Hence `LaunchInterrupted`: unknown whether
-  anything ran, so preserve.
-- When a stopped start gives up, `start_execution_admitted`'s `Err` branch
-  must not overwrite the stop's status with `Failed`.
-- The guard's cleanup takes no session admission. The abandoned start may
-  still hold it.
+| Boundary | What a dropped future means | Stop behavior |
+| --- | --- | --- |
+| Worker job creation | Dispatch requires `create_owned_pending` to have committed a job for a running row. | For `LaunchInterrupted`, try the conditional terminal update. A job or PGID vetoes it. |
+| Local spawn or warm reuse | A child can run before the PGID is recorded. | Preserve `LocalLaunchInterrupted` for boot recovery and worktree snapshotting. |
 
-Residual: a start that hangs (rather than drops) keeps the session's
-admission lock until it returns, so a new turn waits behind it even after
-Stop has ended the row. Dispatch preflight has no timeout.
+The SQL statements exclude each other even if the caller disconnects while
+SQLite is executing. `terminalize_if_unlaunched` requires a running row with
+a null PGID and no worker job. The worker insert requires a running row.
+`terminalize_unlaunched_stop` keeps the write, removal of the interrupted
+entry and resend diagnostic together in a backend task. The original prompt
+remains in history. Stop does not replay it.
+
+Workspace restart normally waits for the current turn to exit. An interrupted
+worker launch may have no exit monitor, so the wait loop attempts the same
+guarded stop without cancelling a real worker. After stop confirmation and
+release of the workspace gate, `resume_unclaimed_workspace_restart` checks for
+a live monitor under session admission. Otherwise it can claim the matching
+committed restart once. A remaining running row alone cannot consume it.
+
+Both consumers use `RestartAdmission`. Cancellation wins until admission
+takes ownership immediately before the execution insert. After admission,
+use Stop. The insert reports when history owns the prompt so a failed restart
+restores only unrecorded user input. A failed teardown preserves the message
+through delayed killed-turn finalization. Explicit cancellation discards it.
+A finalizer that skips launch after an indeterminate exit must also finish
+the claim so the next restart can use the restored message. Parallel setup
+completion alone cannot authorize consuming restored input.
+Editing a retained queue entry replaces it even after Stop leaves the session
+idle. Only an empty queue can use the immediate start path on a queue POST.
+Test the boundaries in `abandoned_start_tests`, `unlaunched_terminalization_tests`
+and `queued_message::admission_tests`.
+
+A hung start still holds session admission until it returns. Dispatch
+preflight has no timeout.
 
 ## Claude native peers and stable identity
 
@@ -399,3 +403,4 @@ message delivery test.
 - vk/0890-investigate-a-fo
 - vk/7c99-add-new-claude-m
 - vk/e524-debug-stuck-sess
+- vk/6169-stop-and-workspa

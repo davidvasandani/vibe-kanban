@@ -72,8 +72,9 @@ use services::services::{
     cluster::{ClusterConfig, WorkerClient, WorkerClientError, dispatch_liveness},
     config::{Config, DEFAULT_COMMIT_REMINDER_PROMPT},
     container::{
-        ContainerError, ContainerRef, ContainerService, UnownedStopDecision,
+        ContainerError, ContainerRef, ContainerService, ExecutionLaunch, UnownedStopDecision,
         begin_execution_launch, matching_worker_dispatch, resolve_unowned_stop,
+        terminalize_unlaunched_stop,
     },
     diff_stream::{self, DiffStreamHandle},
     error_remediation::ErrorRemediationEvent,
@@ -81,7 +82,7 @@ use services::services::{
     issue_comment_delivery::TurnFinalizedEvent,
     mcp_refresh::McpRefreshCoordinator,
     notification::NotificationService,
-    queued_message::QueuedMessageService,
+    queued_message::{QueuedMessageService, RestartAdmission},
     remote_client::{RemoteClient, RemoteClientError},
     remote_sync,
     workspace_diff_stats::{WORKSPACE_DIFF_STATS, note_workspace_changed},
@@ -3161,7 +3162,10 @@ impl LocalContainerService {
                     // Only execute queued messages if the execution succeeded
                     // If it failed, was killed or interrupted, just clear the queue and finalize
                     if let Some(queued_msg) =
-                        container.queued_message_service.take_queued(ctx.session.id)
+                        container.queued_message_service.take_for_finalization(
+                            ctx.session.id,
+                            ctx.execution_process.status == ExecutionProcessStatus::Completed,
+                        )
                     {
                         let should_execute_queued = (queued_msg.restart_agent
                             && (ctx.execution_process.status == ExecutionProcessStatus::Failed
@@ -3194,13 +3198,13 @@ impl LocalContainerService {
                                 container.finalize_task(&ctx).await;
                             }
                         } else {
-                            // Execution failed or was killed - discard the queued message and finalize
                             tracing::info!(
-                                "Discarding queued message for session {} due to execution status {:?}",
+                                "Skipping queued message for session {} due to execution status {:?}",
                                 ctx.session.id,
                                 ctx.execution_process.status
                             );
                             if queued_msg.restart_agent {
+                                container.queued_message_service.finish_unstarted_restart(&queued_msg);
                                 container.clear_mcp_restart_tracking(ctx.session.id).await;
                             }
                             container.finalize_task(&ctx).await;
@@ -4308,7 +4312,10 @@ impl LocalContainerService {
                 self.queued_message_service
                     .wait_for_restart_resolution(ctx.session.id)
                     .await;
-                if let Some(queued_msg) = self.queued_message_service.take_queued(ctx.session.id) {
+                if let Some(queued_msg) = self.queued_message_service.take_for_finalization(
+                    ctx.session.id,
+                    ctx.execution_process.status == ExecutionProcessStatus::Completed,
+                ) {
                     let should_execute_queued = (queued_msg.restart_agent
                         && (ctx.execution_process.status == ExecutionProcessStatus::Failed
                             || (ctx.execution_process.status == ExecutionProcessStatus::Killed
@@ -4329,6 +4336,8 @@ impl LocalContainerService {
                             self.clear_mcp_restart_tracking(ctx.session.id).await;
                         }
                     } else if queued_msg.restart_agent {
+                        self.queued_message_service
+                            .finish_unstarted_restart(&queued_msg);
                         self.clear_mcp_restart_tracking(ctx.session.id).await;
                     }
                 }
@@ -4388,7 +4397,12 @@ impl LocalContainerService {
         self.queued_message_service
             .wait_for_restart_resolution(ctx.session.id)
             .await;
-        if let Some(queued) = self.queued_message_service.take_queued(ctx.session.id) {
+        // Parallel setup finishing does not prove that an indeterminate
+        // agent exited. Leave restored input for an explicit retry.
+        if let Some(queued) = self
+            .queued_message_service
+            .take_for_finalization(ctx.session.id, false)
+        {
             if self.start_queued_follow_up_message(ctx, &queued).await {
                 return;
             }
@@ -4621,25 +4635,32 @@ impl LocalContainerService {
         if queued_msg.restart_agent {
             if !self
                 .queued_message_service
-                .wait_for_mcp_restart_start(ctx.session.id, queued_msg.queued_at)
+                .wait_for_mcp_restart_start(queued_msg)
                 .await
             {
-                self.queued_message_service
-                    .finish_workspace_mcp_restart(ctx.session.id);
                 self.clear_mcp_restart_tracking(ctx.session.id).await;
                 return false;
             }
-            self.queued_message_service
-                .finish_workspace_mcp_restart(ctx.session.id);
             self.reap_warm_server(&ctx.session.id).await;
         }
+        let mut admission = queued_msg.restart_agent.then_some(RestartAdmission {
+            queue: &self.queued_message_service,
+            message: queued_msg,
+            created: false,
+        });
         if let Err(e) =
             Scratch::delete(&self.db.pool, ctx.session.id, &ScratchType::DraftFollowUp).await
         {
             tracing::warn!("Failed to delete scratch after consuming queued message: {e}");
         }
 
-        if let Err(e) = self.start_queued_follow_up(ctx, &queued_msg.data).await {
+        let result = self
+            .start_queued_follow_up(ctx, &queued_msg.data, admission.as_mut())
+            .await;
+        if let Some(admission) = admission {
+            admission.finish();
+        }
+        if let Err(e) = result {
             tracing::error!("Failed to start queued follow-up: {e}");
             false
         } else {
@@ -4652,6 +4673,7 @@ impl LocalContainerService {
         &self,
         ctx: &ExecutionContext,
         queued_data: &DraftFollowUpData,
+        restart: Option<&mut RestartAdmission<'_>>,
     ) -> Result<ExecutionProcess, ContainerError> {
         let executor_profile_id = queued_data.executor_config.profile_id();
 
@@ -4716,6 +4738,7 @@ impl LocalContainerService {
             &ctx.session,
             &action,
             &ExecutionProcessRunReason::CodingAgent,
+            restart,
         )
         .await
     }
@@ -5187,7 +5210,7 @@ impl LocalContainerService {
             }
             job
         } else {
-            if !begin_execution_launch(execution_id) {
+            if !begin_execution_launch(execution_id, ExecutionLaunch::Worker) {
                 return Err(stopped_before_launch_error());
             }
             ExecutionWorkerJob::create_owned_pending(
@@ -6378,7 +6401,7 @@ impl ContainerService for LocalContainerService {
         // process. Refuse if an explicit stop ended the execution while it was
         // still preparing. Checked before the warm server is taken out of its
         // registry, so a refusal leaves that server parked.
-        if !begin_execution_launch(execution_process.id) {
+        if !begin_execution_launch(execution_process.id, ExecutionLaunch::Local) {
             return Err(stopped_before_launch_error());
         }
 
@@ -6708,12 +6731,8 @@ impl ContainerService for LocalContainerService {
                     // abandoned before any process or worker job existed, so
                     // there is no work to preserve and no other path that
                     // would ever end it. The write re-checks that evidence.
-                    if ExecutionProcess::terminalize_if_unlaunched(
-                        &self.db.pool,
-                        execution_process.id,
-                        status.clone(),
-                    )
-                    .await?
+                    if terminalize_unlaunched_stop(&self.db.pool, execution_process, status.clone())
+                        .await?
                     {
                         tracing::warn!(
                             execution_id = %execution_process.id,

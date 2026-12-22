@@ -20,7 +20,9 @@ use executors::{
     mcp_refresh::{McpRefreshError, McpRefreshErrorCategory, McpRefreshResult},
 };
 use serde::Deserialize;
-use services::services::container::ContainerService;
+use services::services::container::{
+    ContainerService, ExecutionStartState, execution_start_state, terminalize_unlaunched_stop,
+};
 use utils::response::ApiResponse;
 use uuid::Uuid;
 
@@ -49,14 +51,28 @@ struct WorkspaceRestartGuard {
 }
 
 struct RestartStartGate {
-    service: services::services::queued_message::QueuedMessageService,
+    deployment: DeploymentImpl,
+    generation: Option<u64>,
     session_id: Option<Uuid>,
 }
 
 impl Drop for RestartStartGate {
     fn drop(&mut self) {
         if let Some(session_id) = self.session_id {
-            self.service.cancel_workspace_mcp_restart(session_id);
+            self.deployment
+                .queued_message_service()
+                .cancel_workspace_mcp_restart(session_id);
+            // An aborted teardown may have no monitor or deferred consumer to
+            // settle its session restart. Never fail a superseding generation.
+            if let Some(generation) = self.generation {
+                let deployment = self.deployment.clone();
+                tokio::spawn(async move {
+                    deployment
+                        .container()
+                        .fail_mcp_restart_generation(session_id, generation)
+                        .await;
+                });
+            }
         }
     }
 }
@@ -257,15 +273,15 @@ pub async fn restart_workspace(
     tokio::spawn(async move {
         let _guard = task_guard;
         let mut restart_start_gate = RestartStartGate {
-            service: deployment_for_restart.queued_message_service().clone(),
+            deployment: deployment_for_restart.clone(),
+            generation: None,
             session_id: session.as_ref().map(|session| session.id),
         };
         if let Some(session_id) = restart_start_gate.session_id {
-            restart_start_gate
-                .service
+            deployment_for_restart
+                .queued_message_service()
                 .block_mcp_restart_start(session_id);
         }
-        let mut session_restart_queued = false;
         if let Some(session) = session.as_ref()
             && ExecutionProcess::has_running_coding_agent_for_session(
                 &deployment_for_restart.db().pool,
@@ -279,12 +295,13 @@ pub async fn restart_workspace(
                 &deployment_for_restart,
             )
             .await;
-            session_restart_queued = crate::routes::sessions::queue::restart_mcp_session(
+            restart_start_gate.generation = crate::routes::sessions::queue::restart_mcp_session(
                 session,
                 &deployment_for_restart,
             )
             .await
-            .is_ok();
+            .ok()
+            .map(|restart| restart.generation);
         }
         // A supplied session can be the caller even when MCP runs in global
         // mode, where there is no server-side scoped-session identity. Always
@@ -298,7 +315,24 @@ pub async fn restart_workspace(
             .await
             {
                 Ok(processes) if processes.is_empty() => true,
-                Ok(_) => {
+                Ok(processes) => {
+                    // A non-forced restart normally waits for the turn to exit.
+                    // A dropped worker launch has no monitor. Only attempt the
+                    // guarded write here, never cancel a real worker without consent.
+                    for process in &processes {
+                        if execution_start_state(process.id)
+                            == ExecutionStartState::LaunchInterrupted
+                            && let Err(error) = terminalize_unlaunched_stop(
+                                &deployment_for_restart.db().pool,
+                                process,
+                                db::models::execution_process::ExecutionProcessStatus::Killed,
+                            )
+                            .await
+                        {
+                            tracing::error!(execution_id = %process.id, %error, "Could not resolve interrupted launch during workspace restart");
+                            return;
+                        }
+                    }
                     if force_running_restart.load(Ordering::Acquire)
                         && tokio::time::Instant::now() >= grace_deadline
                     {
@@ -355,7 +389,9 @@ pub async fn restart_workspace(
                 return;
             }
         };
-        if !session_restart_queued && let Some(session) = session.as_ref() {
+        if restart_start_gate.generation.is_none()
+            && let Some(session) = session.as_ref()
+        {
             crate::routes::sessions::queue::supersede_mcp_session_restart(
                 session.id,
                 &deployment_for_restart,
@@ -497,15 +533,19 @@ pub async fn restart_workspace(
         }
 
         drop(workspace_launch_guard);
-        if let Some(session_id) = restart_start_gate.session_id.take() {
-            restart_start_gate
-                .service
+        if let Some(session_id) = restart_start_gate.session_id {
+            deployment_for_restart
+                .queued_message_service()
                 .unblock_mcp_restart_start(session_id);
         }
 
         if let Some(session) = session {
-            let restart_result = if session_restart_queued {
-                Ok(())
+            let restart_result = if restart_start_gate.generation.is_some() {
+                crate::routes::sessions::queue::resume_unclaimed_workspace_restart(
+                    &session,
+                    &deployment_for_restart,
+                )
+                .await
             } else {
                 crate::routes::sessions::queue::restart_mcp_session(
                     &session,
@@ -516,6 +556,9 @@ pub async fn restart_workspace(
             };
             match restart_result {
                 Ok(_) => {
+                    // The continuation now has an owner. Keep cancellation
+                    // armed through the admission checks above.
+                    restart_start_gate.session_id = None;
                     for _ in 0..35 {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         let Ok(Some(status)) = deployment_for_restart

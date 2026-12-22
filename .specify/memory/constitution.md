@@ -1841,3 +1841,11 @@ Applied `/speckit.constitution`. II, III, IV, XII and XVIII cover this
 feature. Test both delivery choices in the shared composer. Keep the
 interruption scoped to the selected execution and require confirmed
 settlement before submitting a replacement turn. Existing principles suffice.
+
+## Review for vk/6169-stop-and-workspa
+
+II, VI, XII, XV and XXVIII govern interrupted launches. An undispatched
+worker turn can end under the existing conditional write. A local spawn may
+precede its process group record, so preserve that uncertainty. Restart must
+have exactly one consumer even when the turn has no exit monitor. Existing
+principles cover this change.

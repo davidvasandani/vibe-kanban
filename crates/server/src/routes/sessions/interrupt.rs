@@ -269,7 +269,7 @@ pub(super) async fn interrupt(
         with_session_admission(session_id, async move {
             validate_target(&deployment, session_id, process_id, true).await?;
             drop(reservation);
-            let result = follow_up_inner(session, deployment.clone(), payload, FollowUpMode::Interrupt).await?;
+            let result = follow_up_inner(session, deployment.clone(), payload, FollowUpMode::Interrupt, None).await?;
             if let Some(draft) = draft
                 && let Err(error) = clear_submitted_draft(&deployment.db().pool, session_id, &draft).await
             {
