@@ -566,15 +566,17 @@ async fn queue_message_admitted(
     payload: QueueMessageRequest,
 ) -> Result<ResponseJson<ApiResponse<QueueStatus>>, ApiError> {
     super::interrupt::ensure_available(session.id)?;
+    // Stop can leave a user message queued without an exit monitor.
+    // An explicit edit replaces that message even when the session is idle.
+    let queue = deployment.queued_message_service();
     if !ExecutionProcess::has_running_non_persistent_for_session(&deployment.db().pool, session.id)
         .await?
         && !deployment
             .container()
             .session_turn_unsettled(session.id)
             .await?
-        && !deployment
-            .queued_message_service()
-            .is_workspace_mcp_restart(session.id)
+        && !queue.has_queued(session.id)
+        && !queue.is_workspace_mcp_restart(session.id)
     {
         let _ = super::follow_up(
             Extension(session),
@@ -590,14 +592,8 @@ async fn queue_message_admitted(
         .await?;
         return Ok(ResponseJson(ApiResponse::success(QueueStatus::Empty)));
     }
-    let workspace_restart = deployment
-        .queued_message_service()
-        .is_workspace_mcp_restart(session.id);
-    if !workspace_restart
-        && (has_active_mcp_session_restart(session.id)
-            || deployment
-                .queued_message_service()
-                .has_mcp_restart(session.id))
+    if !queue.is_workspace_mcp_restart(session.id)
+        && (has_active_mcp_session_restart(session.id) || queue.has_mcp_restart(session.id))
     {
         supersede_mcp_session_restart(session.id, &deployment).await;
     }
@@ -606,9 +602,7 @@ async fn queue_message_admitted(
         executor_config: payload.executor_config,
     };
 
-    let queued = deployment
-        .queued_message_service()
-        .queue_message(session.id, data);
+    let queued = queue.queue_message(session.id, data);
 
     // Publish before activation can await remote I/O: finalization must be
     // able to claim this message if the current turn ends during that wait.

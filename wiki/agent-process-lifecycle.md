@@ -359,6 +359,8 @@ through delayed killed-turn finalization. Explicit cancellation discards it.
 A finalizer that skips launch after an indeterminate exit must also finish
 the claim so the next restart can use the restored message. Parallel setup
 completion alone cannot authorize consuming restored input.
+Editing a retained queue entry replaces it even after Stop leaves the session
+idle. Only an empty queue can use the immediate start path on a queue POST.
 Test the boundaries in `abandoned_start_tests`, `unlaunched_terminalization_tests`
 and `queued_message::admission_tests`.
 
