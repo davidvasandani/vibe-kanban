@@ -1,0 +1,13 @@
+# Tasks
+
+## Independent foundations
+- [x] T001 [P] Define optional wire data and test compatibility in crates/cluster-protocol/src/lib.rs. Update literals in crates/worker/src/{recovery,journal,cancellation}.rs, crates/worker/tests/restart_and_replay.rs, crates/services/src/services/cluster/reconcile.rs and crates/server/tests/dispatch_recovery.rs.
+- [x] T002 [P] Expose status with bounded worktree diffs and prechecked commits in crates/git/src/cli.rs and crates/git/src/lib.rs.
+- [x] T003 [P] Fence cache writes and test next-poll and race behavior in crates/services/src/services/workspace_diff_stats.rs.
+
+## Integration after foundations
+- [x] T004 [P] Compute counts after exit and test the journal in crates/worker/src/execution.rs, crates/worker/Cargo.toml and Cargo.lock.
+- [x] T005 [P] Dispatch inputs, consume evidence, retain fallback and test automatic commit selection in crates/local-deployment/src/container.rs.
+
+## Verification
+- [x] T006 Format and run the relevant Rust tests across T001–T005.

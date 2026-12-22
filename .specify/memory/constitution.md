@@ -1834,3 +1834,7 @@ worktree (process start/exit, VK git operations, target-ref moves) and by a chea
 stat fingerprint, never by a bare timer; they are single-flight per workspace, bounded
 in concurrency process-wide, and invalidation always beats an in-flight result.
 Direct safety checks (e.g. archive cleanliness) keep calling git directly.
+
+A worker may supply counts with terminal evidence. Accept them only for the
+current workspace generation. Missing counts must leave the bounded refresh
+path available and must never change the recorded execution outcome.

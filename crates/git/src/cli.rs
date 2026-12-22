@@ -78,7 +78,9 @@ pub enum GitCliError {
 }
 
 #[derive(Clone, Default)]
-pub struct GitCli;
+pub struct GitCli {
+    deadline: Option<std::time::Instant>,
+}
 
 /// Parsed change type from `git diff --name-status` output
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,8 +131,13 @@ fn stuck_commands_adjust(repo_path: &Path, delta: isize) {
 
 impl GitCli {
     pub fn new() -> Self {
-        Self {}
+        Self::default()
     }
+
+    pub(crate) fn for_diff(deadline: Option<std::time::Instant>) -> Self {
+        Self { deadline }
+    }
+
     /// Run `git -C <repo> worktree add <path> <branch>` (optionally creating the branch with -b)
     pub fn worktree_add(
         &self,
@@ -331,6 +338,17 @@ impl GitCli {
         base_commit: &Commit,
         opts: StatusDiffOptions,
     ) -> Result<Vec<StatusDiffEntry>, GitCliError> {
+        self.diff_status_with_changes(worktree_path, base_commit, opts)
+            .map(|(entries, _)| entries)
+    }
+
+    /// The real index's status also tells the caller whether to auto-commit.
+    pub(crate) fn diff_status_with_changes(
+        &self,
+        worktree_path: &Path,
+        base_commit: &Commit,
+        opts: StatusDiffOptions,
+    ) -> Result<(Vec<StatusDiffEntry>, bool), GitCliError> {
         // Create a temp index file
         let tmp_dir = tempfile::TempDir::new()
             .map_err(|e| GitCliError::CommandFailed(format!("temp dir create failed: {e}")))?;
@@ -346,6 +364,7 @@ impl GitCli {
         // Stage changed and untracked files explicitly, which is faster than `git add -A` for large repos.
         // Use raw paths from `get_worktree_status` to avoid lossy UTF-8 conversions for odd filenames.
         let status = self.get_worktree_status(worktree_path)?;
+        let dirty = !status.entries.is_empty();
         let mut paths_to_add: Vec<Vec<u8>> = Vec::new();
         for entry in status.entries {
             paths_to_add.push(entry.path);
@@ -384,7 +403,7 @@ impl GitCli {
         ];
         args = Self::apply_pathspec_filter(args, opts.path_filter.as_ref());
         let out = self.git_with_env(worktree_path, args, &envs)?;
-        Ok(Self::parse_name_status(&out))
+        Ok((Self::parse_name_status(&out), dirty))
     }
 
     /// Return `git status --porcelain` parsed into a structured summary
@@ -1138,6 +1157,23 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.git_bytes_within(repo_path, args, envs, stdin, deadline)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    // Status uses NUL-separated raw paths, including non-UTF-8 filenames.
+    fn git_bytes_within<I, S>(
+        &self,
+        repo_path: &Path,
+        args: I,
+        envs: Option<&[(OsString, OsString)]>,
+        stdin: Option<Vec<u8>>,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<u8>, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         use std::{io::Read, sync::mpsc, time::Instant};
 
         // No `ensure_available` here: it runs an unbounded `git --version`.
@@ -1249,7 +1285,7 @@ impl GitCli {
                 err
             }));
         }
-        Ok(String::from_utf8_lossy(&out).to_string())
+        Ok(out)
     }
 
     /// Whether a [`Self::git_within`] command against `repo_path` timed out
@@ -1436,6 +1472,18 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or_else(|| GitCliError::CommandFailed("diff deadline exceeded".into()))?;
+            return self.git_bytes_within(
+                repo_path,
+                args,
+                envs,
+                stdin.map(<[u8]>::to_vec),
+                remaining,
+            );
+        }
         self.git_impl_full(repo_path, args, envs, &[], stdin)
     }
 

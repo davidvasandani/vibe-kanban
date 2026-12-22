@@ -141,6 +141,7 @@ impl Worker {
             (JobState::Failed, TerminalState::Failed)
         };
         let terminal = TerminalEvidence {
+            diff_stats: None,
             state: terminal_state,
             exit_code: output.status.code(),
             signal: None,

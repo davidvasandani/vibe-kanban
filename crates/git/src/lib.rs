@@ -468,6 +468,12 @@ impl GitService {
             return Ok(false);
         }
 
+        self.commit_prechecked(path, message)
+    }
+
+    /// Stage and commit a worktree already identified as dirty by Git status.
+    pub fn commit_prechecked(&self, path: &Path, message: &str) -> Result<bool, GitServiceError> {
+        let git = GitCli::new();
         git.add_all(path)
             .map_err(|e| GitServiceError::InvalidRepository(format!("git add failed: {e}")))?;
         // Only ensure identity once we know we're about to commit
@@ -484,6 +490,19 @@ impl GitService {
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
     ) -> Result<Vec<Diff>, GitServiceError> {
+        self.get_diffs_with_status(worktree_path, base_commit, path_filter, None)
+            .map(|(diffs, _)| diffs)
+    }
+
+    /// Return target diffs and whether the worktree differs from HEAD, using
+    /// one status scan. An optional deadline covers the whole CLI sequence.
+    pub fn get_diffs_with_status(
+        &self,
+        worktree_path: &Path,
+        base_commit: &Commit,
+        path_filter: Option<&[&str]>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<Diff>, bool), GitServiceError> {
         // Use Git CLI to compute diff vs base to avoid sparse false deletions
         let repo = Repository::open(worktree_path)?;
         let base_tree = repo
@@ -493,17 +512,18 @@ impl GitService {
                 GitServiceError::InvalidRepository(format!("Failed to find base commit tree: {e}"))
             })?;
 
-        let git = GitCli::new();
+        let git = GitCli::for_diff(deadline);
         let cli_opts = StatusDiffOptions {
             path_filter: path_filter.map(|fs| fs.iter().map(|s| s.to_string()).collect()),
         };
-        let entries = git
-            .diff_status(worktree_path, base_commit, cli_opts)
+        let (entries, dirty) = git
+            .diff_status_with_changes(worktree_path, base_commit, cli_opts)
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
-        Ok(entries
+        let diffs = entries
             .into_iter()
             .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e))
-            .collect())
+            .collect();
+        Ok((diffs, dirty))
     }
 
     /// Returns file paths that differ from base commit, without loading content.

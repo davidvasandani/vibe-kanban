@@ -180,6 +180,7 @@ mod tests {
 
     fn terminal(state: TerminalState, seconds: u64) -> TerminalEvidence {
         TerminalEvidence {
+            diff_stats: None,
             state,
             exit_code: Some(0),
             signal: None,

@@ -474,6 +474,7 @@ mod tests {
             state: JobState::Completed,
             last_sequence,
             terminal: Some(cluster_protocol::TerminalEvidence {
+                diff_stats: None,
                 state: TerminalState::Completed,
                 exit_code: Some(0),
                 signal: None,

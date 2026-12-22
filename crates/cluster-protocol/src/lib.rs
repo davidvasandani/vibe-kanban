@@ -208,6 +208,9 @@ pub struct MountProbe {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExecutionDispatch {
+    /// Worktree directory name to target branch. Absent on older coordinators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_targets: Option<BTreeMap<String, String>>,
     pub authority: RequestAuthority,
     pub execution_id: Uuid,
     pub workspace_id: Uuid,
@@ -425,7 +428,19 @@ pub enum CancellationPhase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerDiffStats {
+    pub files_changed: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    /// Against HEAD, independent of the comparison with the target branch.
+    pub dirty_repos: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalEvidence {
+    /// Complete totals only. Missing for legacy workers or failed scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<WorkerDiffStats>,
     pub state: TerminalState,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
@@ -576,6 +591,7 @@ mod tests {
     #[test]
     fn dispatch_round_trip_preserves_authority_and_digest() {
         let dispatch = ExecutionDispatch {
+            diff_targets: Some(BTreeMap::from([("repo".into(), "main".into())])),
             authority: authority(),
             execution_id: Uuid::from_u128(4),
             workspace_id: Uuid::from_u128(5),
@@ -622,6 +638,36 @@ mod tests {
         let decoded: ExecutionDispatch = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.executor_profile_config, None);
         assert_eq!(decoded.mcp_config_snapshot, None);
+        assert_eq!(decoded.diff_targets, None);
+    }
+
+    #[test]
+    fn terminal_counts_are_optional_on_the_wire() {
+        let mut event: ExecutionEventPayload = serde_json::from_value(serde_json::json!({
+            "type": "completed", "state": "completed", "exit_code": 0,
+            "signal": null, "observed_at": "2026-12-22T12:00:00Z"
+        }))
+        .unwrap();
+        assert!(
+            serde_json::to_value(&event)
+                .unwrap()
+                .get("diff_stats")
+                .is_none()
+        );
+        let ExecutionEventPayload::Completed(evidence) = &mut event else {
+            panic!()
+        };
+        evidence.diff_stats = Some(WorkerDiffStats {
+            files_changed: 2,
+            lines_added: 3,
+            lines_removed: 4,
+            dirty_repos: vec!["repo".into()],
+        });
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ExecutionEventPayload>(json).unwrap(),
+            event
+        );
     }
 
     #[test]

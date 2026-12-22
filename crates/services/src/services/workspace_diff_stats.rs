@@ -215,6 +215,8 @@ impl Entry {
 /// `state` for a whole computation.
 #[derive(Default)]
 struct Meta {
+    /// An ordinary worker turn will supply a snapshot for this generation.
+    worker_generation: Option<u64>,
     /// Something wrote to the worktree since the last published computation.
     dirty: bool,
     /// A refresh job for this slot is running.
@@ -235,9 +237,7 @@ struct Slot {
     state: Arc<Mutex<Option<Entry>>>,
     generation: AtomicU64,
     meta: StdMutex<Meta>,
-    /// Stats of the latest successful computation, whatever its generation.
-    /// Readable while a leader holds `state`; only `get_within` serves it,
-    /// and only when a fresh value misses the caller's deadline.
+    /// Readable by summaries even while a leader holds `state`.
     last_known: StdMutex<Option<DiffStats>>,
 }
 
@@ -265,22 +265,48 @@ impl Slot {
         }
     }
 
-    /// Record a published computation (any path) made at `generation`.
+    /// Serialize the generation check, the sidebar value and freshness. An
+    /// older refresh must not replace even the display fallback after a turn.
     fn record_published(
         &self,
         generation: u64,
         outcome: &DiffStatsOutcome,
         fp: Option<Fingerprint>,
-    ) {
+        external: bool,
+    ) -> bool {
         let mut meta = self.meta();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        if external {
+            // Fence refreshes that started or queued before this snapshot.
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        *self.last_known.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.stats.clone());
         let now = Instant::now();
         meta.last_full = Some(now);
         meta.last_failed = None;
         meta.incomplete = !outcome.complete;
-        if self.generation.load(Ordering::Acquire) == generation {
-            meta.dirty = false;
-            meta.fingerprint = fp;
-            meta.last_fp_check = Some(now);
+        meta.dirty = false;
+        meta.fingerprint = fp;
+        meta.last_fp_check = Some(now);
+        true
+    }
+}
+
+/// Pins the slot across dispatch, even for a workspace never polled before.
+/// Dropping the tracker on an error or shutdown restores normal polling.
+pub struct WorkerDiffTurn {
+    slot: Arc<Slot>,
+    pub workspace_id: Uuid,
+    pub generation: u64,
+}
+
+impl Drop for WorkerDiffTurn {
+    fn drop(&mut self) {
+        let mut meta = self.slot.meta();
+        if meta.worker_generation == Some(self.generation) {
+            meta.worker_generation = None;
         }
     }
 }
@@ -406,6 +432,7 @@ pub struct StatsSnapshot {
 }
 
 struct Pending {
+    generation: u64,
     action: Action,
     seq: u64,
     work: RefreshWork,
@@ -462,7 +489,14 @@ async fn run_worker(slots: Arc<DashMap<Uuid, Arc<Slot>>>, queue: Arc<StdMutex<Qu
 /// Execute one refresh. The fingerprint is taken *before* the computation, so
 /// a write that lands during it is seen as a change by the next check.
 async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
-    slot.meta().refreshing = true;
+    let generation = job.generation;
+    {
+        let mut meta = slot.meta();
+        if slot.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        meta.refreshing = true;
+    }
     let work = job.work;
     let fingerprint = (work.fingerprint)().await;
     if matches!(job.action, Action::CheckFingerprint(_)) {
@@ -482,36 +516,26 @@ async fn run_job(workspace_id: Uuid, slot: Arc<Slot>, job: Pending) {
 
     // Single-flight with every other path on this slot.
     let mut state = slot.state.clone().lock_owned().await;
-    let generation = slot.generation.load(Ordering::Acquire);
+    if slot.generation.load(Ordering::Acquire) != generation {
+        slot.meta().refreshing = false;
+        return;
+    }
     let result = (work.compute)().await;
     match &result {
         Some(outcome) => {
-            if let Ok(mut last) = slot.last_known.lock() {
-                *last = Some(outcome.stats.clone());
-            }
-            if slot.generation.load(Ordering::Acquire) == generation {
-                slot.record_published(generation, outcome, fingerprint);
+            if slot.record_published(generation, outcome, fingerprint, false) {
                 *state = Some(Entry {
                     outcome: outcome.clone(),
                     computed_at: Instant::now(),
                     generation,
                 });
                 tracing::debug!(%workspace_id, complete = outcome.complete, "diff stats refreshed");
-            } else {
-                // Invalidated mid-flight: the result is shown as a fallback but
-                // the slot stays dirty so the next poll refreshes again.
-                *state = None;
-                slot.record_published(generation, outcome, None);
-                slot.meta().dirty = true;
             }
         }
         None => {
-            // A failed compute can mean the worktree is gone: old numbers mislead.
-            if let Ok(mut last) = slot.last_known.lock() {
-                *last = None;
-            }
-            {
-                let mut meta = slot.meta();
+            let mut meta = slot.meta();
+            if slot.generation.load(Ordering::Acquire) == generation {
+                *slot.last_known.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 meta.last_failed = Some(Instant::now());
                 // Retry after the backoff even if the fingerprint is unchanged.
                 meta.dirty = true;
@@ -590,15 +614,8 @@ impl DiffStatsCache {
             let _permit = permits.acquire_owned().await.ok()?;
             let result = compute.await;
 
-            if let Some(outcome) = &result
-                && let Ok(mut last) = slot.last_known.lock()
-            {
-                *last = Some(outcome.stats.clone());
-            }
-
             match &result {
-                Some(outcome) if slot.generation.load(Ordering::Acquire) == generation => {
-                    slot.record_published(generation, outcome, None);
+                Some(outcome) if slot.record_published(generation, outcome, None, false) => {
                     *state = Some(Entry {
                         outcome: outcome.clone(),
                         computed_at: Instant::now(),
@@ -670,8 +687,9 @@ impl DiffStatsCache {
     /// computation from publishing its (older) result.
     pub fn invalidate(&self, workspace_id: Uuid) {
         if let Some(slot) = self.slots.get(&workspace_id) {
+            let mut meta = slot.meta();
             slot.generation.fetch_add(1, Ordering::AcqRel);
-            slot.meta().dirty = true;
+            meta.dirty = true;
         }
     }
 
@@ -687,23 +705,48 @@ impl DiffStatsCache {
             .load(Ordering::Acquire)
     }
 
-    /// Publish a computation made elsewhere (the remote-sync path), unless an
-    /// invalidation landed since `generation` was read.
+    pub fn begin_worker_turn(&self, workspace_id: Uuid, ordinary: bool) -> WorkerDiffTurn {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
+        let mut meta = slot.meta();
+        let generation = slot.generation.load(Ordering::Acquire);
+        // Persistent servers may never exit, so keep their normal checks.
+        if ordinary {
+            meta.worker_generation = Some(generation);
+        }
+        drop(meta);
+        WorkerDiffTurn {
+            slot,
+            workspace_id,
+            generation,
+        }
+    }
+
+    /// Publish a computation made elsewhere, unless an invalidation landed
+    /// since `generation` was read. A successful store advances the generation.
     pub fn store_if_current(
         &self,
         workspace_id: Uuid,
         generation: u64,
         outcome: &DiffStatsOutcome,
         fingerprint: Option<Fingerprint>,
-    ) {
+    ) -> bool {
         let slot = self.slots.entry(workspace_id).or_default().clone();
-        if slot.generation.load(Ordering::Acquire) != generation {
-            return;
+        slot.record_published(generation, outcome, fingerprint, true)
+    }
+
+    /// Record post-commit stat stamps only if this is still the same turn.
+    pub fn set_fingerprint_if_current(
+        &self,
+        workspace_id: Uuid,
+        generation: u64,
+        fingerprint: Option<Fingerprint>,
+    ) {
+        if let Some(slot) = self.slots.get(&workspace_id) {
+            let mut meta = slot.meta();
+            if slot.generation.load(Ordering::Acquire) == generation {
+                meta.fingerprint = fingerprint;
+            }
         }
-        if let Ok(mut last) = slot.last_known.lock() {
-            *last = Some(outcome.stats.clone());
-        }
-        slot.record_published(generation, outcome, fingerprint);
     }
 
     /// Mark every listed workspace dirty (e.g. their diff target moved).
@@ -768,7 +811,14 @@ impl DiffStatsCache {
         self.maybe_prune();
         let slot = self.slots.entry(workspace_id).or_default().clone();
         slot.meta().last_viewed = Some(Instant::now());
+        let generation = slot.generation.load(Ordering::Acquire);
         let view = slot.view(Instant::now());
+        if running && slot.meta().worker_generation == Some(generation) {
+            return StatsSnapshot {
+                stats: slot.last_known(),
+                stale: true,
+            };
+        }
         let action = decide(&view, running);
         let (queued, in_flight) = {
             let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -781,7 +831,7 @@ impl DiffStatsCache {
         // running (checked under the queue lock, so two racing polls cannot
         // both slip a job in); a genuine mutation does, through `note_changed`.
         if action != Action::Skip && !in_flight {
-            self.enqueue_with(workspace_id, action, work(), true);
+            self.enqueue_with(workspace_id, action, work(), Some(generation));
         }
         let queued = queued || in_flight;
         StatsSnapshot {
@@ -793,21 +843,25 @@ impl DiffStatsCache {
     /// Queue a job (one entry per workspace: a repeat keeps the stronger kind
     /// and the higher priority) and start workers up to the bound.
     fn enqueue(&self, workspace_id: Uuid, action: Action, work: RefreshWork) {
-        self.enqueue_with(workspace_id, action, work, false);
+        self.enqueue_with(workspace_id, action, work, None);
     }
 
-    /// `skip_if_in_flight`: poll-originated jobs are dropped when the workspace
-    /// is being refreshed right now.
+    /// Drop a poll decision superseded by a publication or another refresh.
+    /// The closure building the work can race a worker completion.
     fn enqueue_with(
         &self,
         workspace_id: Uuid,
         action: Action,
         work: RefreshWork,
-        skip_if_in_flight: bool,
+        poll_generation: Option<u64>,
     ) {
+        let slot = self.slots.entry(workspace_id).or_default().clone();
         let spawn_worker = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if skip_if_in_flight && queue.in_flight.contains(&workspace_id) {
+            let generation = slot.generation.load(Ordering::Acquire);
+            if poll_generation.is_some_and(|expected| {
+                expected != generation || queue.in_flight.contains(&workspace_id)
+            }) {
                 return;
             }
             queue.seq += 1;
@@ -823,11 +877,18 @@ impl DiffStatsCache {
                         Action::CheckFingerprint(priority)
                     };
                     existing.work = work;
+                    existing.generation = generation;
                 }
                 None => {
-                    queue
-                        .pending
-                        .insert(workspace_id, Pending { action, seq, work });
+                    queue.pending.insert(
+                        workspace_id,
+                        Pending {
+                            generation,
+                            action,
+                            seq,
+                            work,
+                        },
+                    );
                 }
             }
             if queue.workers < self.refresh_concurrency {
@@ -1485,6 +1546,83 @@ mod tests {
         let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 6, Duration::ZERO));
         assert_eq!(snapshot.stats.unwrap().files_changed, 5);
         assert!(snapshot.stale);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_exit_supersedes_a_running_refresh_and_the_next_poll_needs_no_git() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::from_secs(5)));
+        settle().await;
+        let turn = cache.begin_worker_turn(id, true);
+        assert!(cache.store_if_current(id, turn.generation, &outcome(7, true), None));
+        assert_eq!(
+            cache
+                .plan_for_request(id, false, unreachable_work)
+                .stats
+                .unwrap()
+                .files_changed,
+            7
+        );
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let next = cache.plan_for_request(id, false, unreachable_work);
+        assert_eq!(next.stats.unwrap().files_changed, 7);
+        assert!(!next.stale);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_during_poll_planning_prevents_a_late_scan() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        let generation = cache.generation(id);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.plan_for_request(id, false, || {
+            assert!(cache.store_if_current(id, generation, &outcome(8, true), None));
+            work(&calls, &fp, 1, Duration::ZERO)
+        });
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cache
+                .plan_for_request(id, false, unreachable_work)
+                .stats
+                .unwrap()
+                .files_changed,
+            8
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_turn_pins_cold_slot_and_releases_polling_on_fallback() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        let turn = cache.begin_worker_turn(id, true);
+        tokio::time::advance(SLOT_RETENTION).await;
+        assert!(
+            cache
+                .plan_for_request(id, true, || panic!("duplicate scan"))
+                .stale
+        );
+        cache.invalidate(id);
+        assert!(!cache.store_if_current(id, turn.generation, &outcome(7, true), None));
+        drop(turn);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        cache.note_changed(id, work(&calls, &fp, 4, Duration::ZERO));
+        settle().await;
+        assert_eq!(
+            cache
+                .plan_for_request(id, false, unreachable_work)
+                .stats
+                .unwrap()
+                .files_changed,
+            4
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     fn unreachable_work() -> RefreshWork {

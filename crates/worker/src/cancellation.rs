@@ -108,6 +108,7 @@ async fn confirmed(
     job.kill_group_remainder();
     supervisor.kill_execution_cgroup(execution_id);
     let evidence = TerminalEvidence {
+        diff_stats: None,
         state: TerminalState::Killed,
         exit_code: exit.code(),
         signal: exit_signal(&exit),
@@ -251,6 +252,7 @@ mod tests {
 
     fn dispatch(workspace: &std::path::Path, pid_file: &std::path::Path) -> ExecutionDispatch {
         ExecutionDispatch {
+            diff_targets: None,
             authority: RequestAuthority {
                 protocol_version: PROTOCOL_VERSION,
                 coordinator_id: Uuid::new_v4(),

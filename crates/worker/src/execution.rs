@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::Utc;
 use cluster_protocol::{
     DispatchAccepted, EventBatch, ExecutionDispatch, ExecutionEventPayload, JobState, JobSummary,
-    McpConfigSnapshot, TerminalEvidence, TerminalState, WorkerMcpRefreshResult,
+    McpConfigSnapshot, TerminalEvidence, TerminalState, WorkerDiffStats, WorkerMcpRefreshResult,
     WorkerMcpRefreshStatus,
 };
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
@@ -461,6 +461,7 @@ impl ExecutionSupervisor {
                 Some(evidence) if summary.state.is_terminal() => evidence,
                 _ => {
                     let evidence = TerminalEvidence {
+                        diff_stats: None,
                         state: TerminalState::Interrupted,
                         exit_code: None,
                         signal: None,
@@ -738,6 +739,10 @@ impl ExecutionSupervisor {
 
         let running_job = job.clone();
         let limits = JobLimits {
+            diff: dispatch.diff_targets.map(|targets| TurnDiff {
+                workspace: workspace_path,
+                targets,
+            }),
             timeout_seconds: dispatch.timeout_seconds,
             job_cgroup: self.job_cgroup.clone(),
             startup_stall,
@@ -1520,14 +1525,14 @@ async fn run_job(
                 Ok(result) => {
                     stop_child(&job).await;
                     await_output_tasks(stdout_task.take(), stderr_task.take()).await;
-                    finish_executor_result(&job, result).await;
+                    finish_executor_result(&job, result, limits.diff).await;
                     return;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     stop_child(&job).await;
                     await_output_tasks(stdout_task.take(), stderr_task.take()).await;
                     if job.state().await == JobState::Cancelling {
-                        finish_executor_result(&job, ExecutorExitResult::Success).await;
+                        finish_executor_result(&job, ExecutorExitResult::Success, None).await;
                     } else {
                         finish_failed(
                             &job,
@@ -1557,7 +1562,7 @@ async fn run_job(
         };
         if let Some(status) = status {
             await_output_tasks(stdout_task.take(), stderr_task.take()).await;
-            finish_status(&job, status).await;
+            finish_status(&job, status, limits.diff).await;
             return;
         }
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
@@ -1574,6 +1579,7 @@ async fn run_job(
 }
 
 struct JobLimits {
+    diff: Option<TurnDiff>,
     timeout_seconds: Option<u64>,
     job_cgroup: JobCgroupHandle,
     /// `Some` only for executions the startup-stall reaper watches.
@@ -1630,6 +1636,12 @@ async fn reap_if_silent(job: Arc<WorkerJob>, window: Duration, job_cgroup: JobCg
                 .await;
             }
             continue;
+        }
+        // The child may already have exited while output or counts drain.
+        if let Some(child) = job.child.lock().await.as_mut()
+            && matches!(child.try_wait(), Ok(Some(_)))
+        {
+            return;
         }
         // A session transfer stopped the process on purpose; its silence is
         // not a stall. Check again one window later.
@@ -1833,9 +1845,70 @@ async fn set_state(job: &WorkerJob, state: JobState, payload: ExecutionEventPayl
     job.transition(state, payload).await;
 }
 
-async fn finish_status(job: &WorkerJob, status: ExitStatus) {
-    // Serialize terminal cleanup with publication/reload for this execution.
-    let _claim = job.mcp_refresh_claim.lock().await;
+struct TurnDiff {
+    workspace: PathBuf,
+    targets: BTreeMap<String, String>,
+}
+
+impl TurnDiff {
+    /// Hold the permit in the blocking task. A slow filesystem call may
+    /// outlive the timeout, but cannot pile up more scans on this worker.
+    async fn compute(self) -> Option<WorkerDiffStats> {
+        static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        const BUDGET: Duration = Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + BUDGET;
+        tokio::time::timeout(BUDGET, async move {
+            let permit = SCAN.acquire().await.ok()?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                self.scan(deadline)
+            })
+            .await
+            .ok()?
+        })
+        .await
+        .ok()?
+    }
+
+    fn scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        let git = git::GitService::new();
+        let mut stats = WorkerDiffStats {
+            files_changed: 0,
+            lines_added: 0,
+            lines_removed: 0,
+            dirty_repos: Vec::new(),
+        };
+        for (name, target) in self.targets {
+            // The job may have replaced a directory since admission. Only
+            // accept direct children of the original canonical workspace.
+            if Path::new(&name).file_name()? != std::ffi::OsStr::new(&name) {
+                return None;
+            }
+            let path = self.workspace.join(&name);
+            if git::GitCli::has_stuck_command(&path)
+                || path.canonicalize().ok()? != path
+                || !path.join(".git").exists()
+            {
+                return None;
+            }
+            let base = git.get_diff_base_commit(&path, &target).ok()?;
+            let (diffs, dirty) = git
+                .get_diffs_with_status(&path, &base, None, Some(deadline))
+                .ok()?;
+            if dirty {
+                stats.dirty_repos.push(name);
+            }
+            stats.files_changed += diffs.len();
+            for diff in diffs {
+                stats.lines_added += diff.additions.unwrap_or_default();
+                stats.lines_removed += diff.deletions.unwrap_or_default();
+            }
+        }
+        Some(stats)
+    }
+}
+
+async fn finish_status(job: &WorkerJob, status: ExitStatus, diff: Option<TurnDiff>) {
     let terminal_state = if job.state().await == JobState::Cancelling {
         TerminalState::Killed
     } else if status.success() {
@@ -1843,31 +1916,37 @@ async fn finish_status(job: &WorkerJob, status: ExitStatus) {
     } else {
         TerminalState::Failed
     };
-    let evidence = terminal_evidence(terminal_state.clone(), status.code(), signal(&status));
-    let (state, payload) = match terminal_state {
-        TerminalState::Completed => (
-            JobState::Completed,
-            ExecutionEventPayload::Completed(evidence),
-        ),
-        TerminalState::Killed => (JobState::Killed, ExecutionEventPayload::Killed(evidence)),
-        _ => (JobState::Failed, ExecutionEventPayload::Failed(evidence)),
-    };
-    set_state(job, state, payload).await;
-    *job.mcp_refresh.write().await = None;
-    *job.mcp_config.lock().await = None;
+    let evidence = terminal_evidence(terminal_state, status.code(), signal(&status));
+    finish_exit(job, evidence, diff).await;
 }
 
-async fn finish_executor_result(job: &WorkerJob, result: ExecutorExitResult) {
-    // Serialize terminal cleanup with publication/reload for this execution.
-    let _claim = job.mcp_refresh_claim.lock().await;
+async fn finish_executor_result(
+    job: &WorkerJob,
+    result: ExecutorExitResult,
+    diff: Option<TurnDiff>,
+) {
     let terminal_state = executor_terminal_state(&job.state().await, result);
     let exit_code = match terminal_state {
         TerminalState::Completed => Some(0),
         TerminalState::Failed => Some(1),
         _ => None,
     };
-    let evidence = terminal_evidence(terminal_state.clone(), exit_code, None);
-    let (state, payload) = match terminal_state {
+    let evidence = terminal_evidence(terminal_state, exit_code, None);
+    finish_exit(job, evidence, diff).await;
+}
+
+async fn finish_exit(job: &WorkerJob, mut evidence: TerminalEvidence, diff: Option<TurnDiff>) {
+    if let Some(diff) = diff
+        && evidence.state != TerminalState::Killed
+    {
+        evidence.diff_stats = diff.compute().await;
+        if evidence.diff_stats.is_none() {
+            tracing::debug!(execution_id = %job.execution_id, "Worker diff unavailable, using coordinator fallback");
+        }
+    }
+    // Serialize terminal cleanup with publication/reload for this execution.
+    let _claim = job.mcp_refresh_claim.lock().await;
+    let (state, payload) = match evidence.state {
         TerminalState::Completed => (
             JobState::Completed,
             ExecutionEventPayload::Completed(evidence),
@@ -1917,6 +1996,7 @@ fn terminal_evidence(
     signal: Option<i32>,
 ) -> TerminalEvidence {
     TerminalEvidence {
+        diff_stats: None,
         state,
         exit_code,
         signal,
@@ -2597,6 +2677,7 @@ mod tests {
     fn dispatch(workspace: &Path, digest: &str, script: &str) -> ExecutionDispatch {
         let execution_id = Uuid::new_v4();
         ExecutionDispatch {
+            diff_targets: None,
             authority: RequestAuthority {
                 protocol_version: PROTOCOL_VERSION,
                 coordinator_id: Uuid::new_v4(),
@@ -2891,7 +2972,7 @@ mod tests {
         let finishing = {
             let job = job.clone();
             tokio::spawn(async move {
-                finish_executor_result(&job, ExecutorExitResult::Success).await;
+                finish_executor_result(&job, ExecutorExitResult::Success, None).await;
             })
         };
         tokio::task::yield_now().await;
@@ -2961,6 +3042,64 @@ mod tests {
                 .flatten()
                 .collect::<Vec<_>>();
             assert_eq!(String::from_utf8(output).unwrap().trim(), notice);
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_diff_is_in_the_journal_and_includes_untracked_and_committed_changes() {
+        let (_temp, supervisor, workspace) = fixture();
+        for name in ["clean", "dirty"] {
+            let repo = workspace.join(name);
+            fs::create_dir(&repo).unwrap();
+            let git = git::GitCli::new();
+            git.git(&repo, ["init", "-b", "main"]).unwrap();
+            git.git(&repo, ["config", "user.name", "test"]).unwrap();
+            git.git(&repo, ["config", "user.email", "test@example.org"])
+                .unwrap();
+            fs::write(repo.join("file"), "before\n").unwrap();
+            git::GitService::new().commit(&repo, "base").unwrap();
+            git.git(&repo, ["switch", "-c", "turn"]).unwrap();
+        }
+        fs::write(workspace.join("clean/file"), "after\n").unwrap();
+        git::GitService::new()
+            .commit_prechecked(&workspace.join("clean"), "edit")
+            .unwrap();
+        let mut request = dispatch(&workspace, "counts", "echo new >dirty/untracked");
+        request.diff_targets = Some(BTreeMap::from([
+            ("dirty".into(), "main".into()),
+            ("clean".into(), "main".into()),
+        ]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let summary = wait_terminal(&supervisor, id).await;
+        let batch = supervisor.events(id, 0).await.unwrap();
+        let ExecutionEventPayload::Completed(ref terminal) = batch.events.last().unwrap().payload
+        else {
+            panic!("expected completion");
+        };
+        assert_eq!(summary.terminal.as_ref(), Some(terminal));
+        assert_eq!(
+            terminal.diff_stats,
+            Some(WorkerDiffStats {
+                files_changed: 2,
+                lines_added: 2,
+                lines_removed: 1,
+                dirty_repos: vec!["dirty".into()],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_turn_diff_does_not_change_exit_status() {
+        let (_temp, supervisor, workspace) = fixture();
+        for target in ["../outside", "missing"] {
+            let mut request = dispatch(&workspace, target, "exit 17");
+            request.diff_targets = Some(BTreeMap::from([(target.into(), "main".into())]));
+            let id = request.execution_id;
+            supervisor.dispatch(request).await.unwrap();
+            let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+            assert_eq!(terminal.exit_code, Some(17));
+            assert!(terminal.diff_stats.is_none());
         }
     }
 
@@ -3532,6 +3671,7 @@ mod tests {
                 None,
                 None,
                 JobLimits {
+                    diff: None,
                     timeout_seconds: None,
                     job_cgroup: JobCgroupHandle::disabled(),
                     startup_stall: None,
