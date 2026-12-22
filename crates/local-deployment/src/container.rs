@@ -414,11 +414,15 @@ fn publish_worker_diff<'a>(
         complete: true,
     };
     WORKSPACE_DIFF_STATS
-        .store_if_current(turn.workspace_id, turn.generation, &outcome, None)
-        .then_some(PublishedWorkerDiff {
-            generation: turn.generation.wrapping_add(1),
-            stats,
-        })
+        .store_if_current(
+            turn.workspace_id,
+            turn.generation,
+            &outcome,
+            Some(git::workspace_fingerprint::Fingerprint(
+                stats.fingerprint.clone(),
+            )),
+        )
+        .map(|generation| PublishedWorkerDiff { generation, stats })
 }
 
 #[cfg(test)]
@@ -467,6 +471,7 @@ mod final_output_reconciliation_tests {
         };
         assert!(super::publish_worker_diff(Some(&turn), Some(&evidence)).is_none());
         evidence.diff_stats = Some(super::WorkerDiffStats {
+            fingerprint: vec![],
             files_changed: 0,
             lines_added: 0,
             lines_removed: 0,
@@ -2908,12 +2913,12 @@ impl LocalContainerService {
         &self,
         ctx: &ExecutionContext,
         worker: Option<&WorkerDiffStats>,
-    ) -> Result<bool, ContainerError> {
+    ) -> Result<Vec<String>, ContainerError> {
         if !matches!(
             ctx.execution_process.run_reason,
             ExecutionProcessRunReason::CodingAgent | ExecutionProcessRunReason::CleanupScript,
         ) {
-            return Ok(false);
+            return Ok(Vec::new());
         }
 
         let message = self.get_commit_message(ctx).await;
@@ -2938,11 +2943,11 @@ impl LocalContainerService {
         };
         if repos_with_changes.is_empty() {
             tracing::debug!("No changes to commit in any repository");
-            return Ok(false);
+            return Ok(Vec::new());
         }
 
         let committed = self.commit_repos(repos_with_changes, &message);
-        if committed {
+        if !committed.is_empty() {
             // A clustered workspace's branch reaches the registered checkout
             // only through the background mirror: ask for it now, without
             // waiting, rather than on the next request that happens by.
@@ -2963,8 +2968,8 @@ impl LocalContainerService {
         Ok(committed)
     }
 
-    fn commit_repos(&self, repos_with_changes: Vec<(Repo, PathBuf)>, message: &str) -> bool {
-        let mut any_committed = false;
+    fn commit_repos(&self, repos_with_changes: Vec<(Repo, PathBuf)>, message: &str) -> Vec<String> {
+        let mut committed = Vec::new();
 
         for (repo, worktree_path) in repos_with_changes {
             tracing::debug!(
@@ -2975,7 +2980,7 @@ impl LocalContainerService {
 
             match self.git().commit_prechecked(&worktree_path, message) {
                 Ok(true) => {
-                    any_committed = true;
+                    committed.push(repo.name.clone());
                     tracing::info!("Committed changes in repo '{}'", repo.name);
                     // Diagnostic only: measured off the completion path, on
                     // the commit just made (not whatever HEAD is later).
@@ -3004,7 +3009,7 @@ impl LocalContainerService {
             }
         }
 
-        any_committed
+        committed
     }
 
     /// Spawn a background task that polls the child process for completion and
@@ -4429,34 +4434,45 @@ impl LocalContainerService {
             let published = published
                 .filter(|p| WORKSPACE_DIFF_STATS.generation(ctx.workspace.id) == p.generation);
             if ctx.execution_process.status == ExecutionProcessStatus::Completed {
-                if let Err(error) = self
+                let committed = self
                     .commit_turn_changes(&ctx, published.as_ref().map(|p| p.stats))
                     .await
+                    .unwrap_or_else(|error| {
+                        tracing::error!(%execution_id, "Remote execution commit failed: {error}");
+                        Vec::new()
+                    });
+                // Preserve pre-scan stamps except for the index and branch
+                // refs moved by successful automatic commits.
+                if !committed.is_empty()
+                    && let Some(snapshot) = &published
+                    && let Some(fp) =
+                        services::services::workspace_fingerprint::compute_for_workspace(
+                            &self.db.pool,
+                            &ctx.workspace,
+                        )
+                        .await
                 {
-                    tracing::error!(%execution_id, "Remote execution commit failed: {error}");
+                    let mut names: Vec<_> = ctx.repos.iter().map(|repo| &repo.name).collect();
+                    names.sort_unstable();
+                    let changed: Vec<_> = names
+                        .into_iter()
+                        .map(|name| committed.contains(name))
+                        .collect();
+                    WORKSPACE_DIFF_STATS.note_auto_commit(
+                        ctx.workspace.id,
+                        snapshot.generation,
+                        &fp,
+                        &changed,
+                    );
                 }
             }
-            if let Some(snapshot) = published {
-                // An automatic commit moves HEAD and the index, but leaves
-                // the diff against the target unchanged. Baseline those stat
-                // stamps before handing off to the next action. No Git calls.
-                let fp = services::services::workspace_fingerprint::compute_for_workspace(
-                    &self.db.pool,
-                    &ctx.workspace,
-                )
-                .await;
-                WORKSPACE_DIFF_STATS.set_fingerprint_if_current(
-                    ctx.workspace.id,
-                    snapshot.generation,
-                    fp,
-                );
-            } else {
+            if published.is_none() {
                 note_workspace_changed(&self.db.pool, &self.git, &ctx.workspace);
             }
-            if ctx.execution_process.status == ExecutionProcessStatus::Completed {
-                if let Err(error) = self.try_start_next_action(&ctx).await {
-                    tracing::error!(%execution_id, "Remote execution next action failed: {error}");
-                }
+            if ctx.execution_process.status == ExecutionProcessStatus::Completed
+                && let Err(error) = self.try_start_next_action(&ctx).await
+            {
+                tracing::error!(%execution_id, "Remote execution next action failed: {error}");
             }
             let mut started_queued_follow_up = false;
             if self.should_finalize(&ctx) {
@@ -7067,7 +7083,9 @@ impl ContainerService for LocalContainerService {
     }
 
     async fn try_commit_changes(&self, ctx: &ExecutionContext) -> Result<bool, ContainerError> {
-        self.commit_turn_changes(ctx, None).await
+        self.commit_turn_changes(ctx, None)
+            .await
+            .map(|repos| !repos.is_empty())
     }
 
     async fn commit_interrupted_wip(

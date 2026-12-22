@@ -216,7 +216,7 @@ impl Entry {
 #[derive(Default)]
 struct Meta {
     /// An ordinary worker turn will supply a snapshot for this generation.
-    worker_generation: Option<u64>,
+    worker_turn: Option<(u64, Instant)>,
     /// Something wrote to the worktree since the last published computation.
     dirty: bool,
     /// A refresh job for this slot is running.
@@ -305,8 +305,11 @@ pub struct WorkerDiffTurn {
 impl Drop for WorkerDiffTurn {
     fn drop(&mut self) {
         let mut meta = self.slot.meta();
-        if meta.worker_generation == Some(self.generation) {
-            meta.worker_generation = None;
+        if meta
+            .worker_turn
+            .is_some_and(|(generation, _)| generation == self.generation)
+        {
+            meta.worker_turn = None;
         }
     }
 }
@@ -711,7 +714,7 @@ impl DiffStatsCache {
         let generation = slot.generation.load(Ordering::Acquire);
         // Persistent servers may never exit, so keep their normal checks.
         if ordinary {
-            meta.worker_generation = Some(generation);
+            meta.worker_turn = Some((generation, Instant::now()));
         }
         drop(meta);
         WorkerDiffTurn {
@@ -722,29 +725,33 @@ impl DiffStatsCache {
     }
 
     /// Publish a computation made elsewhere, unless an invalidation landed
-    /// since `generation` was read. A successful store advances the generation.
+    /// since `generation` was read. Returns the new generation on success.
     pub fn store_if_current(
         &self,
         workspace_id: Uuid,
         generation: u64,
         outcome: &DiffStatsOutcome,
         fingerprint: Option<Fingerprint>,
-    ) -> bool {
+    ) -> Option<u64> {
         let slot = self.slots.entry(workspace_id).or_default().clone();
         slot.record_published(generation, outcome, fingerprint, true)
+            .then_some(generation.wrapping_add(1))
     }
 
     /// Record post-commit stat stamps only if this is still the same turn.
-    pub fn set_fingerprint_if_current(
+    pub fn note_auto_commit(
         &self,
         workspace_id: Uuid,
         generation: u64,
-        fingerprint: Option<Fingerprint>,
+        after: &Fingerprint,
+        committed: &[bool],
     ) {
         if let Some(slot) = self.slots.get(&workspace_id) {
             let mut meta = slot.meta();
-            if slot.generation.load(Ordering::Acquire) == generation {
-                meta.fingerprint = fingerprint;
+            if slot.generation.load(Ordering::Acquire) == generation
+                && let Some(before) = &mut meta.fingerprint
+            {
+                before.note_commits(after, committed);
             }
         }
     }
@@ -813,13 +820,22 @@ impl DiffStatsCache {
         slot.meta().last_viewed = Some(Instant::now());
         let generation = slot.generation.load(Ordering::Acquire);
         let view = slot.view(Instant::now());
-        if running && slot.meta().worker_generation == Some(generation) {
+        let action = decide(&view, running);
+        // Defer routine running scans and allow the first turn to populate a
+        // cold slot. Safety sweeps and failed/partial retries still win.
+        if running
+            && let Some((expected, started)) = slot.meta().worker_turn
+            && expected == generation
+            && (matches!(action, Action::CheckFingerprint(_))
+                || (view.never_computed
+                    && view.since_failed.is_none()
+                    && started.elapsed() < SAFETY_TTL))
+        {
             return StatsSnapshot {
                 stats: slot.last_known(),
                 stale: true,
             };
         }
-        let action = decide(&view, running);
         let (queued, in_flight) = {
             let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -942,6 +958,10 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    fn test_fingerprint(n: usize) -> Fingerprint {
+        Fingerprint(vec![Some((n as u64, n as u64))])
+    }
 
     fn outcome(files: usize, complete: bool) -> DiffStatsOutcome {
         DiffStatsOutcome {
@@ -1530,7 +1550,7 @@ mod tests {
     async fn store_if_current_publishes_unless_invalidated() {
         let cache = DiffStatsCache::new(4);
         let id = Uuid::new_v4();
-        let fp = Some(Fingerprint::for_test(1));
+        let fp = Some(test_fingerprint(1));
         let generation = cache.generation(id);
         cache.store_if_current(id, generation, &outcome(5, true), fp.clone());
         let snapshot = cache.plan_for_request(id, false, unreachable_work);
@@ -1557,7 +1577,11 @@ mod tests {
         cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::from_secs(5)));
         settle().await;
         let turn = cache.begin_worker_turn(id, true);
-        assert!(cache.store_if_current(id, turn.generation, &outcome(7, true), None));
+        assert!(
+            cache
+                .store_if_current(id, turn.generation, &outcome(7, true), None)
+                .is_some()
+        );
         assert_eq!(
             cache
                 .plan_for_request(id, false, unreachable_work)
@@ -1581,7 +1605,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let fp = Arc::new(AtomicUsize::new(0));
         cache.plan_for_request(id, false, || {
-            assert!(cache.store_if_current(id, generation, &outcome(8, true), None));
+            assert!(
+                cache
+                    .store_if_current(id, generation, &outcome(8, true), None)
+                    .is_some()
+            );
             work(&calls, &fp, 1, Duration::ZERO)
         });
         settle().await;
@@ -1601,14 +1629,20 @@ mod tests {
         let cache = DiffStatsCache::new(1);
         let id = Uuid::new_v4();
         let turn = cache.begin_worker_turn(id, true);
-        tokio::time::advance(SLOT_RETENTION).await;
+        tokio::time::advance(PRUNE_EVERY).await;
         assert!(
             cache
                 .plan_for_request(id, true, || panic!("duplicate scan"))
                 .stale
         );
+        tokio::time::advance(SLOT_RETENTION).await;
+        cache.maybe_prune();
         cache.invalidate(id);
-        assert!(!cache.store_if_current(id, turn.generation, &outcome(7, true), None));
+        assert!(
+            cache
+                .store_if_current(id, turn.generation, &outcome(7, true), None)
+                .is_none()
+        );
         drop(turn);
         let calls = Arc::new(AtomicUsize::new(0));
         let fp = Arc::new(AtomicUsize::new(0));
@@ -1623,6 +1657,25 @@ mod tests {
             4
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_turn_allows_safety_and_partial_retries() {
+        for (complete, age) in [(true, SAFETY_TTL), (false, INCOMPLETE_RETRY_AFTER)] {
+            let cache = DiffStatsCache::new(1);
+            let id = Uuid::new_v4();
+            cache.store_if_current(id, cache.generation(id), &outcome(1, complete), None);
+            cache.invalidate(id);
+            let _turn = cache.begin_worker_turn(id, true);
+            tokio::time::advance(RUNNING_RECHECK_EVERY).await;
+            cache.plan_for_request(id, true, || panic!("routine running check"));
+            tokio::time::advance(age).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fp = Arc::new(AtomicUsize::new(0));
+            cache.plan_for_request(id, true, || work(&calls, &fp, 4, Duration::ZERO));
+            settle().await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     fn unreachable_work() -> RefreshWork {
@@ -1683,7 +1736,7 @@ mod tests {
             fingerprint: Box::new(move || {
                 Box::pin(async move {
                     let n = fp.load(Ordering::SeqCst);
-                    Some(Fingerprint::for_test(n))
+                    Some(test_fingerprint(n))
                 })
             }),
             compute: Box::new(move || {
@@ -1859,7 +1912,7 @@ mod tests {
 
         cache.invalidate(id);
         let failing = || RefreshWork {
-            fingerprint: Box::new(|| Box::pin(async { Some(Fingerprint::for_test(0)) })),
+            fingerprint: Box::new(|| Box::pin(async { Some(test_fingerprint(0)) })),
             compute: Box::new(|| Box::pin(async { None })),
         };
         cache.plan_for_request(id, false, failing);

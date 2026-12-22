@@ -740,6 +740,7 @@ impl ExecutionSupervisor {
         let running_job = job.clone();
         let limits = JobLimits {
             diff: dispatch.diff_targets.map(|targets| TurnDiff {
+                shared_root: self.path_authority.shared_root().to_owned(),
                 workspace: workspace_path,
                 targets,
             }),
@@ -1846,6 +1847,7 @@ async fn set_state(job: &WorkerJob, state: JobState, payload: ExecutionEventPayl
 }
 
 struct TurnDiff {
+    shared_root: PathBuf,
     workspace: PathBuf,
     targets: BTreeMap<String, String>,
 }
@@ -1870,27 +1872,58 @@ impl TurnDiff {
         .ok()?
     }
 
+    fn worktree(&self, name: &str) -> Option<PathBuf> {
+        // Admission predates the agent's writes. Recheck both the directory
+        // and its Git registration, including the admin directory itself.
+        if Path::new(name).file_name()? != std::ffi::OsStr::new(name) {
+            return None;
+        }
+        let path = self.workspace.join(name);
+        let dot_git = path.join(".git");
+        if git::GitCli::has_stuck_command(&path)
+            || path.canonicalize().ok()? != path
+            || dot_git.symlink_metadata().ok()?.is_symlink()
+        {
+            return None;
+        }
+        match WorktreeLinkage::probe(&path, &self.shared_root) {
+            LinkageStatus::OwnRepository if !std::fs::exists(dot_git.join("commondir")).ok()? => {
+                Some(path)
+            }
+            LinkageStatus::Portable { common_dir } => {
+                let admin = git::GitService::new()
+                    .get_git_dir(&path)
+                    .ok()?
+                    .canonicalize()
+                    .ok()?;
+                (admin.parent()? == common_dir.join("worktrees")).then_some(path)
+            }
+            _ => None,
+        }
+    }
+
     fn scan(self, deadline: std::time::Instant) -> Option<WorkerDiffStats> {
+        use git::workspace_fingerprint::{RepoProbe, compute};
         let git = git::GitService::new();
+        let probes = self
+            .targets
+            .iter()
+            .map(|(name, target)| {
+                Some(RepoProbe {
+                    worktree: self.worktree(name)?,
+                    target_branch: target.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
         let mut stats = WorkerDiffStats {
+            fingerprint: compute(&probes).0,
             files_changed: 0,
             lines_added: 0,
             lines_removed: 0,
             dirty_repos: Vec::new(),
         };
-        for (name, target) in self.targets {
-            // The job may have replaced a directory since admission. Only
-            // accept direct children of the original canonical workspace.
-            if Path::new(&name).file_name()? != std::ffi::OsStr::new(&name) {
-                return None;
-            }
-            let path = self.workspace.join(&name);
-            if git::GitCli::has_stuck_command(&path)
-                || path.canonicalize().ok()? != path
-                || !path.join(".git").exists()
-            {
-                return None;
-            }
+        for ((name, target), probe) in self.targets.into_iter().zip(probes) {
+            let path = probe.worktree;
             let base = git.get_diff_base_commit(&path, &target).ok()?;
             let (diffs, dirty) = git
                 .get_diffs_with_status(&path, &base, None, Some(deadline))
@@ -3048,18 +3081,17 @@ mod tests {
     #[tokio::test]
     async fn turn_diff_is_in_the_journal_and_includes_untracked_and_committed_changes() {
         let (_temp, supervisor, workspace) = fixture();
-        for name in ["clean", "dirty"] {
-            let repo = workspace.join(name);
-            fs::create_dir(&repo).unwrap();
-            let git = git::GitCli::new();
-            git.git(&repo, ["init", "-b", "main"]).unwrap();
-            git.git(&repo, ["config", "user.name", "test"]).unwrap();
-            git.git(&repo, ["config", "user.email", "test@example.org"])
-                .unwrap();
-            fs::write(repo.join("file"), "before\n").unwrap();
-            git::GitService::new().commit(&repo, "base").unwrap();
-            git.git(&repo, ["switch", "-c", "turn"]).unwrap();
-        }
+        let repo = workspace.join("dirty");
+        fs::create_dir(&repo).unwrap();
+        let git = git::GitCli::new();
+        git.git(&repo, ["init", "-b", "main"]).unwrap();
+        git.git(&repo, ["config", "user.name", "test"]).unwrap();
+        git.git(&repo, ["config", "user.email", "test@example.org"])
+            .unwrap();
+        fs::write(repo.join("file"), "before\n").unwrap();
+        git::GitService::new().commit(&repo, "base").unwrap();
+        git.git(&repo, ["worktree", "add", "-b", "turn", "../clean"])
+            .unwrap();
         fs::write(workspace.join("clean/file"), "after\n").unwrap();
         git::GitService::new()
             .commit_prechecked(&workspace.join("clean"), "edit")
@@ -3078,15 +3110,35 @@ mod tests {
             panic!("expected completion");
         };
         assert_eq!(summary.terminal.as_ref(), Some(terminal));
+        let stats = terminal.diff_stats.as_ref().unwrap();
+        assert!(!stats.fingerprint.is_empty());
         assert_eq!(
-            terminal.diff_stats,
-            Some(WorkerDiffStats {
-                files_changed: 2,
-                lines_added: 2,
-                lines_removed: 1,
-                dirty_repos: vec!["dirty".into()],
-            })
+            (stats.files_changed, stats.lines_added, stats.lines_removed),
+            (2, 2, 1)
         );
+        assert_eq!(stats.dirty_repos, ["dirty"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_diff_rejects_git_link_replaced_after_admission() {
+        let (temp, supervisor, workspace) = fixture();
+        let outside = temp.path().join("other");
+        git::GitService::new()
+            .initialize_repo_with_main_branch(&outside)
+            .unwrap();
+        fs::create_dir(workspace.join("repo")).unwrap();
+        let mut request = dispatch(&workspace, "redirect", r#"ln -s "$OTHER" repo/.git"#);
+        request.environment.insert(
+            "OTHER".into(),
+            outside.join(".git").to_string_lossy().into_owned(),
+        );
+        request.diff_targets = Some(BTreeMap::from([("repo".into(), "main".into())]));
+        let id = request.execution_id;
+        supervisor.dispatch(request).await.unwrap();
+        let terminal = wait_terminal(&supervisor, id).await.terminal.unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(terminal.diff_stats.is_none());
     }
 
     #[tokio::test]

@@ -9,5 +9,9 @@
 - [x] T004 [P] Compute counts after exit and test the journal in crates/worker/src/execution.rs, crates/worker/Cargo.toml and Cargo.lock.
 - [x] T005 [P] Dispatch inputs, consume evidence, retain fallback and test automatic commit selection in crates/local-deployment/src/container.rs.
 
+## Review follow-up
+
+- [x] T007 Share pre-scan fingerprints in crates/git/src/workspace_fingerprint.rs, crates/git/src/lib.rs and crates/services/src/services/workspace_fingerprint.rs. Recheck worker linkage, maintain safety refreshes and preserve unrelated stamps through T001, T003, T004 and T005.
+
 ## Verification
 - [x] T006 Format and run the relevant Rust tests across T001–T005.

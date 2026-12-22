@@ -12,6 +12,7 @@ use utils::diff::{Diff, DiffChangeKind};
 
 mod cli;
 mod validation;
+pub mod workspace_fingerprint;
 
 use cli::{ChangeType, StatusDiffEntry, StatusDiffOptions};
 pub use cli::{GitCli, GitCliError, StatusEntry, WorktreeStatus};

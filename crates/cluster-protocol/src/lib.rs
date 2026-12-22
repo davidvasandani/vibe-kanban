@@ -429,6 +429,8 @@ pub enum CancellationPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerDiffStats {
+    /// Pre-scan (mtime in nanoseconds, size) stamps in worktree order.
+    pub fingerprint: Vec<Option<(u64, u64)>>,
     pub files_changed: usize,
     pub lines_added: usize,
     pub lines_removed: usize,
@@ -658,6 +660,7 @@ mod tests {
             panic!()
         };
         evidence.diff_stats = Some(WorkerDiffStats {
+            fingerprint: vec![Some((123, 4)), None],
             files_changed: 2,
             lines_added: 3,
             lines_removed: 4,
