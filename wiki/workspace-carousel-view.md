@@ -59,7 +59,7 @@ order-freeze when a pointerdown lands outside any column.
 The carousel applies live re-sorting through a ~1s debounce, frozen while
 the user is engaged with a column. Two traps:
 
-- Workspace summaries repoll every 15s and the WS stream patches often, so
+- Workspace summaries poll every 60s and diff counts arrive over the stream, so
   the sort input changes identity frequently with *equal content*. An
   effect that clears/re-arms its debounce timer in its cleanup resets the
   countdown on every unrelated update and can starve the re-sort forever.
@@ -101,3 +101,4 @@ tests alongside.
 ## Contributed by
 
 - vk/f9c1-vk-workspace-car
+- VAS-1458 (`vk/72af-push-workspace-s`)

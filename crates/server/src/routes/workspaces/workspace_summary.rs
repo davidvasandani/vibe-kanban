@@ -44,6 +44,9 @@ pub struct WorkspaceSummary {
     pub has_pending_approval: bool,
     /// The diff counts below may be out of date: a refresh is queued or running.
     pub stats_stale: bool,
+    // Compare only with pushes for this workspace.
+    #[ts(type = "number")]
+    pub stats_revision: u64,
     /// Number of files with changes
     pub files_changed: Option<usize>,
     /// Total lines added across all files
@@ -108,6 +111,7 @@ fn affinity_kind(placement: Option<&WorkspacePlacement>) -> WorkspaceAffinityKin
 /// Response containing summaries for requested workspaces
 #[derive(Debug, Serialize, TS)]
 pub struct WorkspaceSummaryResponse {
+    pub stats_epoch: Uuid,
     pub summaries: Vec<WorkspaceSummary>,
 }
 
@@ -123,7 +127,7 @@ fn should_skip_idle_git_status(last_activity: DateTime<Utc>, now: DateTime<Utc>)
 }
 
 /// Fetch summary information for workspaces filtered by archived status.
-/// This endpoint returns data that cannot be efficiently included in the streaming endpoint.
+/// Full metadata snapshot and fallback for missed diff-stat patches.
 #[axum::debug_handler]
 pub async fn get_workspace_summaries(
     State(deployment): State<DeploymentImpl>,
@@ -131,6 +135,8 @@ pub async fn get_workspace_summaries(
 ) -> Result<ResponseJson<ApiResponse<WorkspaceSummaryResponse>>, ApiError> {
     let pool = &deployment.db().pool;
     let archived = request.archived;
+    // For rows skipped below, only clear counts that preceded this read.
+    let skipped_revision = WORKSPACE_DIFF_STATS.revision();
 
     // 1. Fetch all workspaces with the given archived status
     let workspaces: Vec<Workspace> = Workspace::find_all_with_status(pool, Some(archived), None)
@@ -141,7 +147,10 @@ pub async fn get_workspace_summaries(
 
     if workspaces.is_empty() {
         return Ok(ResponseJson(ApiResponse::success(
-            WorkspaceSummaryResponse { summaries: vec![] },
+            WorkspaceSummaryResponse {
+                stats_epoch: WORKSPACE_DIFF_STATS.epoch(),
+                summaries: vec![],
+            },
         )));
     }
 
@@ -190,42 +199,6 @@ pub async fn get_workspace_summaries(
     // background queue. Workspaces idle > 14 days or without a container are
     // not refreshed; a failed or never-run refresh never keeps a row "stale".
     let now = Utc::now();
-    let mut diff_stats: HashMap<Uuid, (DiffStats, bool)> = HashMap::new();
-    let mut stale_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    for ws in &workspaces {
-        let latest = latest_processes.get(&ws.id);
-        let skip_idle =
-            should_skip_idle_git_status(last_workspace_activity(ws.updated_at, latest, now), now);
-        if ws.container_ref.is_none() || skip_idle {
-            continue;
-        }
-        let running = latest.is_some_and(|info| info.status == ExecutionProcessStatus::Running);
-        let snapshot = WORKSPACE_DIFF_STATS.plan_for_request(ws.id, running, || {
-            refresh_work(
-                deployment.db().pool.clone(),
-                deployment.git().clone(),
-                ws.clone(),
-            )
-        });
-        if snapshot.stale {
-            stale_ids.insert(ws.id);
-        }
-        if let Some(stats) = snapshot.stats {
-            diff_stats.insert(
-                ws.id,
-                (
-                    DiffStats {
-                        files_changed: stats.files_changed,
-                        lines_added: stats.lines_added,
-                        lines_removed: stats.lines_removed,
-                    },
-                    snapshot.stale,
-                ),
-            );
-        }
-    }
-
-    // 9. Assemble response
     let summaries: Vec<WorkspaceSummary> = workspaces
         .iter()
         .map(|ws| {
@@ -234,7 +207,18 @@ pub async fn get_workspace_summaries(
             let has_pending = latest
                 .map(|p| pending_approval_eps.contains(&p.execution_process_id))
                 .unwrap_or(false);
-            let stats = diff_stats.get(&id).map(|(stats, _)| stats);
+            let skip_idle = should_skip_idle_git_status(
+                last_workspace_activity(ws.updated_at, latest, now),
+                now,
+            );
+            let snapshot = (ws.container_ref.is_some() && !skip_idle).then(|| {
+                let running =
+                    latest.is_some_and(|info| info.status == ExecutionProcessStatus::Running);
+                WORKSPACE_DIFF_STATS.plan_for_request(id, running, || {
+                    refresh_work(pool.clone(), deployment.git().clone(), ws.clone())
+                })
+            });
+            let stats = snapshot.as_ref().and_then(|s| s.stats.as_ref());
             let placement = placements.get(&id);
             let placement_state = placement
                 .map(|placement| placement.placement_state)
@@ -248,7 +232,8 @@ pub async fn get_workspace_summaries(
                 workspace_id: id,
                 latest_session_id: latest.map(|p| p.session_id),
                 has_pending_approval: has_pending,
-                stats_stale: stale_ids.contains(&id),
+                stats_stale: snapshot.as_ref().is_some_and(|s| s.stale),
+                stats_revision: snapshot.as_ref().map_or(skipped_revision, |s| s.revision),
                 files_changed: stats.map(|s| s.files_changed),
                 lines_added: stats.map(|s| s.lines_added),
                 lines_removed: stats.map(|s| s.lines_removed),
@@ -275,7 +260,10 @@ pub async fn get_workspace_summaries(
         .collect();
 
     Ok(ResponseJson(ApiResponse::success(
-        WorkspaceSummaryResponse { summaries },
+        WorkspaceSummaryResponse {
+            stats_epoch: WORKSPACE_DIFF_STATS.epoch(),
+            summaries,
+        },
     )))
 }
 

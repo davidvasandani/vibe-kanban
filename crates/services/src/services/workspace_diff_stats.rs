@@ -46,7 +46,7 @@ use std::{
 
 use dashmap::DashMap;
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, broadcast},
     time::Instant,
 };
 use uuid::Uuid;
@@ -135,7 +135,10 @@ pub async fn compute_and_publish(
     git: &git::GitService,
     workspace: &db::models::workspace::Workspace,
 ) -> Option<DiffStats> {
-    let generation = WORKSPACE_DIFF_STATS.generation(workspace.id);
+    let (slot, generation) = WORKSPACE_DIFF_STATS.pin_generation(workspace.id);
+    // Remote sync computes on this coordinator too. Serialize it with queued
+    // scans so an older read cannot publish after a newer one.
+    let _state = slot.state.lock().await;
     let fingerprint = super::workspace_fingerprint::compute_for_workspace(pool, workspace).await;
     let outcome = super::diff_stream::compute_diff_stats_outcome(pool, git, workspace).await?;
     WORKSPACE_DIFF_STATS.store_if_current(workspace.id, generation, &outcome, fingerprint);
@@ -215,6 +218,8 @@ impl Entry {
 /// `state` for a whole computation.
 #[derive(Default)]
 struct Meta {
+    last_known: Option<DiffStats>,
+    published_revision: Option<u64>,
     /// An ordinary worker turn will supply a snapshot for this generation.
     worker_turn: Option<(u64, Instant)>,
     /// Something wrote to the worktree since the last published computation.
@@ -237,13 +242,11 @@ struct Slot {
     state: Arc<Mutex<Option<Entry>>>,
     generation: AtomicU64,
     meta: StdMutex<Meta>,
-    /// Readable by summaries even while a leader holds `state`.
-    last_known: StdMutex<Option<DiffStats>>,
 }
 
 impl Slot {
     fn last_known(&self) -> Option<DiffStats> {
-        self.last_known.lock().ok().and_then(|last| last.clone())
+        self.meta().last_known.clone()
     }
 
     fn meta(&self) -> std::sync::MutexGuard<'_, Meta> {
@@ -269,6 +272,7 @@ impl Slot {
     /// older refresh must not replace even the display fallback after a turn.
     fn record_published(
         &self,
+        publications: &Publications,
         generation: u64,
         outcome: &DiffStatsOutcome,
         fp: Option<Fingerprint>,
@@ -282,7 +286,8 @@ impl Slot {
             // Fence refreshes that started or queued before this snapshot.
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
-        *self.last_known.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.stats.clone());
+        meta.last_known = Some(outcome.stats.clone());
+        meta.published_revision = Some(publications.revision.fetch_add(1, Ordering::Release) + 1);
         let now = Instant::now();
         meta.last_full = Some(now);
         meta.last_failed = None;
@@ -292,6 +297,29 @@ impl Slot {
         meta.last_fp_check = Some(now);
         true
     }
+}
+
+/// Publish under the same short lock as invalidation. Readers subscribe to IDs
+/// and pick up the latest value, so a slow socket never holds up a refresh.
+struct Publications {
+    epoch: Uuid,
+    revision: AtomicU64,
+    sender: broadcast::Sender<Uuid>,
+}
+
+impl Publications {
+    fn notify(&self, workspace_id: Uuid) {
+        let _ = self.sender.send(workspace_id);
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct PublishedStats {
+    pub stats_revision: u64,
+    pub stats_stale: bool,
+    pub files_changed: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
 }
 
 /// Pins the slot across dispatch, even for a workspace never polled before.
@@ -429,6 +457,7 @@ pub struct RefreshWork {
 /// What `/summaries` serves for one workspace.
 #[derive(Debug, Clone, Default)]
 pub struct StatsSnapshot {
+    pub revision: u64,
     pub stats: Option<DiffStats>,
     /// A refresh is running or has been queued: the counts may be out of date.
     pub stale: bool,
@@ -458,7 +487,7 @@ impl Pending {
 /// Worker: take the most urgent queued job (oldest first within a priority)
 /// until the queue is empty. The worker count is decremented under the queue
 /// lock, so a job enqueued concurrently always finds a worker or starts one.
-async fn run_worker(queue: Arc<StdMutex<Queue>>) {
+async fn run_worker(queue: Arc<StdMutex<Queue>>, publications: Arc<Publications>) {
     loop {
         let job = {
             let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -480,24 +509,28 @@ async fn run_worker(queue: Arc<StdMutex<Queue>>) {
             }
         };
         let (workspace_id, job) = job;
-        run_job(workspace_id, job).await;
+        let published = run_job(workspace_id, job, &publications).await;
         queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
             .remove(&workspace_id);
+        // Let receivers see the settled queue, including any real follow-up.
+        if published {
+            publications.notify(workspace_id);
+        }
     }
 }
 
 /// Execute one refresh. The fingerprint is taken *before* the computation, so
 /// a write that lands during it is seen as a change by the next check.
-async fn run_job(workspace_id: Uuid, job: Pending) {
+async fn run_job(workspace_id: Uuid, job: Pending, publications: &Publications) -> bool {
     let slot = job.slot;
     let generation = job.generation;
     {
         let mut meta = slot.meta();
         if slot.generation.load(Ordering::Acquire) != generation {
-            return;
+            return false;
         }
         meta.refreshing = true;
     }
@@ -514,7 +547,7 @@ async fn run_job(workspace_id: Uuid, job: Pending) {
         if unchanged {
             meta.refreshing = false;
             tracing::trace!(%workspace_id, "diff stats fingerprint unchanged; no recompute");
-            return;
+            return false;
         }
     }
 
@@ -522,12 +555,14 @@ async fn run_job(workspace_id: Uuid, job: Pending) {
     let mut state = slot.state.clone().lock_owned().await;
     if slot.generation.load(Ordering::Acquire) != generation {
         slot.meta().refreshing = false;
-        return;
+        return false;
     }
     let result = (work.compute)().await;
-    match &result {
+    let published = match &result {
         Some(outcome) => {
-            if slot.record_published(generation, outcome, fingerprint, false) {
+            let accepted =
+                slot.record_published(publications, generation, outcome, fingerprint, false);
+            if accepted {
                 *state = Some(Entry {
                     outcome: outcome.clone(),
                     computed_at: Instant::now(),
@@ -535,19 +570,23 @@ async fn run_job(workspace_id: Uuid, job: Pending) {
                 });
                 tracing::debug!(%workspace_id, complete = outcome.complete, "diff stats refreshed");
             }
+            accepted
         }
         None => {
             let mut meta = slot.meta();
             if slot.generation.load(Ordering::Acquire) == generation {
-                *slot.last_known.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                meta.last_known = None;
+                meta.published_revision = None;
                 meta.last_failed = Some(Instant::now());
                 // Retry after the backoff even if the fingerprint is unchanged.
                 meta.dirty = true;
             }
             tracing::debug!(%workspace_id, "diff stats refresh failed; not cached");
+            false
         }
-    }
+    };
     slot.meta().refreshing = false;
+    published
 }
 
 #[derive(Default)]
@@ -561,6 +600,7 @@ struct Queue {
 }
 
 pub struct DiffStatsCache {
+    publications: Arc<Publications>,
     slots: Arc<DashMap<Uuid, Arc<Slot>>>,
     permits: Arc<Semaphore>,
     last_prune: StdMutex<Option<Instant>>,
@@ -571,12 +611,62 @@ pub struct DiffStatsCache {
 impl DiffStatsCache {
     pub fn new(concurrency: usize) -> Self {
         Self {
+            publications: Arc::new(Publications {
+                epoch: Uuid::new_v4(),
+                revision: AtomicU64::new(0),
+                sender: broadcast::channel(256).0,
+            }),
             slots: Arc::new(DashMap::new()),
             permits: Arc::new(Semaphore::new(concurrency)),
             last_prune: StdMutex::new(None),
             queue: Arc::default(),
             refresh_concurrency: COORDINATOR_REFRESH_CONCURRENCY,
         }
+    }
+
+    /// Revisions are comparable only within a coordinator instance.
+    pub fn epoch(&self) -> Uuid {
+        self.publications.epoch
+    }
+
+    /// Lower bound for a snapshot that intentionally omits counts (idle
+    /// workspace or missing container).
+    pub fn revision(&self) -> u64 {
+        self.publications.revision.load(Ordering::Acquire)
+    }
+
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<Uuid> {
+        self.publications.sender.subscribe()
+    }
+
+    // Read the counts and revision together. Both transports use the same
+    // stale flag for outstanding coordinator refreshes and worker turns.
+    fn snapshot(&self, id: Uuid, slot: &Slot) -> StatsSnapshot {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = slot.meta();
+        let worker_pending = meta
+            .worker_turn
+            .is_some_and(|(generation, _)| generation == slot.generation.load(Ordering::Acquire));
+        StatsSnapshot {
+            revision: meta.published_revision.unwrap_or_else(|| self.revision()),
+            stats: meta.last_known.clone(),
+            stale: worker_pending
+                || queue.pending.contains_key(&id)
+                || queue.in_flight.contains(&id),
+        }
+    }
+
+    pub(super) fn published(&self, id: Uuid) -> Option<PublishedStats> {
+        let slot = self.slots.get(&id)?;
+        let snapshot = self.snapshot(id, &slot);
+        let stats = snapshot.stats?;
+        Some(PublishedStats {
+            stats_revision: snapshot.revision,
+            stats_stale: snapshot.stale,
+            files_changed: stats.files_changed,
+            lines_added: stats.lines_added,
+            lines_removed: stats.lines_removed,
+        })
     }
 
     #[cfg(test)]
@@ -611,6 +701,7 @@ impl DiffStatsCache {
         // The leader's work outlives this caller: the task owns the slot lock
         // and the permit until the computation (and its blocking git work)
         // has finished and been published.
+        let publications = self.publications.clone();
         let permits = self.permits.clone();
         let leader = tokio::spawn(async move {
             let mut state = state;
@@ -619,12 +710,15 @@ impl DiffStatsCache {
             let result = compute.await;
 
             match &result {
-                Some(outcome) if slot.record_published(generation, outcome, None, false) => {
+                Some(outcome)
+                    if slot.record_published(&publications, generation, outcome, None, false) =>
+                {
                     *state = Some(Entry {
                         outcome: outcome.clone(),
                         computed_at: Instant::now(),
                         generation,
                     });
+                    publications.notify(workspace_id);
                     tracing::debug!(
                         %workspace_id,
                         complete = outcome.complete,
@@ -697,16 +791,16 @@ impl DiffStatsCache {
         }
     }
 
-    /// The slot's current generation; read it before a computation that will be
-    /// published with [`Self::store_if_current`].
+    /// Keep the slot alive during remote sync, even before its first view.
+    /// Otherwise pruning could reset the generation during computation.
+    fn pin_generation(&self, id: Uuid) -> (Arc<Slot>, u64) {
+        let slot = self.slots.entry(id).or_default().clone();
+        let generation = slot.generation.load(Ordering::Acquire);
+        (slot, generation)
+    }
+
     pub fn generation(&self, workspace_id: Uuid) -> u64 {
-        // Create the slot so an invalidation during the computation advances
-        // the generation that `store_if_current` later checks.
-        self.slots
-            .entry(workspace_id)
-            .or_default()
-            .generation
-            .load(Ordering::Acquire)
+        self.pin_generation(workspace_id).1
     }
 
     pub fn begin_worker_turn(&self, workspace_id: Uuid, ordinary: bool) -> WorkerDiffTurn {
@@ -735,8 +829,11 @@ impl DiffStatsCache {
         fingerprint: Option<Fingerprint>,
     ) -> Option<u64> {
         let slot = self.slots.entry(workspace_id).or_default().clone();
-        slot.record_published(generation, outcome, fingerprint, true)
-            .then_some(generation.wrapping_add(1))
+        if !slot.record_published(&self.publications, generation, outcome, fingerprint, true) {
+            return None;
+        }
+        self.publications.notify(workspace_id);
+        Some(generation.wrapping_add(1))
     }
 
     /// Recheck before using the worker's dirty set, and again after a commit.
@@ -852,37 +949,24 @@ impl DiffStatsCache {
         let action = decide(&view, running);
         // Defer routine running scans and allow the first turn to populate a
         // cold slot. Safety sweeps and failed/partial retries still win.
+        let worker_turn = slot.meta().worker_turn;
         if running
-            && let Some((expected, started)) = slot.meta().worker_turn
+            && let Some((expected, started)) = worker_turn
             && expected == generation
             && (matches!(action, Action::CheckFingerprint(_))
                 || (view.never_computed
                     && view.since_failed.is_none()
                     && started.elapsed() < SAFETY_TTL))
         {
-            return StatsSnapshot {
-                stats: slot.last_known(),
-                stale: true,
-            };
+            return self.snapshot(workspace_id, &slot);
         }
-        let (queued, in_flight) = {
-            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                queue.pending.contains_key(&workspace_id),
-                queue.in_flight.contains(&workspace_id),
-            )
-        };
         // A poll never queues a follow-up behind a refresh that is already
         // running (checked under the queue lock, so two racing polls cannot
         // both slip a job in); a genuine mutation does, through `note_changed`.
-        if action != Action::Skip && !in_flight {
+        if action != Action::Skip {
             self.enqueue_with(workspace_id, action, work(), Some(generation), true);
         }
-        let queued = queued || in_flight;
-        StatsSnapshot {
-            stats: slot.last_known(),
-            stale: view.refreshing || queued || action != Action::Skip,
-        }
+        self.snapshot(workspace_id, &slot)
     }
 
     /// Queue a job (one entry per workspace: a repeat keeps the stronger kind
@@ -946,7 +1030,7 @@ impl DiffStatsCache {
             }
         };
         if spawn_worker {
-            tokio::spawn(run_worker(self.queue.clone()));
+            tokio::spawn(run_worker(self.queue.clone(), self.publications.clone()));
         }
     }
 
@@ -1577,13 +1661,65 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn remote_publication_cannot_outlive_its_generation_during_pruning() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        let updates = cache.subscribe();
+        let (_slot, generation) = cache.pin_generation(id);
+        cache.maybe_prune();
+        assert_eq!(cache.slot_count(), 1);
+        cache.invalidate(id);
+        cache.store_if_current(id, generation, &outcome(4, true), None);
+        assert!(updates.is_empty());
+        assert!(cache.published(id).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summary_transports_agree_during_backoff_and_retry() {
+        let cache = DiffStatsCache::new(1);
+        let id = Uuid::new_v4();
+        cache.store_if_current(id, cache.generation(id), &outcome(3, false), None);
+        let snapshot = cache.plan_for_request(id, false, unreachable_work);
+        assert!(!snapshot.stale);
+        assert_eq!(cache.published(id).unwrap().stats_stale, snapshot.stale);
+
+        tokio::time::advance(INCOMPLETE_RETRY_AFTER).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let snapshot = cache.plan_for_request(id, false, || {
+            work(&calls, &calls, 5, Duration::from_secs(1))
+        });
+        assert!(snapshot.stale);
+        assert_eq!(cache.published(id).unwrap().stats_stale, snapshot.stale);
+    }
+
+    #[test]
+    fn snapshot_pairs_each_workspace_with_its_own_publication() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let publish = |id, files| {
+            cache.store_if_current(id, cache.generation(id), &outcome(files, true), None);
+            cache.revision()
+        };
+        let first = publish(id, 1);
+        let second = publish(id, 2);
+        let third = publish(other, 3);
+        let snapshot = cache.plan_for_request(id, false, unreachable_work);
+        assert!(first < second && second < third);
+        assert_eq!(snapshot.revision, second);
+        assert_eq!(snapshot.stats.unwrap().files_changed, 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn store_if_current_publishes_unless_invalidated() {
         let cache = DiffStatsCache::new(4);
         let id = Uuid::new_v4();
         let fp = Some(test_fingerprint(1));
+        let mut updates = cache.subscribe();
         let generation = cache.generation(id);
         cache.store_if_current(id, generation, &outcome(5, true), fp.clone());
+        assert_eq!(updates.try_recv().unwrap(), id);
         let snapshot = cache.plan_for_request(id, false, unreachable_work);
         assert_eq!(snapshot.stats.unwrap().files_changed, 5);
         assert!(!snapshot.stale);
@@ -1592,6 +1728,7 @@ mod tests {
         let stale_generation = cache.generation(id);
         cache.invalidate(id);
         cache.store_if_current(id, stale_generation, &outcome(9, true), fp);
+        assert!(updates.is_empty());
         let calls = Arc::new(AtomicUsize::new(0));
         let fp = Arc::new(AtomicUsize::new(0));
         let snapshot = cache.plan_for_request(id, false, || work(&calls, &fp, 6, Duration::ZERO));
@@ -1607,12 +1744,15 @@ mod tests {
         let fp = Arc::new(AtomicUsize::new(0));
         cache.plan_for_request(id, false, || work(&calls, &fp, 1, Duration::from_secs(5)));
         settle().await;
+        let mut updates = cache.subscribe();
         let turn = cache.begin_worker_turn(id, true);
         assert!(
             cache
                 .store_if_current(id, turn.generation, &outcome(7, true), None)
                 .is_some()
         );
+        assert_eq!(updates.try_recv().unwrap(), id);
+        assert_eq!(cache.published(id).unwrap().files_changed, 7);
         assert_eq!(
             cache
                 .plan_for_request(id, false, unreachable_work)
@@ -1625,6 +1765,7 @@ mod tests {
         let next = cache.plan_for_request(id, false, unreachable_work);
         assert_eq!(next.stats.unwrap().files_changed, 7);
         assert!(!next.stale);
+        assert!(updates.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1870,6 +2011,60 @@ mod tests {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_fingerprint_only_announces_the_follow_up() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let mut updates = cache.subscribe();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let mut first = work(&calls, &fp, 9, NOW);
+        first.fingerprint = Box::new(move || {
+            Box::pin(async move {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                None
+            })
+        });
+        cache.note_changed(id, first);
+        waiting.await.unwrap();
+        cache.note_changed(id, work(&calls, &fp, 2, NOW));
+        release.send(()).unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, id);
+        assert_eq!(cache.published(id).unwrap().files_changed, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(updates.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_refresh_notifies_without_a_poll_and_rejects_superseded_work() {
+        let cache = DiffStatsCache::new(4);
+        let id = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fp = Arc::new(AtomicUsize::new(0));
+        let mut updates = cache.subscribe();
+        let before = cache.revision();
+        cache.note_changed(id, work(&calls, &fp, 9, Duration::from_secs(1)));
+        settle().await;
+        cache.note_changed(id, work(&calls, &fp, 0, Duration::from_secs(1)));
+        let received = tokio::time::timeout(Duration::from_secs(5), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, id);
+        assert_eq!(cache.revision(), before + 1);
+        let stats = cache.published(id).unwrap();
+        assert_eq!(stats.stats_revision, cache.revision());
+        assert_eq!(stats.files_changed, 0);
+        assert!(!stats.stats_stale);
     }
 
     #[tokio::test(start_paused = true)]
