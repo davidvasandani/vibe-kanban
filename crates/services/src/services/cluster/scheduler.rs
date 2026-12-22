@@ -166,8 +166,9 @@ impl WorkerScheduler {
             .copied()
             .filter(|worker| !refusing_admission(worker))
             .collect();
+        let skipped_refusing = !accepting.is_empty() && accepting.len() < eligible.len();
         let pool = if accepting.is_empty() {
-            eligible
+            eligible.clone()
         } else {
             accepting
         };
@@ -199,7 +200,21 @@ impl WorkerScheduler {
         }
 
         // Nothing fits. Never refuse: take the most headroom (the least
-        // over-committed worker), then the largest known total memory.
+        // over-committed worker), then the largest known total memory. When
+        // refusing workers were set aside, say so: one of them may have had
+        // headroom.
+        let scope = if skipped_refusing {
+            let refusing_fit = eligible.iter().any(|worker| {
+                refusing_admission(worker) && heavy_fit(worker, peak, heavy_load).fits
+            });
+            if refusing_fit {
+                "no accepting worker had heavy headroom (workers refusing admission were skipped)"
+            } else {
+                "no accepting worker had heavy headroom"
+            }
+        } else {
+            "no worker had heavy headroom"
+        };
         let (worker, fit, _) = candidates
             .iter()
             .min_by(
@@ -221,7 +236,7 @@ impl WorkerScheduler {
         Ok(PlacementDecision {
             worker,
             reason: format!(
-                "no worker had heavy headroom; placed on {}, the least over-committed ({} GiB headroom after placement, {} GiB total, {} heavy already, peak {} GiB)",
+                "{scope}; placed on {}, the least over-committed ({} GiB headroom after placement, {} GiB total, {} heavy already, peak {} GiB)",
                 worker.hostname,
                 format_gib(fit.headroom_bytes),
                 fit.total_memory_bytes
@@ -1004,7 +1019,13 @@ mod tests {
             .place(&workers, "codex", None, HEAVY, &full, now)
             .unwrap();
         assert_eq!(decision.worker.id, workers[1].id, "{}", decision.reason);
-        assert!(decision.reason.starts_with("no worker had heavy headroom"));
+        assert!(
+            decision.reason.starts_with(
+                "no accepting worker had heavy headroom (workers refusing admission were skipped); placed on think5"
+            ),
+            "{}",
+            decision.reason
+        );
 
         // A refusing worker is still used when it is the only one.
         let only = [workers[0].clone()];

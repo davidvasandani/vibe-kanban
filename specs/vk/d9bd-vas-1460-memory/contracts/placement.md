@@ -22,6 +22,11 @@
 
 When total memory is unknown, `{T}` reads `unknown`.
 
+When accepting workers exist, workers refusing admission are left out of the
+heavy ranking. In that case the no-fit reason starts with `no accepting worker
+had heavy headroom`. If a refusing worker had headroom, it adds `(workers
+refusing admission were skipped)`.
+
 ## MCP
 
 - `get_repo` adds:

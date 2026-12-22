@@ -685,6 +685,7 @@ pub async fn update_workspace_affinity(
     let mut resumed_source_execution_id = None;
     let mut resuming_operation_id = None;
     let mut resumed_target_worker_id = None;
+    let mut resumed_constraints: Option<serde_json::Value> = None;
     if let Some((
         active_operation_id,
         stored_worker_id,
@@ -693,6 +694,7 @@ pub async fn update_workspace_affinity(
         source_execution_id,
         selected_worker_node_id,
         stale,
+        claimed_constraints,
     )) = sqlx::query_as::<
         _,
         (
@@ -703,11 +705,13 @@ pub async fn update_workspace_affinity(
             Option<Uuid>,
             Option<Uuid>,
             bool,
+            Option<sqlx::types::Json<serde_json::Value>>,
         ),
     >(
         r#"SELECT operation_id, requested_worker_node_id, run_on_coordinator,
                   restart_running, source_execution_id, selected_worker_node_id,
-                  updated_at <= datetime('now', '-10 minutes')
+                  updated_at <= datetime('now', '-10 minutes'),
+                  placement_constraints
            FROM workspace_affinity_operations
            WHERE workspace_id = ? AND status = 'claimed'"#,
     )
@@ -732,6 +736,7 @@ pub async fn update_workspace_affinity(
             resumed_source_execution_id = source_execution_id;
             resuming_operation_id = Some(active_operation_id);
             resumed_target_worker_id = selected_worker_node_id;
+            resumed_constraints = claimed_constraints.map(|value| value.0);
         } else {
             return Err(ApiError::Conflict(
                 "A server affinity migration is already in progress for this workspace".into(),
@@ -836,10 +841,14 @@ pub async fn update_workspace_affinity(
         })?;
         // The demand recorded at creation, or (for workspaces placed before
         // VAS-1460) the demand its repositories declare now.
+        // A resumed move keeps the demand its claim was scheduled with, so a
+        // repository setting changed meanwhile cannot alter what commits.
         let demand = match placement
             .placement_constraints
             .as_ref()
-            .and_then(|constraints| PlacementDemand::from_constraints(&constraints.0))
+            .map(|constraints| &constraints.0)
+            .or(resumed_constraints.as_ref())
+            .and_then(PlacementDemand::from_constraints)
         {
             Some(demand) => demand,
             None => PlacementDemand::from_repos(
