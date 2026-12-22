@@ -729,6 +729,17 @@
         "unsavedChanges": "Tienes cambios sin guardar",
         "discard": "Descartar",
         "confirmSwitch": "Tienes cambios sin guardar. ¿Estás seguro de que quieres cambiar de repositorio? Tus cambios se perderán."
+      },
+      "resourceClass": {
+        "label": "Clase de recursos del espacio de trabajo",
+        "helper": "Ubicación en un clúster de workers. Los repositorios pesados (por ejemplo, compilaciones grandes de Rust) solo se ubican en workers con memoria libre para otro espacio pesado; si ninguno tiene espacio, el espacio se inicia igualmente en el worker con más margen.",
+        "normal": "Normal",
+        "heavy": "Pesado",
+        "peak": {
+          "label": "Memoria máxima esperada (GiB)",
+          "helper": "Memoria máxima que necesita un espacio de trabajo de este repositorio. Déjalo vacío para usar el valor predeterminado de 10 GiB.",
+          "invalid": "La memoria máxima esperada debe ser un número positivo de GiB."
+        }
       }
     },
     "relay": {

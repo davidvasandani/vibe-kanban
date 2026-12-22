@@ -11,7 +11,12 @@ import { useAllOrganizationProjects } from '@/shared/hooks/useAllOrganizationPro
 import { getProjectRepoDefaults } from '@/shared/hooks/useProjectRepoDefaults';
 import { ApiError } from '@/shared/lib/api';
 import { defineModal } from '@/shared/lib/modals';
+import { RepoResourceClass } from 'shared/types';
 import type { Repo, UpdateRepo } from 'shared/types';
+import {
+  parseGibInput,
+  peakBytesToGibInput,
+} from '@/shared/lib/workspacePlacement';
 import { SearchableDropdownContainer } from '@/shared/components/ui-new/containers/SearchableDropdownContainer';
 import { FolderPickerDialog } from '@/shared/dialogs/shared/FolderPickerDialog';
 import { Button } from '@vibe/ui/components/Button';
@@ -37,6 +42,7 @@ import {
   SettingsInput,
   SettingsTextarea,
   SettingsCheckbox,
+  SettingsSelect,
   SettingsSaveBar,
 } from './SettingsComponents';
 import { useSettingsMachineClient } from './SettingsHostContext';
@@ -53,6 +59,9 @@ interface RepoScriptsFormState {
   copy_files: string;
   local_pipeline_artifacts: boolean;
   dev_server_script: string;
+  resource_class: RepoResourceClass;
+  /** Expected heavy peak as typed, in GiB; empty means the default. */
+  expected_peak_memory_gib: string;
 }
 
 function repoToFormState(repo: Repo): RepoScriptsFormState {
@@ -67,6 +76,10 @@ function repoToFormState(repo: Repo): RepoScriptsFormState {
     copy_files: repo.copy_files ?? '',
     local_pipeline_artifacts: repo.local_pipeline_artifacts,
     dev_server_script: repo.dev_server_script ?? '',
+    resource_class: repo.resource_class,
+    expected_peak_memory_gib: peakBytesToGibInput(
+      repo.expected_peak_memory_bytes
+    ),
   };
 }
 
@@ -346,6 +359,11 @@ export function ReposSettingsSection({
     setSuccess(false);
 
     try {
+      const peak = parseGibInput(draft.expected_peak_memory_gib);
+      if (!peak.ok) {
+        setError(t('settings.repos.resourceClass.peak.invalid'));
+        return;
+      }
       const updateData: UpdateRepo = {
         display_name: draft.display_name.trim() || null,
         default_working_dir: draft.default_working_dir.trim() || null,
@@ -357,6 +375,8 @@ export function ReposSettingsSection({
         local_pipeline_artifacts: draft.local_pipeline_artifacts,
         parallel_setup_script: draft.parallel_setup_script,
         dev_server_script: draft.dev_server_script.trim() || null,
+        resource_class: draft.resource_class,
+        expected_peak_memory_bytes: peak.bytes,
       };
 
       if (!machineClient) {
@@ -718,6 +738,42 @@ export function ReposSettingsSection({
                 updateDraft({ local_pipeline_artifacts: checked })
               }
             />
+
+            <SettingsField
+              label={t('settings.repos.resourceClass.label')}
+              description={t('settings.repos.resourceClass.helper')}
+            >
+              <SettingsSelect
+                value={draft.resource_class}
+                options={[
+                  {
+                    value: RepoResourceClass.normal,
+                    label: t('settings.repos.resourceClass.normal'),
+                  },
+                  {
+                    value: RepoResourceClass.heavy,
+                    label: t('settings.repos.resourceClass.heavy'),
+                  },
+                ]}
+                onChange={(value) => updateDraft({ resource_class: value })}
+              />
+            </SettingsField>
+
+            {draft.resource_class === RepoResourceClass.heavy && (
+              <SettingsField
+                label={t('settings.repos.resourceClass.peak.label')}
+                description={t('settings.repos.resourceClass.peak.helper')}
+              >
+                <SettingsInput
+                  value={draft.expected_peak_memory_gib}
+                  onChange={(value) =>
+                    updateDraft({ expected_peak_memory_gib: value })
+                  }
+                  placeholder="10"
+                  error={!parseGibInput(draft.expected_peak_memory_gib).ok}
+                />
+              </SettingsField>
+            )}
           </SettingsCard>
 
           <SettingsSaveBar

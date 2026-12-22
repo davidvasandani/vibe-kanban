@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use executors::actions::{ExecutorAction, ExecutorActionType};
 use serde::{Deserialize, Serialize};
@@ -196,6 +198,59 @@ impl WorkspacePlacement {
         .bind(workspace_id)
         .fetch_optional(pool)
         .await
+    }
+
+    /// Heavy workspaces currently counted against each worker (VAS-1460).
+    ///
+    /// A workspace counts when it is not archived, is still assigned to the
+    /// worker in a live placement state, its stored `placement_constraints`
+    /// say `heavy`, and it was placed since `since`, has a running (or
+    /// indeterminate) execution, or had an execution start or finish since
+    /// `since`. `exclude` leaves out a workspace being re-placed so it does
+    /// not count against itself.
+    pub async fn heavy_counts_by_worker(
+        pool: &SqlitePool,
+        since: DateTime<Utc>,
+        exclude: Option<Uuid>,
+    ) -> Result<HashMap<Uuid, u32>, sqlx::Error> {
+        // Stored timestamps use SQLite's `datetime()` text while the bound
+        // value is RFC 3339; `julianday` compares both formats correctly.
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            r#"
+            SELECT w.worker_node_id, COUNT(*)
+            FROM workspaces w
+            WHERE w.archived = FALSE
+              AND w.worker_node_id IS NOT NULL
+              AND w.placement_state IN ('reserved', 'provisioning', 'ready')
+              AND json_extract(w.placement_constraints, '$.resource_class') = 'heavy'
+              AND (?2 IS NULL OR w.id != ?2)
+              AND (
+                julianday(w.placed_at) >= julianday(?1)
+                OR EXISTS (
+                  SELECT 1
+                  FROM sessions s
+                  JOIN execution_processes ep ON ep.session_id = s.id
+                  WHERE s.workspace_id = w.id
+                    AND (
+                      ep.status IN ('running', 'indeterminate')
+                      OR julianday(ep.started_at) >= julianday(?1)
+                      OR julianday(ep.completed_at) >= julianday(?1)
+                    )
+                )
+              )
+            GROUP BY w.worker_node_id
+            "#,
+        )
+        .bind(since)
+        .bind(exclude)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(worker_node_id, count)| {
+                (worker_node_id, u32::try_from(count).unwrap_or(u32::MAX))
+            })
+            .collect())
     }
 
     pub async fn reserve(
@@ -2076,6 +2131,139 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn heavy_counts_cover_the_activity_window_archive_and_exclusion() {
+        use crate::models::session::{CreateSession, Session};
+
+        let pool = test_pool().await;
+        let now = Utc::now();
+        let worker_id = Uuid::new_v4();
+        WorkerNode::upsert_heartbeat(
+            &pool,
+            &UpsertWorkerNode {
+                id: worker_id,
+                hostname: "think5".into(),
+                worker_version: "1".into(),
+                vibe_version: "1".into(),
+                capabilities: serde_json::json!({}),
+                resource_snapshot: serde_json::json!({}),
+                labels: serde_json::json!({}),
+                mount_status: WorkerMountStatus::Healthy,
+                mount_message: None,
+                heartbeat_at: now,
+                lease_expires_at: now + chrono::Duration::seconds(30),
+            },
+        )
+        .await
+        .unwrap();
+        let heavy = serde_json::json!({"resource_class": "heavy"});
+        let normal = serde_json::json!({"resource_class": "normal"});
+
+        let place = |constraints: serde_json::Value| {
+            let pool = pool.clone();
+            async move {
+                let workspace = Workspace::create(
+                    &pool,
+                    &CreateWorkspace {
+                        branch: format!("vk/heavy-{}", Uuid::new_v4()),
+                        name: None,
+                    },
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    WorkspacePlacement::reserve(
+                        &pool,
+                        workspace.id,
+                        worker_id,
+                        None,
+                        Some(&constraints),
+                        Some("automatic"),
+                    )
+                    .await
+                    .unwrap()
+                );
+                workspace.id
+            }
+        };
+        let age = |id: Uuid, hours: i64| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE workspaces SET placed_at = datetime('now', ?) WHERE id = ?")
+                    .bind(format!("-{hours} hours"))
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let since = now - chrono::Duration::hours(2);
+        let count = || {
+            let pool = pool.clone();
+            async move {
+                WorkspacePlacement::heavy_counts_by_worker(&pool, since, None)
+                    .await
+                    .unwrap()
+                    .get(&worker_id)
+                    .copied()
+                    .unwrap_or(0)
+            }
+        };
+
+        // Recently placed heavy workspace counts; a normal one never does.
+        let fresh = place(heavy.clone()).await;
+        place(normal).await;
+        assert_eq!(count().await, 1);
+
+        // Placed long ago with no activity: no longer counts.
+        let stale = place(heavy.clone()).await;
+        age(stale, 5).await;
+        assert_eq!(count().await, 1);
+
+        // An old placement with a running execution counts again.
+        let session_id = Uuid::new_v4();
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: None,
+                name: None,
+            },
+            session_id,
+            stale,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO execution_processes (id, session_id, run_reason, status, started_at)
+             VALUES (?, ?, 'codingagent', 'running', datetime('now', '-4 hours'))",
+        )
+        .bind(Uuid::new_v4())
+        .bind(session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count().await, 2);
+
+        // Exclusion leaves out the workspace being re-placed.
+        assert_eq!(
+            WorkspacePlacement::heavy_counts_by_worker(&pool, since, Some(fresh))
+                .await
+                .unwrap()
+                .get(&worker_id)
+                .copied(),
+            Some(1)
+        );
+
+        // Archived workspaces never count.
+        sqlx::query("UPDATE workspaces SET archived = TRUE WHERE id = ?")
+            .bind(fresh)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 1);
     }
 
     #[tokio::test]

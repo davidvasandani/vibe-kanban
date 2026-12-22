@@ -1480,6 +1480,8 @@ mod tests {
             copy_files: None,
             parallel_setup_script: false,
             local_pipeline_artifacts: false,
+            resource_class: Default::default(),
+            expected_peak_memory_bytes: None,
             dev_server_script: None,
             default_target_branch: None,
             default_working_dir: None,

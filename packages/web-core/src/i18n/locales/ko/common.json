@@ -123,7 +123,11 @@
       "confirmAction": "중지, 마이그레이션 및 재시작",
       "updated": "서버 선호도가 업데이트되었습니다",
       "updateFailed": "서버 선호도를 업데이트하지 못했습니다",
-      "restartFailed": "선호도는 변경되었지만 작업을 다시 시작하지 못했습니다"
+      "restartFailed": "선호도는 변경되었지만 작업을 다시 시작하지 못했습니다",
+      "resourceClass": "리소스 클래스",
+      "resourceClassHeavy": "무거움 ({{peak}} GiB)",
+      "resourceClassNormal": "일반",
+      "placementReason": "배치 이유"
     },
     "title": "워크스페이스",
     "searchPlaceholder": "검색...",

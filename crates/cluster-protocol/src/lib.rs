@@ -140,6 +140,11 @@ pub struct ResourceSnapshot {
     pub cpu_count: u32,
     pub load_1m: f64,
     pub available_memory_bytes: u64,
+    /// `MemTotal` from `/proc/meminfo`. `None` when unreadable or when an
+    /// older worker omits the field: unknown, never zero, so the scheduler
+    /// skips memory checks that depend on it.
+    #[serde(default)]
+    pub total_memory_bytes: Option<u64>,
     pub active_execution_count: u32,
     /// `full avg60` of `/proc/pressure/memory`, in percent of wall time.
     #[serde(default)]
@@ -643,6 +648,28 @@ mod tests {
             )]),
         };
         assert!(oversized.validate_size().is_err());
+    }
+
+    #[test]
+    fn a_snapshot_from_an_older_worker_has_unknown_total_memory() {
+        // Workers and coordinator deploy independently; a worker built before
+        // `total_memory_bytes` existed must still register, and its total
+        // must read as unknown (None), never as zero.
+        let snapshot: ResourceSnapshot = serde_json::from_value(serde_json::json!({
+            "cpu_count": 6,
+            "load_1m": 0.5,
+            "available_memory_bytes": 1024,
+            "active_execution_count": 0
+        }))
+        .unwrap();
+        assert_eq!(snapshot.total_memory_bytes, None);
+
+        let reported = ResourceSnapshot {
+            total_memory_bytes: Some(16 << 30),
+            ..snapshot
+        };
+        let value = serde_json::to_value(&reported).unwrap();
+        assert_eq!(value["total_memory_bytes"], serde_json::json!(16u64 << 30));
     }
 
     #[test]

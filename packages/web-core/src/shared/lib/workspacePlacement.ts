@@ -24,3 +24,65 @@ export function serializeWorkspacePlacement(
       selection === AUTOMATIC_PLACEMENT ? null : selection,
   };
 }
+
+export const BYTES_PER_GIB = 1024 ** 3;
+
+export type ResourceClassName = 'normal' | 'heavy';
+
+export interface PlacementDemandSummary {
+  resourceClass: ResourceClassName;
+  /** Expected peak in GiB; only set for heavy demand. */
+  peakGib: number | null;
+}
+
+/**
+ * Reads the demand the scheduler stored in `placement_constraints`
+ * (VAS-1460). Returns null for placements recorded before demand existed or
+ * for any shape this client does not recognise, so the UI shows nothing
+ * rather than guessing.
+ */
+export function describePlacementConstraints(
+  constraints: unknown
+): PlacementDemandSummary | null {
+  if (!constraints || typeof constraints !== 'object') return null;
+  const record = constraints as Record<string, unknown>;
+  const resourceClass = record.resource_class;
+  if (resourceClass === 'normal') {
+    return { resourceClass, peakGib: null };
+  }
+  if (resourceClass === 'heavy') {
+    const peak = record.expected_peak_memory_bytes;
+    return {
+      resourceClass,
+      peakGib:
+        typeof peak === 'number' && Number.isFinite(peak) && peak > 0
+          ? peak / BYTES_PER_GIB
+          : null,
+    };
+  }
+  return null;
+}
+
+/** GiB with at most one decimal, without a trailing `.0`. */
+export function formatGib(gib: number): string {
+  return String(Math.round(gib * 10) / 10);
+}
+
+/** A repo's stored peak (bytes) as the GiB text shown in settings. */
+export function peakBytesToGibInput(bytes: number | null): string {
+  return bytes === null ? '' : formatGib(bytes / BYTES_PER_GIB);
+}
+
+/**
+ * Parses the settings GiB field. Empty means "use the default" (null);
+ * anything that is not a positive finite number is invalid.
+ */
+export function parseGibInput(
+  text: string
+): { ok: true; bytes: number | null } | { ok: false } {
+  const trimmed = text.trim();
+  if (trimmed === '') return { ok: true, bytes: null };
+  const gib = Number(trimmed);
+  if (!Number.isFinite(gib) || gib <= 0) return { ok: false };
+  return { ok: true, bytes: Math.round(gib * BYTES_PER_GIB) };
+}

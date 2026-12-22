@@ -14,6 +14,7 @@ fn generate_types_content() -> String {
         db::models::workspace_creation_progress::WorkspaceCreationPhase::decl(),
         db::models::workspace_creation_progress::WorkspaceCreationProgress::decl(),
         db::models::repo::Repo::decl(),
+        db::models::repo::RepoResourceClass::decl(),
         db::models::project::Project::decl(),
         db::models::repo::UpdateRepo::decl(),
         db::models::repo::SearchResult::decl(),

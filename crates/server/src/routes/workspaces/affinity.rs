@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{Extension, Json, extract::State, response::Json as ResponseJson};
 use chrono::Utc;
@@ -24,7 +24,10 @@ use executors::{
     profile::ExecutorConfig,
 };
 use serde::{Deserialize, Serialize};
-use services::services::container::ContainerService;
+use services::services::{
+    cluster::{PlacementDemand, demand::HEAVY_ACTIVITY_WINDOW},
+    container::ContainerService,
+};
 use ts_rs::TS;
 use utils::response::ApiResponse;
 use uuid::Uuid;
@@ -807,25 +810,52 @@ pub async fn update_workspace_affinity(
         .as_ref()
         .map(executor_config)
         .transpose()?;
+    let mut scheduled_reason = None;
     let scheduled_target_worker_node_id = if intent == AffinityIntent::Coordinator {
         None
     } else {
-        let workers = WorkerNode::fetch_all(pool).await?;
         let config = config.as_ref().ok_or_else(|| {
             ApiError::Conflict(
                 "No coding-agent execution exists to determine worker capabilities".into(),
             )
         })?;
-        let selected = deployment
+        // The demand recorded at creation, or (for workspaces placed before
+        // VAS-1460) the demand its repositories declare now.
+        let demand = match placement
+            .placement_constraints
+            .as_ref()
+            .and_then(|constraints| PlacementDemand::from_constraints(&constraints.0))
+        {
+            Some(demand) => demand,
+            None => PlacementDemand::from_repos(
+                &WorkspaceRepo::find_repos_for_workspace(pool, workspace.id).await?,
+            ),
+        };
+        let now = Utc::now();
+        let workers = WorkerNode::fetch_all(pool).await?;
+        let heavy_load = if demand.is_heavy() && intent.requested_worker_node_id().is_none() {
+            WorkspacePlacement::heavy_counts_by_worker(
+                pool,
+                now - HEAVY_ACTIVITY_WINDOW,
+                Some(workspace.id),
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
+        let decision = deployment
             .worker_scheduler()
-            .select(
+            .place(
                 &workers,
                 &config.profile_id().to_string(),
                 intent.requested_worker_node_id(),
-                Utc::now(),
+                demand,
+                &heavy_load,
+                now,
             )
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        Some(selected.id)
+        scheduled_reason = Some(decision.reason);
+        Some(decision.worker.id)
     };
     let target_worker_node_id = resumed_target_worker_id.or(scheduled_target_worker_node_id);
     let changes_effective_target = match target_worker_node_id {
@@ -1140,10 +1170,10 @@ pub async fn update_workspace_affinity(
                 placement.worker_node_id,
                 worker_node_id,
                 intent.requested_worker_node_id(),
-                if intent.requested_worker_node_id().is_some() {
-                    "manual worker affinity update"
+                &if intent.requested_worker_node_id().is_some() {
+                    "manual worker affinity update".to_owned()
                 } else {
-                    "automatic worker affinity update"
+                    automatic_affinity_reason(scheduled_reason.as_deref())
                 },
             )
             .await?
@@ -1279,6 +1309,16 @@ pub async fn update_workspace_affinity(
             }
             Err(error)
         }
+    }
+}
+
+/// The reason recorded for an automatic affinity move: the scheduler's own
+/// account when it chose the worker in this request, otherwise (a resumed
+/// operation) the generic label.
+fn automatic_affinity_reason(scheduled: Option<&str>) -> String {
+    match scheduled {
+        Some(reason) => format!("automatic worker affinity update: {reason}"),
+        None => "automatic worker affinity update".to_owned(),
     }
 }
 

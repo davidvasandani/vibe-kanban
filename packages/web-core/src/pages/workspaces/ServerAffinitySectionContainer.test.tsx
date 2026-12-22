@@ -20,15 +20,22 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) =>
-      ({
-        'workspaces.serverAffinity.current': 'Current server',
-        'workspaces.serverAffinity.runOn': 'Run on',
-        'workspaces.serverAffinity.automatic': 'Automatic placement',
-        'workspaces.serverAffinity.coordinator': 'Coordinator',
-        'workspaces.serverAffinity.unavailable': 'Unavailable',
-        'workspaces.serverAffinity.updated': 'Server affinity updated',
-      })[key] ?? key,
+    t: (key: string, options?: Record<string, string>) =>
+      (
+        ({
+          'workspaces.serverAffinity.current': 'Current server',
+          'workspaces.serverAffinity.resourceClass': 'Resource class',
+          'workspaces.serverAffinity.resourceClassHeavy':
+            'Heavy ({{peak}} GiB)',
+          'workspaces.serverAffinity.resourceClassNormal': 'Normal',
+          'workspaces.serverAffinity.placementReason': 'Placement reason',
+          'workspaces.serverAffinity.runOn': 'Run on',
+          'workspaces.serverAffinity.automatic': 'Automatic placement',
+          'workspaces.serverAffinity.coordinator': 'Coordinator',
+          'workspaces.serverAffinity.unavailable': 'Unavailable',
+          'workspaces.serverAffinity.updated': 'Server affinity updated',
+        }) as Record<string, string>
+      )[key]?.replace('{{peak}}', options?.peak ?? '') ?? key,
   }),
 }));
 
@@ -191,5 +198,36 @@ describe('ServerAffinitySectionContainer', () => {
       restart_running: false,
       operation_id: null,
     });
+  });
+
+  it('shows the resource class and the scheduler reason verbatim', async () => {
+    const reason =
+      'heavy workspace (peak 12.0 GiB): think3 had the most memory headroom (20.1 GiB after placement, 1 heavy already)';
+    mocks.getPlacement.mockResolvedValue({
+      workspace_id: workspaceId,
+      worker_node_id: workerId,
+      placement_state: WorkspacePlacementState.ready,
+      placed_at: '2026-12-22T00:00:00Z',
+      placement_reason: reason,
+      requested_worker_node_id: null,
+      placement_constraints: {
+        resource_class: 'heavy',
+        expected_peak_memory_bytes: 12 * 1024 ** 3,
+      },
+    });
+
+    await renderContainer();
+
+    expect(container.textContent).toContain('Resource class');
+    expect(container.textContent).toContain('Heavy (12 GiB)');
+    expect(container.textContent).toContain('Placement reason');
+    expect(container.textContent).toContain(reason);
+  });
+
+  it('shows no resource class for placements recorded before demand existed', async () => {
+    await renderContainer();
+
+    expect(container.textContent).not.toContain('Resource class');
+    expect(container.textContent).toContain('automatic worker affinity update');
   });
 });

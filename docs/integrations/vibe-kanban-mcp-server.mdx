@@ -155,10 +155,11 @@ When `create_issue` omits `pipeline_ids`, it attaches the same default pipelines
 | Tool | Purpose | Required Parameters | Optional Parameters | Returns |
 |------|---------|-------------------|-------------------|---------|
 | `list_repos` | List all repositories | None | None | List of repositories with IDs and names |
-| `get_repo` | Get repository details including scripts | `repo_id` | None | Repository info with setup, cleanup, and dev server scripts |
+| `get_repo` | Get repository details including scripts | `repo_id` | None | Repository info with setup, cleanup, and dev server scripts, plus its cluster resource class and expected peak memory |
 | `update_setup_script` | Update a repository's setup script | `repo_id`<br/>`script` | None | Update confirmation |
 | `update_cleanup_script` | Update a repository's cleanup script | `repo_id`<br/>`script` | None | Update confirmation |
 | `update_dev_server_script` | Update a repository's dev server script | `repo_id`<br/>`script` | None | Update confirmation |
+| `update_repo_resource_class` | Set a repository's cluster resource class. Workspaces of a `heavy` repository are placed only on workers with memory headroom for another heavy workspace. Placement never fails because of this; if no worker fits, the one with the most headroom is used and the reason is recorded | `repo_id`<br/>`resource_class` (`normal` or `heavy`) | `expected_peak_memory_gib` (default 10) | The saved class and peak |
 
 ### Workspace Management
 

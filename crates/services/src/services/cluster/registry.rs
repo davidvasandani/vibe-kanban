@@ -331,6 +331,7 @@ mod tests {
                 cpu_count: 8,
                 load_1m: 0.5,
                 available_memory_bytes: 1024,
+                total_memory_bytes: Some(4096),
                 active_execution_count: 0,
                 memory_pressure_full_avg60: None,
                 io_pressure_full_avg60: None,

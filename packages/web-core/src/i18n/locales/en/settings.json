@@ -750,6 +750,17 @@
         "unsavedChanges": "You have unsaved changes",
         "discard": "Discard",
         "confirmSwitch": "You have unsaved changes. Are you sure you want to switch repositories? Your changes will be lost."
+      },
+      "resourceClass": {
+        "label": "Workspace resource class",
+        "helper": "Placement in a worker cluster. Heavy repositories (large Rust builds, for example) are only placed on workers with memory headroom for another heavy workspace; if none has room, the workspace still starts on the worker with the most headroom.",
+        "normal": "Normal",
+        "heavy": "Heavy",
+        "peak": {
+          "label": "Expected peak memory (GiB)",
+          "helper": "Peak memory one workspace of this repository needs. Leave empty for the default of 10 GiB.",
+          "invalid": "Expected peak memory must be a positive number of GiB."
+        }
       }
     },
     "cliTools": {

@@ -123,7 +123,11 @@
       "confirmAction": "停止、移行、再開",
       "updated": "サーバーアフィニティを更新しました",
       "updateFailed": "サーバーアフィニティを更新できませんでした",
-      "restartFailed": "アフィニティは変更されましたが、タスクを再開できませんでした"
+      "restartFailed": "アフィニティは変更されましたが、タスクを再開できませんでした",
+      "resourceClass": "リソースクラス",
+      "resourceClassHeavy": "重い ({{peak}} GiB)",
+      "resourceClassNormal": "通常",
+      "placementReason": "配置の理由"
     },
     "title": "ワークスペース",
     "searchPlaceholder": "検索...",

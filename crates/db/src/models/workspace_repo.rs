@@ -6,7 +6,7 @@ use sqlx::{FromRow, SqlitePool};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use super::repo::Repo;
+use super::repo::{Repo, RepoResourceClass};
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize, TS)]
 pub struct WorkspaceRepo {
@@ -123,6 +123,8 @@ impl WorkspaceRepo {
                       r.default_target_branch,
                       r.default_working_dir,
                       r.local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                      r.resource_class as "resource_class!: RepoResourceClass",
+                      r.expected_peak_memory_bytes,
                       r.created_at as "created_at!: DateTime<Utc>",
                       r.updated_at as "updated_at!: DateTime<Utc>"
                FROM repos r
@@ -153,6 +155,8 @@ impl WorkspaceRepo {
                       r.default_target_branch,
                       r.default_working_dir,
                       r.local_pipeline_artifacts as "local_pipeline_artifacts!: bool",
+                      r.resource_class as "resource_class!: RepoResourceClass",
+                      r.expected_peak_memory_bytes,
                       r.created_at as "created_at!: DateTime<Utc>",
                       r.updated_at as "updated_at!: DateTime<Utc>",
                       wr.target_branch
@@ -182,6 +186,8 @@ impl WorkspaceRepo {
                     default_target_branch: row.default_target_branch,
                     default_working_dir: row.default_working_dir,
                     local_pipeline_artifacts: row.local_pipeline_artifacts,
+                    resource_class: row.resource_class,
+                    expected_peak_memory_bytes: row.expected_peak_memory_bytes,
                     created_at: row.created_at,
                     updated_at: row.updated_at,
                 },
