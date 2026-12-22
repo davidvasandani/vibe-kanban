@@ -189,6 +189,7 @@ pub struct WorkerJob {
     /// Process-group id of the spawned child (its leader's pid), 0 before
     /// spawn. Kept after the leader is reaped so stragglers can be killed.
     leader_pid: AtomicU32,
+    start_checkpoint: RwLock<Option<bool>>,
 }
 
 struct PreparedMcpConfig {
@@ -498,6 +499,7 @@ impl ExecutionSupervisor {
                     quiesced_by: Mutex::new(None),
                     output_seen: AtomicBool::new(false),
                     leader_pid: AtomicU32::new(0),
+                    start_checkpoint: RwLock::new(summary.process_started),
                 }),
             );
         }
@@ -731,12 +733,14 @@ impl ExecutionSupervisor {
             quiesced_by: Mutex::new(None),
             output_seen: AtomicBool::new(false),
             leader_pid: AtomicU32::new(0),
+            start_checkpoint: RwLock::new(None),
         });
         jobs.insert(dispatch.execution_id, job.clone());
         drop(admission);
         drop(jobs);
-        job.persist().await;
-
+        // Finish publishing and starting the admitted job even if the
+        // coordinator drops the HTTP response before the first checkpoint.
+        let (checkpointed, checkpoint) = tokio::sync::oneshot::channel();
         let running_job = job.clone();
         let limits = JobLimits {
             diff: dispatch.diff_targets.map(|targets| TurnDiff {
@@ -758,6 +762,8 @@ impl ExecutionSupervisor {
                 }
             }
             let _guard = RunGuard(running_job.clone());
+            running_job.persist().await;
+            let _ = checkpointed.send(());
             run_job(
                 running_job,
                 action,
@@ -769,6 +775,7 @@ impl ExecutionSupervisor {
             )
             .await;
         });
+        let _ = checkpoint.await;
         Ok(DispatchAccepted {
             execution_id: dispatch.execution_id,
             worker_job_id,
@@ -1339,6 +1346,7 @@ impl WorkerJob {
             state: self.state.read().await.clone(),
             last_sequence: journal.last_sequence(),
             terminal: journal.terminal_evidence().cloned(),
+            process_started: *self.start_checkpoint.read().await,
         }
     }
 
@@ -1481,6 +1489,7 @@ async fn run_job(
     let (mut child, mut exit_signal, mcp_refresh) = match spawned {
         Ok(spawned) => spawned,
         Err(error) => {
+            *job.start_checkpoint.write().await = Some(false);
             finish_failed(&job, None, format!("failed to start process: {error}")).await;
             return;
         }
@@ -1492,12 +1501,14 @@ async fn run_job(
         // Serialized with cancellation and the reaper: a job they already
         // ended must not be revived by a spawn that returned late.
         let _cancellation = job.cancellation_guard().await;
+        *job.start_checkpoint.write().await = Some(true);
         if job.state().await.is_terminal() {
             tracing::warn!(
                 execution_id = %job.execution_id,
                 "spawn returned after the execution ended; killing the late child"
             );
             let _ = child.kill().await;
+            job.persist().await;
             return;
         }
         *job.child.lock().await = Some(child);
@@ -3021,6 +3032,7 @@ mod tests {
             quiesced_by: Mutex::new(None),
             output_seen: AtomicBool::new(false),
             leader_pid: AtomicU32::new(0),
+            start_checkpoint: RwLock::new(None),
         });
         supervisor.jobs.write().await.insert(execution_id, job);
 
@@ -3877,12 +3889,46 @@ mod tests {
         refusing.store(true, Ordering::Release);
         assert!(supervisor.pressure_status().admission_refusing);
         assert!(supervisor.dispatch(accepted).await.is_ok());
-        let refused = supervisor
-            .dispatch(dispatch(&workspace, "new-under-pressure", "true"))
-            .await
-            .unwrap_err();
+        let command = dispatch(
+            &workspace,
+            "new-under-pressure",
+            "echo received >> intended-receipt",
+        );
+        let execution_id = command.execution_id;
+        let refused = supervisor.dispatch(command.clone()).await.unwrap_err();
         assert!(matches!(refused, ExecutionError::UnderPressure(_)));
-        assert!(refused.to_string().contains("io pressure"), "{refused}");
+        assert!(refused.to_string().contains("io pressure"));
+        assert!(
+            !supervisor
+                .inventory()
+                .await
+                .iter()
+                .any(|job| job.execution_id == execution_id)
+        );
+        assert!(!workspace.join("intended-receipt").exists());
+
+        refusing.store(false, Ordering::Release);
+        // Discard the initial acknowledgement, then retry the exact request.
+        let _ = supervisor.dispatch(command.clone()).await.unwrap();
+        let duplicate = supervisor.dispatch(command).await.unwrap();
+        let summary = wait_terminal(&supervisor, execution_id).await;
+        assert_eq!(summary.worker_job_id, duplicate.worker_job_id);
+        assert_eq!(summary.process_started, Some(true));
+        assert_eq!(
+            fs::read_to_string(workspace.join("intended-receipt")).unwrap(),
+            "received\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_job_can_fail_before_the_process_starts() {
+        let (_temp, supervisor, workspace) = fixture();
+        let mut request = dispatch(&workspace, "missing-agent", "");
+        request.action = json!({"program": workspace.join("missing-program"), "args": []});
+        let accepted = supervisor.dispatch(request).await.unwrap();
+        let evidence = wait_terminal(&supervisor, accepted.execution_id).await;
+        assert_eq!(evidence.state, JobState::Failed);
+        assert_eq!(evidence.process_started, Some(false));
     }
 
     fn reaping(supervisor: ExecutionSupervisor, window: Duration) -> ExecutionSupervisor {
@@ -3990,6 +4036,7 @@ mod tests {
             quiesced_by: Mutex::new(None),
             output_seen: AtomicBool::new(false),
             leader_pid: AtomicU32::new(0),
+            start_checkpoint: RwLock::new(None),
         });
         let reaper = tokio::spawn(reap_if_silent(
             job.clone(),
@@ -4107,6 +4154,7 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         let store = RecoveryStore::new(temp.path().join("state")).await.unwrap();
         let active = JobSummary {
+            process_started: Some(false),
             execution_id: Uuid::new_v4(),
             worker_job_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
@@ -4117,6 +4165,7 @@ mod tests {
         };
         let terminal_evidence = terminal_evidence(TerminalState::Completed, Some(0), None);
         let completed = JobSummary {
+            process_started: Some(true),
             execution_id: Uuid::new_v4(),
             worker_job_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),

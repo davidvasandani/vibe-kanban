@@ -47,6 +47,7 @@ enum StartFailure {
     LaunchFailed,
     /// Handed to a worker whose acceptance never came back.
     WorkerUnconfirmed,
+    WorkerRefused,
     /// The turn starts, but neither the response nor its launch evidence has
     /// been recorded yet when the caller gives up.
     LostResponseUnrecorded,
@@ -64,6 +65,7 @@ struct FakeState {
     start_failures: Vec<StartFailure>,
     /// Prompts of every turn actually started.
     starts: Vec<(Uuid, String)>,
+    worker_confirmed: HashSet<Uuid>,
 }
 
 struct FakeBackend {
@@ -194,6 +196,24 @@ impl DeliveryBackend for FakeBackend {
         self.state().queued.contains(&session_id)
     }
 
+    fn worker_start(
+        &self,
+        job: ExecutionWorkerJob,
+        _workspace_id: Uuid,
+    ) -> BoxFuture<'_, WorkerStart> {
+        Box::pin(async move {
+            if self
+                .state()
+                .worker_confirmed
+                .contains(&job.execution_process_id)
+            {
+                WorkerStart::Confirmed
+            } else {
+                WorkerStart::Pending
+            }
+        })
+    }
+
     fn start_follow_up(
         &self,
         session_id: Uuid,
@@ -213,7 +233,11 @@ impl DeliveryBackend for FakeBackend {
             }
             let unstarted = matches!(
                 failure,
-                Some(StartFailure::LaunchFailed | StartFailure::WorkerUnconfirmed)
+                Some(
+                    StartFailure::LaunchFailed
+                        | StartFailure::WorkerUnconfirmed
+                        | StartFailure::WorkerRefused
+                )
             );
             let status = if unstarted {
                 ExecutionProcessStatus::Failed
@@ -224,7 +248,10 @@ impl DeliveryBackend for FakeBackend {
             if failure == Some(StartFailure::LaunchFailed) {
                 return Err("executable not found".into());
             }
-            if failure == Some(StartFailure::WorkerUnconfirmed) {
+            if matches!(
+                failure,
+                Some(StartFailure::WorkerUnconfirmed | StartFailure::WorkerRefused)
+            ) {
                 // No worker_nodes fixture: relax the FK for this one insert.
                 sqlx::query("PRAGMA foreign_keys = OFF")
                     .execute(&self.pool)
@@ -245,6 +272,12 @@ impl DeliveryBackend for FakeBackend {
                     .execute(&self.pool)
                     .await
                     .unwrap();
+                if failure == Some(StartFailure::WorkerRefused) {
+                    sqlx::query("UPDATE execution_worker_jobs SET dispatch_state = 'failed', coordinator_id = ?, \
+                                 recovery_checkpoint = 'refused' WHERE execution_process_id = ?")
+                        .bind(Uuid::new_v4()).bind(id).execute(&self.pool).await.unwrap();
+                    return Err("worker refused before execution: simulated I/O pressure".into());
+                }
                 return Err("worker acceptance timed out".into());
             }
             if failure == Some(StartFailure::LostResponseUnrecorded) {
@@ -367,6 +400,14 @@ impl DeliveryBackend for std::sync::Arc<FakeBackend> {
     fn has_queued_message(&self, id: Uuid) -> bool {
         (**self).has_queued_message(id)
     }
+    fn worker_start(
+        &self,
+        job: ExecutionWorkerJob,
+        workspace_id: Uuid,
+    ) -> BoxFuture<'_, WorkerStart> {
+        self.as_ref().worker_start(job, workspace_id)
+    }
+
     fn start_follow_up(&self, id: Uuid, prompt: String) -> BoxFuture<'_, Result<Uuid, String>> {
         (**self).start_follow_up(id, prompt)
     }
@@ -2364,6 +2405,11 @@ async fn guarded_reply_delivers_once_to_the_exact_completed_turn() {
     let (_, session) = fx.linked_workspace().await;
     let turn = fx.waiting(session).await;
     let request = guarded_reply(&fx, session);
+    fx.dispatcher
+        .create_comment_for_turn(request.clone(), Some(turn))
+        .await
+        .unwrap();
+    fx.dispatcher.sweep().await.unwrap();
     for _ in 0..2 {
         let (_, _, delivery) = fx
             .dispatcher
@@ -2376,6 +2422,243 @@ async fn guarded_reply_delivers_once_to_the_exact_completed_turn() {
         );
     }
     assert_eq!(fx.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_replies_keep_a_saved_receipt_for_an_unavailable_session() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let missing = Uuid::new_v4();
+    let request = guarded_reply(&fx, missing);
+    let (_, _, receipt) = fx
+        .dispatcher
+        .create_comment_for_turn(request.clone(), Some(turn))
+        .await
+        .unwrap();
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.state, IssueCommentDeliveryState::NoTarget);
+    assert_eq!(receipt.expected_session_id, Some(missing));
+    assert_eq!(receipt.session_id, None);
+    let mut redirected = request;
+    redirected.target_session_id = Some(session);
+    assert!(matches!(
+        fx.dispatcher
+            .create_comment_for_turn(redirected, Some(turn))
+            .await,
+        Err(DeliveryError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn guarded_local_spawn_error_closes_the_receipt() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    let id = request.comment_id.unwrap();
+    fx.backend.state().start_failures = vec![StartFailure::LaunchFailed];
+    fx.dispatcher
+        .create_comment_for_turn(request, Some(turn))
+        .await
+        .unwrap();
+    fx.dispatcher.sweep().await.unwrap();
+    let receipt = IssueCommentDelivery::find_by_comment_id(&fx.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, IssueCommentDeliveryState::Failed);
+    assert!(receipt.execution_process_id.is_some());
+}
+
+#[tokio::test]
+async fn guarded_worker_refusal_preserves_the_comment_and_failed_execution() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    fx.backend.state().start_failures = vec![StartFailure::WorkerRefused];
+
+    fx.dispatcher
+        .create_comment_for_turn(request.clone(), Some(turn))
+        .await
+        .unwrap();
+    fx.dispatcher.sweep().await.unwrap();
+    let (comment, _, row) = fx
+        .dispatcher
+        .create_comment_for_turn(request.clone(), Some(turn))
+        .await
+        .unwrap();
+    let row = row.unwrap();
+    assert_eq!(Some(comment.id), request.comment_id);
+    assert_eq!(row.state, IssueCommentDeliveryState::Failed);
+    assert_eq!(row.reason, Some(IssueCommentDeliveryReason::StartFailed));
+    assert!(row.execution_process_id.is_some());
+    assert_eq!(row.attempt_count, 1);
+    assert!(fx.starts().is_empty());
+}
+
+#[tokio::test]
+async fn guarded_lost_worker_ack_reconciles_after_restart_without_sending_to_sibling() {
+    let fx = Fixture::new().await;
+    let (workspace, session) = fx.linked_workspace().await;
+    let sibling = fx.add_session(workspace).await;
+    let sibling_turn = fx.waiting(sibling).await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    let comment = request.comment_id.unwrap();
+    fx.backend.state().start_failures = vec![StartFailure::WorkerUnconfirmed];
+
+    let (first, duplicate) = tokio::join!(
+        fx.dispatcher
+            .create_comment_for_turn(request.clone(), Some(turn)),
+        fx.dispatcher
+            .create_comment_for_turn(request.clone(), Some(turn)),
+    );
+    assert!(first.is_ok() && duplicate.is_ok());
+    fx.dispatcher.sweep().await.unwrap();
+    let pending = IssueCommentDelivery::find_by_comment_id(&fx.pool, comment)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, IssueCommentDeliveryState::Dispatching);
+    assert_eq!(
+        pending.reason,
+        Some(IssueCommentDeliveryReason::LaunchUncertain)
+    );
+    let execution = pending.execution_process_id.unwrap();
+    let mut redirected = request.clone();
+    redirected.target_session_id = Some(sibling);
+    assert!(matches!(
+        fx.dispatcher
+            .create_comment_for_turn(redirected, Some(sibling_turn))
+            .await,
+        Err(DeliveryError::Conflict(_)),
+    ));
+
+    // A failed coordinator row can also result from losing the write
+    // that records worker acceptance. It is not a pre-launch refusal.
+    sqlx::query(
+        "UPDATE execution_worker_jobs SET dispatch_state = 'failed' WHERE execution_process_id = ?",
+    )
+    .bind(execution)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let restarted = IssueCommentDispatcher::new(fx.pool.clone(), fx.backend.clone());
+    restarted.recover().await.unwrap();
+    restarted.sweep().await.unwrap();
+    let still_pending = IssueCommentDelivery::find_by_comment_id(&fx.pool, comment)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_pending.state, IssueCommentDeliveryState::Dispatching);
+    fx.backend.state().worker_confirmed.insert(execution);
+    restarted.sweep().await.unwrap();
+    let (_, _, receipt) = restarted
+        .create_comment_for_turn(request, Some(turn))
+        .await
+        .unwrap();
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.state, IssueCommentDeliveryState::Delivered);
+    assert_eq!(receipt.execution_process_id, Some(execution));
+    assert_eq!(receipt.session_id, Some(session));
+    assert_eq!(receipt.attempt_count, 1);
+    let needle = stored_marker_needle(comment);
+    assert_eq!(
+        ExecutionProcess::find_coding_agent_turns_with_marker(&fx.pool, session, &needle)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        ExecutionProcess::find_coding_agent_turns_with_marker(&fx.pool, sibling, &needle)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn guarded_receipts_do_not_send_if_the_launch_record_disappears() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    let id = request.comment_id.unwrap();
+    fx.backend.state().start_failures = vec![StartFailure::WorkerUnconfirmed];
+    fx.dispatcher
+        .create_comment_for_turn(request, Some(turn))
+        .await
+        .unwrap();
+    fx.dispatcher.sweep().await.unwrap();
+    let pending = IssueCommentDelivery::find_by_comment_id(&fx.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("DELETE FROM execution_processes WHERE id = ?")
+        .bind(pending.execution_process_id.unwrap())
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    fx.dispatcher.sweep().await.unwrap();
+    let closed = IssueCommentDelivery::find_by_comment_id(&fx.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.state, IssueCommentDeliveryState::Failed);
+    assert_eq!(closed.attempt_count, 1);
+    assert!(fx.starts().is_empty());
+}
+
+#[tokio::test]
+async fn receipt_bookkeeping_does_not_supersede_the_question_in_the_receipted_turn() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let first = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    let first_comment = request.comment_id.unwrap();
+    fx.dispatcher
+        .create_comment_for_turn(request, Some(first))
+        .await
+        .unwrap();
+    fx.dispatcher.sweep_pending().await.unwrap();
+    let first_reply = IssueCommentDelivery::find_by_comment_id(&fx.pool, first_comment)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = first_reply.execution_process_id.unwrap();
+    fx.complete_running(session, 0).await;
+    fx.finalize(session).await;
+    fx.dispatcher.sweep_guarded_launches().await.unwrap();
+    fx.dispatcher
+        .create_comment_for_turn(guarded_reply(&fx, session), Some(next))
+        .await
+        .unwrap();
+    fx.dispatcher.sweep().await.unwrap();
+    assert_eq!(fx.starts().len(), 2);
+}
+
+#[tokio::test]
+async fn replacing_a_guarded_comment_with_a_different_author_does_not_launch() {
+    let fx = Fixture::new().await;
+    let (_, session) = fx.linked_workspace().await;
+    let turn = fx.waiting(session).await;
+    let request = guarded_reply(&fx, session);
+    let id = request.comment_id.unwrap();
+    fx.dispatcher
+        .create_comment_for_turn(request, Some(turn))
+        .await
+        .unwrap();
+    fx.backend.state().comments.get_mut(&id).unwrap().author_id = Some(Uuid::new_v4());
+    fx.dispatcher.sweep().await.unwrap();
+    let rejected = IssueCommentDelivery::find_by_comment_id(&fx.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejected.state, IssueCommentDeliveryState::NoTarget);
+    assert!(fx.starts().is_empty());
 }
 
 #[tokio::test]
@@ -2452,11 +2735,11 @@ async fn guarded_answers_for_sibling_sessions_do_not_cancel_or_mix() {
             .create_comment_for_turn(request, Some(turn))
             .await
             .unwrap();
+        assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Pending);
         if session == first {
-            assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Delivered);
+            fx.dispatcher.sweep().await.unwrap();
         } else {
             // The sibling execution holds the workspace until it completes.
-            assert_eq!(receipt.unwrap().state, IssueCommentDeliveryState::Pending);
             fx.complete_running(first, 10).await;
             fx.finalize(second).await;
         }

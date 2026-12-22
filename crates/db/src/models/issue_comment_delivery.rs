@@ -128,9 +128,12 @@ pub struct IssueCommentDelivery {
     pub next_attempt_at: Option<DateTime<Utc>>,
     /// An explicit target choice, which may resume a stopped turn.
     pub allow_stopped_target: bool,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub expected_execution_id: Option<Uuid>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub expected_session_id: Option<Uuid>,
     #[serde(skip)]
     #[ts(skip)]
     pub expected_message: Option<String>,
@@ -161,13 +164,14 @@ pub struct IssueCommentDeliveryResolution {
     pub hop_count: i64,
     pub allow_stopped_target: bool,
     pub expected_execution_id: Option<Uuid>,
+    pub expected_session_id: Option<Uuid>,
     pub expected_message: Option<String>,
 }
 
 const SELECT: &str = "SELECT id, comment_id, issue_id, workspace_id, session_id, \
     execution_process_id, state, reason, error, source, origin_session_id, hop_count, \
     comment_author_id, comment_created_at, delivered_message, delivered_comment_updated_at, \
-    attempt_count, next_attempt_at, allow_stopped_target, expected_execution_id, expected_message, created_at, updated_at, delivered_at \
+    attempt_count, next_attempt_at, allow_stopped_target, expected_execution_id, expected_session_id, expected_message, created_at, updated_at, delivered_at \
     FROM issue_comment_deliveries";
 
 impl IssueCommentDelivery {
@@ -183,9 +187,9 @@ impl IssueCommentDelivery {
     ) -> Result<(Self, bool), sqlx::Error> {
         let result = sqlx::query(
             "INSERT INTO issue_comment_deliveries (id, comment_id, issue_id, state, reason, \
-             error, workspace_id, session_id, hop_count, allow_stopped_target, expected_execution_id, expected_message, source, \
+             error, workspace_id, session_id, hop_count, allow_stopped_target, expected_execution_id, expected_session_id, expected_message, source, \
              origin_session_id, comment_author_id, comment_created_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(comment_id) DO NOTHING",
         )
         .bind(Uuid::new_v4())
@@ -199,6 +203,7 @@ impl IssueCommentDelivery {
         .bind(resolution.hop_count)
         .bind(resolution.allow_stopped_target)
         .bind(resolution.expected_execution_id)
+        .bind(resolution.expected_session_id)
         .bind(&resolution.expected_message)
         .bind(new.source)
         .bind(new.origin_session_id)
@@ -309,6 +314,22 @@ impl IssueCommentDelivery {
     }
 
     /// Sessions that have pending rows whose retry time (if any) has come.
+    pub async fn close_pending_replies_without_a_session(
+        pool: &SqlitePool,
+        now: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE issue_comment_deliveries SET state = 'no_target', reason = ?, \
+             next_attempt_at = NULL, updated_at = ? WHERE state = 'pending' \
+             AND expected_execution_id IS NOT NULL AND session_id IS NULL",
+        )
+        .bind(IssueCommentDeliveryReason::NoSessions)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn sessions_with_due_pending(
         pool: &SqlitePool,
         now: DateTime<Utc>,
@@ -377,6 +398,26 @@ impl IssueCommentDelivery {
         .execute(pool)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Pin a guarded reply to its first execution while its start is being checked.
+    pub async fn record_launch_attempt(
+        pool: &SqlitePool,
+        id: Uuid,
+        execution_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE issue_comment_deliveries SET execution_process_id = ?, reason = ?, updated_at = ? \
+             WHERE id = ? AND state = 'dispatching' AND execution_process_id IS NULL",
+        )
+        .bind(execution_id)
+        .bind(IssueCommentDeliveryReason::LaunchUncertain)
+        .bind(now)
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 
     /// Record the started execution and the exact text it carried.
@@ -510,6 +551,7 @@ mod tests {
             hop_count: 0,
             allow_stopped_target: false,
             expected_execution_id: None,
+            expected_session_id: None,
             expected_message: None,
         }
     }

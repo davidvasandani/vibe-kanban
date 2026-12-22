@@ -33,8 +33,16 @@ pub fn router() -> Router<DeploymentImpl> {
         .route("/issue-comment-deliveries", post(request_delivery))
         .route("/issue-comments", post(create_issue_comment))
         .route(
+            "/issue-comments/owner-reply-capability",
+            get(owner_reply_capability),
+        )
+        .route(
             "/issue-comments/for-turn/{execution_id}",
             post(create_conditional_reply),
+        )
+        .route(
+            "/issue-comments/for-turn/{execution_id}/for-owner/{owner_id}",
+            post(create_owner_reply),
         )
         .route(
             "/issue-comments/by-workspace/{workspace_id}",
@@ -92,15 +100,38 @@ async fn create_issue_comment(
     )))
 }
 
-// A separate route fails closed during mixed-version deployments. Older
-// backends would silently discard an unknown JSON field on the create route.
+async fn owner_reply_capability() -> ResponseJson<ApiResponse<bool>> {
+    ResponseJson(ApiResponse::success(true))
+}
+
+// Separate routes make older coordinators reject guards they cannot enforce.
 async fn create_conditional_reply(
     State(deployment): State<DeploymentImpl>,
     Path(execution_id): Path<Uuid>,
     Json(payload): Json<CreateIssueCommentWithIntent>,
 ) -> Result<ResponseJson<ApiResponse<CreateIssueCommentResult>>, ApiError> {
-    let (comment, issue, delivery) = dispatcher(&deployment)
-        .create_comment_for_turn(payload, Some(execution_id))
+    create_guarded_reply(&deployment, payload, execution_id, None).await
+}
+
+async fn create_owner_reply(
+    State(deployment): State<DeploymentImpl>,
+    Path((execution_id, owner_id)): Path<(Uuid, Uuid)>,
+    Json(payload): Json<CreateIssueCommentWithIntent>,
+) -> Result<ResponseJson<ApiResponse<CreateIssueCommentResult>>, ApiError> {
+    if super::oauth::authenticated_user_id(&deployment).await? != owner_id {
+        return Err(ApiError::Unauthorized);
+    }
+    create_guarded_reply(&deployment, payload, execution_id, Some(owner_id)).await
+}
+
+async fn create_guarded_reply(
+    deployment: &DeploymentImpl,
+    payload: CreateIssueCommentWithIntent,
+    execution_id: Uuid,
+    owner_id: Option<Uuid>,
+) -> Result<ResponseJson<ApiResponse<CreateIssueCommentResult>>, ApiError> {
+    let (comment, issue, delivery) = dispatcher(deployment)
+        .create_comment_for_owner(payload, Some(execution_id), owner_id)
         .await?;
     Ok(ResponseJson(ApiResponse::success(
         CreateIssueCommentResult {

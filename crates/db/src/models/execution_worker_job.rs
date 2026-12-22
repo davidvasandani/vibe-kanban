@@ -280,6 +280,7 @@ impl ExecutionWorkerJob {
         state: ExecutionWorkerDispatchState,
         status: super::execution_process::ExecutionProcessStatus,
         detail: &str,
+        refused_before_start: bool,
     ) -> Result<bool, sqlx::Error> {
         let mut tx = pool.begin().await?;
         let changed = sqlx::query(
@@ -288,7 +289,10 @@ impl ExecutionWorkerJob {
              WHERE execution_process_id = ? AND coordinator_id = ? AND dispatch_state = 'pending'",
         )
         .bind(state)
-        .bind(Json(serde_json::json!({ "reason": detail })))
+        .bind(Json(serde_json::json!({
+            "reason": detail,
+            "refused_before_start": refused_before_start,
+        })))
         .bind(execution_id)
         .bind(coordinator_id)
         .execute(&mut *tx)

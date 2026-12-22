@@ -404,3 +404,25 @@ message delivery test.
 - vk/7c99-add-new-claude-m
 - vk/e524-debug-stuck-sess
 - vk/6169-stop-and-workspa
+
+### Owner-bound issue reply receipts
+
+A guarded issue reply saves the comment and binds its author, original
+creation time, target session and expected turn. The coordinator rechecks the
+saved comment and session under admission before launching. Repeated creates
+return the same delivery record for that identity.
+
+Worker admission means the worker owns the execution. The worker records
+whether it saw the child start and retains that evidence in its recovery
+inventory. The coordinator matches the inventory entry against the execution,
+workspace, assigned worker, request digest and worker job ID when available.
+Local process evidence, a vendor session receipt or a completed execution can
+also confirm the start. A proven pre-launch rejection settles the receipt as
+failed. A missing job or lost acknowledgement leaves the same action pending
+confirmation and does not trigger a second launch.
+
+The receipt sweep can recover the execution reference from the original
+comment marker after restart or a transient database failure. Receipt updates
+for earlier executions do not supersede newer questions. For rollback, pause
+the upstream reply bridge and resolve pending correlations against the original
+executions before resuming. Retain the additive delivery migration and ledger.

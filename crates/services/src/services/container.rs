@@ -969,6 +969,8 @@ fn executor_config_for_auto_resume(action: &ExecutorAction) -> Option<ExecutorCo
 pub enum ContainerError {
     #[error("{0}")]
     DispatchOutcomeUnknown(String),
+    #[error("{0}")]
+    WorkerDispatchRefused(String),
     #[error("Session {0} already has an active coding execution")]
     SessionBusy(Uuid),
     #[error(transparent)]

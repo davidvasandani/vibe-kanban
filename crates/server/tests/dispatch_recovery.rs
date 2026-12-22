@@ -209,6 +209,7 @@ async fn dispatch(
         id,
         Job {
             summary: JobSummary {
+                process_started: None,
                 execution_id: id,
                 worker_job_id,
                 workspace_id: request.workspace_id,

@@ -600,6 +600,7 @@ mod final_output_reconciliation_tests {
             updated_at: now,
         };
         let summary = JobSummary {
+            process_started: None,
             execution_id: known.execution_process_id,
             worker_job_id: known.worker_job_id,
             workspace_id: Uuid::new_v4(),
@@ -741,6 +742,7 @@ mod final_output_reconciliation_tests {
         known.last_event_sequence = 2549;
         known.worker_last_sequence = 2549;
         let summary = JobSummary {
+            process_started: None,
             execution_id: known.execution_process_id,
             worker_job_id: known.worker_job_id,
             workspace_id: Uuid::new_v4(),
@@ -851,6 +853,7 @@ mod final_output_reconciliation_tests {
     fn replay_gap_continues_only_for_a_matching_live_job() {
         let known = known_worker_job(ExecutionWorkerDispatchState::Running);
         let summary = JobSummary {
+            process_started: None,
             execution_id: known.execution_process_id,
             worker_job_id: known.worker_job_id,
             workspace_id: Uuid::new_v4(),
@@ -5248,6 +5251,7 @@ impl LocalContainerService {
             worker,
             execution,
             &detail,
+            matches!(error, ContainerError::WorkerDispatchRefused(_)),
         )
         .await?
         {
@@ -5548,9 +5552,7 @@ impl LocalContainerService {
                 let detail = format!(
                     "{error}. Check the assigned worker and submit the action manually once it is ready."
                 );
-                self.record_dispatch_diagnostic(execution_process, &detail)
-                    .await?;
-                return Err(anyhow!(detail).into());
+                return Err(ContainerError::WorkerDispatchRefused(detail));
             }
             other => {
                 let detail = match other {

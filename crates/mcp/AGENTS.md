@@ -542,6 +542,15 @@ only**, because orchestrator mode deliberately has no remote-issue tools.
 - **The idempotency key is fixed in the MCP process.** `comment_id` is generated
   here when the caller omits it, and it is returned. A retried call with the
   same id therefore cannot create a second comment or delivery.
+- For an owner-bound conditional reply, pass `expected_execution_id`,
+  `expected_author_id`, `target_session_id` and the caller's persisted
+  `comment_id`. The coordinator verifies its authenticated identity before
+  saving. Use the same comment ID and arguments to read a repeated submission.
+  The coordinator dispatches the saved reply independently of the MCP request.
+- A saved guarded reply can be pending or dispatching while the coordinator
+  correlates its worker execution. Read the delivery state and execution ID.
+  Worker admission alone leaves the receipt pending. The worker exit and any
+  resulting effect have their own evidence.
 - **The loop guard needs the origin.** The MCP sends `origin_session_id`
   (`orchestrator_session_id`) and `origin_workspace_id` (`scoped_workspace_id`)
   from its context. The backend uses them for the self-target and

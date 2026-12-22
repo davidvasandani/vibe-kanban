@@ -467,6 +467,7 @@ mod tests {
 
     fn completed_summary(fixture: &Fixture, last_sequence: u64) -> JobSummary {
         JobSummary {
+            process_started: None,
             execution_id: fixture.execution_id,
             worker_job_id: fixture.worker_job_id,
             workspace_id: Uuid::new_v4(),
