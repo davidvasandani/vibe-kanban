@@ -183,7 +183,8 @@ impl From<ContainerError> for ApiError {
     fn from(err: ContainerError) -> Self {
         match err {
             error @ ContainerError::SessionBusy(_) => ApiError::Conflict(error.to_string()),
-            ContainerError::DispatchOutcomeUnknown(detail) => ApiError::Conflict(detail),
+            ContainerError::DispatchOutcomeUnknown(detail)
+            | ContainerError::WorkerDispatchRefused(detail) => ApiError::Conflict(detail),
             ContainerError::GitServiceError(e) => ApiError::GitService(e),
             ContainerError::Workspace(e) => ApiError::Workspace(e),
             ContainerError::Session(e) => ApiError::Session(e),

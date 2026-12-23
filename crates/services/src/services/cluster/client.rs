@@ -596,9 +596,6 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, W
     if status.is_success() {
         return Ok(response.json().await?);
     }
-    if status == StatusCode::CONFLICT {
-        return Err(WorkerClientError::DigestConflict);
-    }
     let body = bounded_worker_error(response).await;
     let code = body.as_ref().and_then(|body| body.code.clone());
     let message: String = body
@@ -614,9 +611,11 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, W
         (StatusCode::SERVICE_UNAVAILABLE, Some("readiness_transient")) => {
             WorkerClientError::ReadinessTransient(message)
         }
-        (StatusCode::BAD_REQUEST, Some("dispatch_rejected")) => {
+        (StatusCode::BAD_REQUEST, Some("dispatch_rejected"))
+        | (StatusCode::CONFLICT, Some("session_busy")) => {
             WorkerClientError::DispatchRejected(message)
         }
+        (StatusCode::CONFLICT, _) => WorkerClientError::DigestConflict,
         _ => WorkerClientError::Rejected { status, message },
     })
 }

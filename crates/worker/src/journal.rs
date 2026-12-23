@@ -285,6 +285,7 @@ mod tests {
     fn recovered_terminal_event_is_after_the_previous_cursor() {
         let evidence = terminal(TerminalState::Interrupted, 40);
         let summary = JobSummary {
+            process_started: None,
             execution_id: Uuid::from_u128(6),
             worker_job_id: Uuid::from_u128(7),
             workspace_id: Uuid::from_u128(8),

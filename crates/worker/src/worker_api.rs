@@ -862,6 +862,7 @@ impl IntoResponse for WorkerApiError {
             Self::Execution(ExecutionError::Draining | ExecutionError::UnderPressure(_)) => {
                 Some("admission_refused")
             }
+            Self::Execution(ExecutionError::SessionBusy { .. }) => Some("session_busy"),
             Self::ReadinessTransient(_) => Some("readiness_transient"),
             Self::DispatchRejected(_) => Some("dispatch_rejected"),
             _ => None,
@@ -903,6 +904,21 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn busy_session_conflict_has_a_distinct_code() {
+        let error = WorkerApiError::from(ExecutionError::SessionBusy {
+            execution_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+        });
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "session_busy");
+    }
 
     #[tokio::test]
     async fn loads_base64_coordinator_public_key() {

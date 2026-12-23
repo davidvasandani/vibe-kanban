@@ -33,8 +33,13 @@ use api_types::{
     Workspace as RemoteWorkspace,
 };
 use chrono::{DateTime, Utc};
+use cluster_protocol::JobState;
 use db::models::{
+    coding_agent_turn::CodingAgentTurn,
     execution_process::{ExecutionProcess, ExecutionProcessRunReason, ExecutionProcessStatus},
+    execution_worker_job::{
+        DispatchRecoveryCheckpoint, ExecutionWorkerDispatchState, ExecutionWorkerJob,
+    },
     issue_comment_delivery::{
         IssueCommentDelivery, IssueCommentDeliveryReason, IssueCommentDeliveryResolution,
         IssueCommentDeliverySource, IssueCommentDeliveryState, NewIssueCommentDelivery,
@@ -45,10 +50,10 @@ use db::models::{
 };
 use deployment::Deployment;
 use executors::{actions::ExecutorActionType, profile::ExecutorConfig};
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use serde::{Deserialize, Serialize};
 use services::services::{
-    container::ContainerService,
+    container::{ContainerService, matching_worker_dispatch},
     error_remediation::is_active_status_name,
     issue_comment_delivery::{
         AgentState, DELIVERY_MARKER_PREFIX, DeliveredComment, SessionCandidate, TargetDecision,
@@ -226,6 +231,33 @@ impl From<DeliveryError> for crate::error::ApiError {
     }
 }
 
+fn check_guarded_identity(
+    row: &IssueCommentDelivery,
+    target_session: Option<Uuid>,
+    expected_execution: Uuid,
+    comment: &IssueComment,
+) -> Result<(), DeliveryError> {
+    if row.expected_session_id != target_session
+        || row.expected_execution_id != Some(expected_execution)
+        || !matches_guarded_comment(row, comment)
+    {
+        return Err(DeliveryError::Conflict(
+            "comment id already belongs to a different delivery".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn same_saved_comment(row: &IssueCommentDelivery, comment: &IssueComment) -> bool {
+    comment.id == row.comment_id
+        && comment.author_id == row.comment_author_id
+        && comment.created_at == row.comment_created_at
+}
+
+fn matches_guarded_comment(row: &IssueCommentDelivery, comment: &IssueComment) -> bool {
+    same_saved_comment(row, comment) && Some(&comment.message) == row.expected_message.as_ref()
+}
+
 fn is_status(error: &RemoteClientError, code: u16) -> bool {
     matches!(error, RemoteClientError::Http { status, .. } if *status == code)
 }
@@ -240,6 +272,13 @@ pub struct IssueInfo {
     pub project_id: Uuid,
     /// False when the issue's status is Done/Cancelled.
     pub active: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkerStart {
+    Confirmed,
+    Refused,
+    Pending,
 }
 
 /// Everything the dispatcher needs that is not local SQLite. Implemented by
@@ -269,6 +308,13 @@ pub trait DeliveryBackend: Send + Sync + 'static {
     /// Display names of project members (best effort; empty on failure).
     fn member_names(&self, project_id: Uuid) -> BoxFuture<'_, HashMap<Uuid, String>>;
     fn has_queued_message(&self, session_id: Uuid) -> bool;
+    fn worker_start(
+        &self,
+        _job: ExecutionWorkerJob,
+        _workspace_id: Uuid,
+    ) -> BoxFuture<'_, WorkerStart> {
+        Box::pin(async { WorkerStart::Pending })
+    }
     /// Start a follow-up turn in `session_id` carrying `prompt`; returns the
     /// new execution id or the backend's error message.
     fn start_follow_up(
@@ -425,6 +471,34 @@ impl DeliveryBackend for DeploymentBackend {
         self.deployment
             .queued_message_service()
             .has_queued(session_id)
+    }
+
+    fn worker_start(
+        &self,
+        job: ExecutionWorkerJob,
+        workspace_id: Uuid,
+    ) -> BoxFuture<'_, WorkerStart> {
+        Box::pin(async move {
+            let Some(client) = self.deployment.worker_client() else {
+                return WorkerStart::Pending;
+            };
+            let Ok(Ok(inventory)) =
+                tokio::time::timeout(Duration::from_secs(2), client.inventory(job.worker_node_id))
+                    .await
+            else {
+                return WorkerStart::Pending;
+            };
+            let Some(summary) = matching_worker_dispatch(&job, workspace_id, &inventory) else {
+                return WorkerStart::Pending;
+            };
+            match (&summary.state, summary.process_started) {
+                (_, Some(true)) | (JobState::Completed, _) => WorkerStart::Confirmed,
+                (JobState::Failed, Some(false)) if summary.terminal.is_some() => {
+                    WorkerStart::Refused
+                }
+                _ => WorkerStart::Pending,
+            }
+        })
     }
 
     fn start_follow_up(
@@ -668,6 +742,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             hop_count: 0,
             allow_stopped_target: false,
             expected_execution_id: None,
+            expected_session_id: None,
             expected_message: None,
         };
 
@@ -718,6 +793,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 hop_count,
                 allow_stopped_target: explicit,
                 expected_execution_id: None,
+                expected_session_id: None,
                 expected_message: None,
             },
             TargetDecision::NeedsTarget => IssueCommentDeliveryResolution {
@@ -746,17 +822,16 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         &self,
         request: RequestIssueCommentDelivery,
     ) -> Result<IssueCommentDelivery, DeliveryError> {
-        self.request_for_turn(request, None).await
+        let comment = self.backend.get_comment(request.comment_id).await?;
+        self.request_for_turn(request, &comment, None).await
     }
 
     async fn request_for_turn(
         &self,
         request: RequestIssueCommentDelivery,
+        comment: &IssueComment,
         expected: Option<(Uuid, String)>,
     ) -> Result<IssueCommentDelivery, DeliveryError> {
-        // Authoritative content and authorization: the signed-in user must be
-        // able to read the comment on the remote server.
-        let comment = self.backend.get_comment(request.comment_id).await?;
         if comment.issue_id != request.issue_id {
             return Err(DeliveryError::BadRequest(format!(
                 "comment {} does not belong to issue {}",
@@ -772,6 +847,18 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             // Pending, dispatching, delivered, blocked or cancelled: a repeat
             // request changes nothing (and never starts a second turn).
             if expected.is_some() || existing.expected_execution_id.is_some() {
+                if let Some((execution, _)) = &expected {
+                    check_guarded_identity(
+                        &existing,
+                        request.target_session_id,
+                        *execution,
+                        comment,
+                    )?;
+                } else if !same_saved_comment(&existing, comment) {
+                    return Err(DeliveryError::Conflict(
+                        "saved comment identity changed".into(),
+                    ));
+                }
                 // A repeated create must never relax or re-resolve a guarded delivery.
                 return Ok(existing);
             }
@@ -821,10 +908,12 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                 source == IssueCommentDeliverySource::Mcp && origin_session_id.is_some(),
             )
             .await?;
-        if let Some((id, message)) = expected {
+        if let Some((id, message)) = &expected {
             resolution.allow_stopped_target = false;
-            resolution.expected_execution_id = Some(id);
-            resolution.expected_message = Some(message);
+            // Keep the submitted identity even if the target was unavailable.
+            resolution.expected_session_id = request.target_session_id;
+            resolution.expected_execution_id = Some(*id);
+            resolution.expected_message = Some(message.clone());
         }
         let (row, created) = IssueCommentDelivery::insert_if_absent(
             &self.pool,
@@ -840,7 +929,9 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             Utc::now(),
         )
         .await?;
-        if created {
+        if let Some((execution, _)) = &expected {
+            check_guarded_identity(&row, request.target_session_id, *execution, comment)?;
+        } else if created {
             self.dispatch_if_pending(&resolution).await?;
         }
         Ok(IssueCommentDelivery::find_by_id(&self.pool, row.id)
@@ -962,6 +1053,23 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         ),
         DeliveryError,
     > {
+        self.create_comment_for_owner(request, expected_execution_id, None)
+            .await
+    }
+
+    pub async fn create_comment_for_owner(
+        &self,
+        request: CreateIssueCommentWithIntent,
+        expected_execution_id: Option<Uuid>,
+        expected_author_id: Option<Uuid>,
+    ) -> Result<
+        (
+            IssueComment,
+            Option<IssueInfo>,
+            Option<IssueCommentDelivery>,
+        ),
+        DeliveryError,
+    > {
         if expected_execution_id.is_some()
             && (request.target_session_id.is_none()
                 || request.intent != IssueCommentIntent::ReplyToAgent)
@@ -1001,6 +1109,11 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             }
             Err(error) => return Err(error.into()),
         };
+        if expected_author_id.is_some() && expected_author_id != comment.author_id {
+            return Err(DeliveryError::Conflict(
+                "saved comment author does not match the conditional reply owner".into(),
+            ));
+        }
         let delivery = match request.intent {
             IssueCommentIntent::Note => None,
             IssueCommentIntent::ReplyToAgent => Some(
@@ -1013,6 +1126,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                         origin_session_id: request.origin_session_id,
                         origin_workspace_id: request.origin_workspace_id,
                     },
+                    &comment,
                     expected_execution_id.map(|id| (id, message)),
                 )
                 .await?,
@@ -1299,6 +1413,112 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         Ok(())
     }
 
+    /// Record only evidence from the execution pinned to this comment in
+    /// this session. A worker admission acknowledgement alone proves no start.
+    async fn reconcile_guarded_launch(
+        &self,
+        row: &IssueCommentDelivery,
+        execution_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let Some(process) = ExecutionProcess::find_by_id(&self.pool, execution_id).await? else {
+            return Ok(());
+        };
+        if Some(process.session_id) != row.session_id {
+            return Ok(());
+        }
+        let start = if process.pgid.is_some()
+            || process.status == ExecutionProcessStatus::Completed
+            || CodingAgentTurn::find_by_execution_process_id(&self.pool, execution_id)
+                .await?
+                .is_some_and(|turn| turn.agent_session_id.is_some())
+        {
+            WorkerStart::Confirmed
+        } else if let Some(job) =
+            ExecutionWorkerJob::find_by_execution_id(&self.pool, execution_id).await?
+        {
+            // A failed coordinator row alone could also mean saving the
+            // acknowledgement failed. Require a pre-launch refusal or stop.
+            let checkpoint = ExecutionWorkerJob::recovery(&self.pool, execution_id)
+                .await?
+                .recovery_checkpoint;
+            let worker_refused = job.terminal_evidence.as_ref().is_some_and(|evidence| {
+                evidence
+                    .get("refused_before_start")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            });
+            if job.accepted_at.is_none()
+                && (checkpoint == DispatchRecoveryCheckpoint::Stopped
+                    || (job.dispatch_state == ExecutionWorkerDispatchState::Failed
+                        && (worker_refused
+                            || matches!(
+                                checkpoint,
+                                DispatchRecoveryCheckpoint::Refused
+                                    | DispatchRecoveryCheckpoint::Ready
+                            ))))
+            {
+                WorkerStart::Refused
+            } else if let Some(workspace_id) = row.workspace_id {
+                self.backend.worker_start(job, workspace_id).await
+            } else {
+                WorkerStart::Pending
+            }
+        } else if matches!(
+            process.status,
+            ExecutionProcessStatus::Failed
+                | ExecutionProcessStatus::Interrupted
+                | ExecutionProcessStatus::Killed
+        ) {
+            WorkerStart::Refused
+        } else {
+            WorkerStart::Pending
+        };
+        match start {
+            WorkerStart::Confirmed => {
+                IssueCommentDelivery::mark_delivered(
+                    &self.pool,
+                    row.id,
+                    execution_id,
+                    row.delivered_message.as_deref().unwrap_or_default(),
+                    row.delivered_comment_updated_at,
+                    Utc::now(),
+                )
+                .await?;
+            }
+            WorkerStart::Refused => {
+                IssueCommentDelivery::finish_dispatch(
+                    &self.pool,
+                    row.id,
+                    IssueCommentDeliveryState::Failed,
+                    Some(IssueCommentDeliveryReason::StartFailed),
+                    Some("execution failed before startup was confirmed"),
+                    None,
+                    Utc::now(),
+                )
+                .await?;
+            }
+            WorkerStart::Pending => {}
+        }
+        Ok(())
+    }
+
+    async fn guarded_launch_record_removed(
+        &self,
+        row: &IssueCommentDelivery,
+    ) -> Result<(), sqlx::Error> {
+        IssueCommentDelivery::finish_dispatch(
+            &self.pool,
+            row.id,
+            IssueCommentDeliveryState::Failed,
+            Some(IssueCommentDeliveryReason::TargetNotLinked),
+            Some("the target or its launch record was removed before confirmation"),
+            None,
+            Utc::now(),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Finish every claimed row of a batch with the same outcome.
     async fn finish_all(
         &self,
@@ -1403,7 +1623,7 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             match self.backend.get_comment(row.comment_id).await {
                 Ok(comment)
                     if row.expected_execution_id.is_some()
-                        && row.expected_message.as_ref() != Some(&comment.message) =>
+                        && !matches_guarded_comment(&row, &comment) =>
                 {
                     self.finish_all(
                         &[&row],
@@ -1581,10 +1801,13 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             let deliveries =
                 IssueCommentDelivery::conditional_context(&self.pool, row.issue_id, session.id)
                     .await?;
-            // Delivering an older note doesn't edit the remote text.
-            // Its local delivery activity must also supersede our reply.
+            // A competing request can supersede this reply even without
+            // editing its remote note. A request already pinned to an
+            // execution is accounted for by the latest-turn check, not by
+            // subsequent receipt updates.
             let competing = deliveries.iter().any(|other| {
                 other.id != row.id
+                    && other.execution_process_id.is_none()
                     && other.session_id == Some(session.id)
                     && (Some(other.updated_at) >= completed_at
                         || matches!(
@@ -1593,9 +1816,10 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
                                 | IssueCommentDeliveryState::Dispatching
                         ))
             });
-            if !comments.iter().any(|note| {
-                note.id == row.comment_id && Some(&note.message) == row.expected_message.as_ref()
-            }) || competing
+            if !comments
+                .iter()
+                .any(|note| matches_guarded_comment(row, note))
+                || competing
                 || self.backend.has_queued_message(session.id)
                 || comments.iter().any(|note| {
                     note.id != row.comment_id
@@ -1616,7 +1840,35 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             }
         }
 
-        match self.backend.start_follow_up(session.id, prompt).await {
+        let started = self.backend.start_follow_up(session.id, prompt).await;
+        if let Some(row) = rows
+            .first()
+            .filter(|row| row.expected_execution_id.is_some())
+        {
+            let attempt = ExecutionProcess::find_coding_agent_turns_with_marker(
+                &self.pool,
+                session.id,
+                &stored_marker_needle(row.comment_id),
+            )
+            .await?;
+            if let Some(execution) = attempt.last() {
+                return IssueCommentDelivery::record_launch_attempt(
+                    &self.pool,
+                    row.id,
+                    execution.id,
+                    Utc::now(),
+                )
+                .await;
+            }
+            return self
+                .finish_all(
+                    &[row],
+                    IssueCommentDeliveryState::Failed,
+                    IssueCommentDeliveryReason::StartFailed,
+                )
+                .await;
+        }
+        match started {
             Ok(execution_id) => {
                 let now = Utc::now();
                 for (row, comment) in &ready {
@@ -1721,6 +1973,10 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
     /// the marker means delivered, otherwise it is retried.
     pub async fn recover(&self) -> Result<(), sqlx::Error> {
         for row in IssueCommentDelivery::list_dispatching(&self.pool).await? {
+            if row.expected_execution_id.is_some() {
+                self.recover_guarded_claim(&row).await?;
+                continue;
+            }
             let attempt = match row.session_id {
                 Some(session_id) => self.earlier_attempt(session_id, row.comment_id).await?,
                 None => EarlierAttempt::None,
@@ -1755,15 +2011,87 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
         Ok(())
     }
 
-    /// Periodic sweep: dispatch every session with due pending deliveries.
-    pub async fn sweep(&self) -> Result<(), sqlx::Error> {
+    async fn recover_guarded_claim(&self, row: &IssueCommentDelivery) -> Result<(), sqlx::Error> {
+        let Some(session_id) = row.session_id else {
+            return self.guarded_launch_record_removed(row).await;
+        };
+        services::services::container::with_session_admission(session_id, async {
+            let Some(current) = IssueCommentDelivery::find_by_id(&self.pool, row.id)
+                .await?
+                .filter(|current| current.state == IssueCommentDeliveryState::Dispatching)
+            else {
+                return Ok::<(), sqlx::Error>(());
+            };
+            let attempts = ExecutionProcess::find_coding_agent_turns_with_marker(
+                &self.pool,
+                session_id,
+                &stored_marker_needle(current.comment_id),
+            )
+            .await?;
+            if let Some(execution_id) = current
+                .execution_process_id
+                .or_else(|| attempts.last().map(|turn| turn.id))
+            {
+                IssueCommentDelivery::record_launch_attempt(
+                    &self.pool,
+                    current.id,
+                    execution_id,
+                    Utc::now(),
+                )
+                .await?;
+            } else if current.reason == Some(IssueCommentDeliveryReason::LaunchUncertain) {
+                self.guarded_launch_record_removed(&current).await?;
+            } else {
+                IssueCommentDelivery::finish_dispatch(
+                    &self.pool,
+                    current.id,
+                    IssueCommentDeliveryState::Pending,
+                    Some(IssueCommentDeliveryReason::RetryScheduled),
+                    None,
+                    Some(Utc::now()),
+                    Utc::now(),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Pending starts and worker receipt checks use separate sweeps so a
+    /// worker that cannot answer does not delay the dispatch of other replies.
+    async fn sweep_pending(&self) -> Result<(), sqlx::Error> {
         crate::wakeups::reconcile(&self.pool).await?;
+        IssueCommentDelivery::close_pending_replies_without_a_session(&self.pool, Utc::now())
+            .await?;
         for session_id in
             IssueCommentDelivery::sessions_with_due_pending(&self.pool, Utc::now()).await?
         {
             self.dispatch_session(session_id).await?;
         }
         Ok(())
+    }
+
+    async fn sweep_guarded_launches(&self) -> Result<(), sqlx::Error> {
+        let rows = IssueCommentDelivery::list_dispatching(&self.pool).await?;
+        stream::iter(rows)
+            .filter(|row| std::future::ready(row.expected_execution_id.is_some()))
+            .map(|row| async move {
+                if let (Some(id), Some(_)) = (row.execution_process_id, row.session_id) {
+                    self.reconcile_guarded_launch(&row, id).await
+                } else {
+                    self.recover_guarded_claim(&row).await
+                }
+            })
+            .buffer_unordered(8)
+            .try_for_each(|()| async { Ok(()) })
+            .await
+    }
+
+    #[cfg(test)]
+    async fn sweep(&self) -> Result<(), sqlx::Error> {
+        self.sweep_pending().await?;
+        self.sweep_guarded_launches().await
     }
 
     /// Startup reconciliation is done: orphaned turns were marked and the
@@ -1901,7 +2229,9 @@ fn join_comments(
     let joined = comments
         .into_iter()
         .map(|comment| {
-            let delivery = by_comment.remove(&comment.id);
+            let delivery = by_comment.remove(&comment.id).filter(|row| {
+                row.expected_execution_id.is_none() || same_saved_comment(row, &comment)
+            });
             let edited_after_delivery = delivery.as_ref().is_some_and(|delivery| {
                 delivery.state == IssueCommentDeliveryState::Delivered
                     && delivery
@@ -1979,6 +2309,16 @@ pub fn spawn(deployment: &DeploymentImpl) {
         });
     }
 
+    let receipts = dispatcher.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(SWEEP_INTERVAL);
+        loop {
+            interval.tick().await;
+            if let Err(error) = receipts.sweep_guarded_launches().await {
+                tracing::error!(?error, "issue comment receipt sweep failed");
+            }
+        }
+    });
     tokio::spawn(async move {
         if let Err(error) = dispatcher.recover().await {
             tracing::error!(?error, "issue comment delivery recovery failed");
@@ -1986,7 +2326,7 @@ pub fn spawn(deployment: &DeploymentImpl) {
         let mut interval = tokio::time::interval(SWEEP_INTERVAL);
         loop {
             interval.tick().await;
-            if let Err(error) = dispatcher.sweep().await {
+            if let Err(error) = dispatcher.sweep_pending().await {
                 tracing::error!(?error, "issue comment delivery sweep failed");
             }
         }

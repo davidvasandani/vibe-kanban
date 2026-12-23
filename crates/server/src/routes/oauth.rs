@@ -317,31 +317,25 @@ async fn get_token(
 async fn get_current_user(
     State(deployment): State<DeploymentImpl>,
 ) -> Result<ResponseJson<ApiResponse<CurrentUserResponse>>, ApiError> {
-    let remote_client = deployment.remote_client()?;
-
-    // In single-user mode, return the deterministic single-user UUID directly.
-    if remote_client.single_user_mode() {
-        let user_id =
-            Uuid::new_v5(&Uuid::NAMESPACE_URL, b"vibekanban-single-user-local").to_string();
-        return Ok(ResponseJson(ApiResponse::success(CurrentUserResponse {
-            user_id,
-        })));
-    }
-
-    // Get the access token from remote client
-    let access_token = remote_client.access_token().await.map_err(ApiError::from)?;
-
-    // Extract user ID from the JWT token's 'sub' claim
-    let user_id = utils::jwt::extract_subject(&access_token)
-        .map_err(|e| {
-            tracing::error!("Failed to extract user ID from token: {}", e);
-            ApiError::Unauthorized
-        })?
-        .to_string();
-
+    let user_id = authenticated_user_id(&deployment).await?.to_string();
     Ok(ResponseJson(ApiResponse::success(CurrentUserResponse {
         user_id,
     })))
+}
+
+pub(crate) async fn authenticated_user_id(deployment: &DeploymentImpl) -> Result<Uuid, ApiError> {
+    let remote_client = deployment.remote_client()?;
+    if remote_client.single_user_mode() {
+        return Ok(Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            b"vibekanban-single-user-local",
+        ));
+    }
+    let access_token = remote_client.access_token().await.map_err(ApiError::from)?;
+    utils::jwt::extract_subject(&access_token).map_err(|error| {
+        tracing::error!("Failed to extract user ID from token: {error}");
+        ApiError::Unauthorized
+    })
 }
 
 async fn single_user_login(

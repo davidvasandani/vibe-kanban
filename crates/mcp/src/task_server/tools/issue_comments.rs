@@ -44,6 +44,10 @@ struct McpCreateIssueCommentRequest {
         description = "With reply_to_agent and target_session_id, deliver only if this execution is still the latest successfully completed turn at dispatch. Never resume stopped work."
     )]
     expected_execution_id: Option<Uuid>,
+    #[schemars(
+        description = "Require the comment author to match this owner for a conditional reply."
+    )]
+    expected_author_id: Option<Uuid>,
     #[schemars(description = "Optional parent comment ID to reply in a thread.")]
     parent_id: Option<Uuid>,
     #[schemars(
@@ -80,6 +84,7 @@ struct DeliverySummary {
     state: String,
     reason: Option<String>,
     error: Option<String>,
+    expected_execution_id: Option<String>,
     workspace_id: Option<String>,
     session_id: Option<String>,
     #[schemars(description = "Execution started by the delivery (when delivered)")]
@@ -93,6 +98,7 @@ struct McpCreateIssueCommentResponse {
     comment_id: String,
     issue_url: Option<String>,
     saved_on_issue: bool,
+    author_id: Option<Uuid>,
     delivery: DeliverySummary,
 }
 
@@ -120,6 +126,7 @@ struct IssueCommentsWithDelivery {
 struct CommentSummary {
     comment_id: String,
     author_name: Option<String>,
+    author_id: Option<Uuid>,
     message: String,
     parent_id: Option<String>,
     created_at: String,
@@ -181,6 +188,7 @@ fn summarize(delivery: Option<&IssueCommentDelivery>) -> DeliverySummary {
             state: "not_requested".into(),
             reason: None,
             error: None,
+            expected_execution_id: None,
             workspace_id: None,
             session_id: None,
             execution_id: None,
@@ -208,6 +216,8 @@ fn summarize(delivery: Option<&IssueCommentDelivery>) -> DeliverySummary {
             "Saved on the issue, but no session can receive it ({}).",
             reason.clone().unwrap_or_default()
         ),
+        "failed" if delivery.expected_execution_id.is_some() =>
+            "Saved on the issue. The conditional reply failed for its bound turn.".into(),
         "failed" => "Saved on the issue, but delivery failed; call deliver_issue_comment to retry.".into(),
         "blocked" => format!(
             "Saved on the issue; delivery was refused ({}).",
@@ -220,6 +230,7 @@ fn summarize(delivery: Option<&IssueCommentDelivery>) -> DeliverySummary {
         state,
         reason,
         error: delivery.error.clone(),
+        expected_execution_id: delivery.expected_execution_id.map(|id| id.to_string()),
         workspace_id: delivery.workspace_id.map(|id| id.to_string()),
         session_id: delivery.session_id.map(|id| id.to_string()),
         execution_id: delivery.execution_process_id.map(|id| id.to_string()),
@@ -236,6 +247,9 @@ impl McpServer {
         &self,
         Parameters(request): Parameters<McpCreateIssueCommentRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        if request.expected_author_id.is_some() && request.expected_execution_id.is_none() {
+            return Self::err("expected_author_id requires a conditional reply", None);
+        }
         if request.message.trim().is_empty() {
             return Self::err("message must not be empty", None);
         }
@@ -256,9 +270,12 @@ impl McpServer {
             origin_session_id: self.orchestrator_session_id(),
             origin_workspace_id: self.scoped_workspace_id(),
         };
-        let url = match request.expected_execution_id {
-            Some(id) => self.url(&format!("/api/issue-comments/for-turn/{id}")),
-            None => self.url("/api/issue-comments"),
+        let url = match (request.expected_execution_id, request.expected_author_id) {
+            (Some(id), Some(owner)) => self.url(&format!(
+                "/api/issue-comments/for-turn/{id}/for-owner/{owner}"
+            )),
+            (Some(id), None) => self.url(&format!("/api/issue-comments/for-turn/{id}")),
+            (None, _) => self.url("/api/issue-comments"),
         };
         let result: CreateIssueCommentResult = match self
             .send_json(self.client.post(&url).json(&payload))
@@ -266,6 +283,16 @@ impl McpServer {
         {
             Ok(result) => result,
             Err(mut e) => {
+                if request.expected_author_id.is_some()
+                    && !e.reported
+                    && e.message == "VK API returned error status: 404 Not Found"
+                {
+                    let mut error = super::ToolError::message(
+                        "VK coordinator does not support owner-bound replies",
+                    );
+                    error.kind = Some("owner_reply_unsupported".into());
+                    return Ok(Self::tool_error(error));
+                }
                 // The comment may already exist. Retrying with this id
                 // returns it instead of posting (and delivering) twice.
                 let retry = format!(
@@ -282,6 +309,7 @@ impl McpServer {
             comment_id: result.comment.id.to_string(),
             issue_url: result.issue_url,
             saved_on_issue: true,
+            author_id: result.comment.author_id,
             delivery: summarize(result.delivery.as_ref()),
         })
     }
@@ -310,6 +338,7 @@ impl McpServer {
             .map(|entry| CommentSummary {
                 comment_id: entry.comment.id.to_string(),
                 author_name: entry.author_name,
+                author_id: entry.comment.author_id,
                 message: entry.comment.message,
                 parent_id: entry.comment.parent_id.map(|id| id.to_string()),
                 created_at: entry.comment.created_at.to_rfc3339(),

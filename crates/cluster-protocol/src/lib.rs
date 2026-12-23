@@ -319,6 +319,9 @@ pub struct JobSummary {
     pub state: JobState,
     pub last_sequence: u64,
     pub terminal: Option<TerminalEvidence>,
+    /// Whether this worker observed a child start. Absent in legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

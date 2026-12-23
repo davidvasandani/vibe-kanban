@@ -98,6 +98,7 @@ fn terminal_outcome_survives_output_eviction() {
 
 fn summary(state: JobState, terminal: Option<TerminalEvidence>, last_sequence: u64) -> JobSummary {
     JobSummary {
+        process_started: None,
         execution_id: Uuid::new_v4(),
         worker_job_id: Uuid::new_v4(),
         workspace_id: Uuid::new_v4(),

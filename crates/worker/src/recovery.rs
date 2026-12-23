@@ -63,6 +63,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let store = RecoveryStore::new(temp.path()).await.unwrap();
         let summary = JobSummary {
+            process_started: None,
             execution_id: Uuid::new_v4(),
             worker_job_id: Uuid::new_v4(),
             workspace_id: Uuid::new_v4(),
