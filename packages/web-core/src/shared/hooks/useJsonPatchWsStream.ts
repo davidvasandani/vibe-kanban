@@ -21,6 +21,8 @@ interface UseJsonPatchStreamOptions<T> {
    * Host scope for the socket. Defaults to the current route's host.
    */
   socketOptions?: LocalApiWebSocketOptions;
+  /** Display-only changes that can wait until this tab is visible. */
+  deferWhileHidden?: (previous: T, next: T) => boolean;
 }
 
 interface UseJsonPatchStreamResult<T> {
@@ -85,7 +87,44 @@ export const useJsonPatchWsStream = <T extends object>(
     ]
   );
 
-  const subscribe = stream?.subscribe ?? noopSubscribe;
+  const deferWhileHidden = options?.deferWhileHidden;
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      if (!stream) return noopSubscribe();
+      if (!deferWhileHidden || typeof document === 'undefined') {
+        return stream.subscribe(notify);
+      }
+
+      let previous = stream.getSnapshot();
+      const unsubscribe = stream.subscribe(() => {
+        const next = stream.getSnapshot();
+        if (
+          document.visibilityState === 'hidden' &&
+          previous.data &&
+          next.data &&
+          previous.isInitialized === next.isInitialized &&
+          previous.isConnected === next.isConnected &&
+          previous.error === next.error &&
+          deferWhileHidden(previous.data, next.data)
+        )
+          return;
+        previous = next;
+        notify();
+      });
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') {
+          previous = stream.getSnapshot();
+          notify();
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      return () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        unsubscribe();
+      };
+    },
+    [stream, deferWhileHidden]
+  );
   const getSnapshot = useCallback(
     () => (stream ? stream.getSnapshot() : idleJsonPatchStreamSnapshot<T>()),
     [stream]

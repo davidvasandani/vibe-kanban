@@ -344,7 +344,9 @@ contributed to it.
   new handshake through Cloudflare, and Safari connects them one at a time,
   so history goes over HTTP with a `complete` flag. Identical streams share
   one socket, settled turns are fetched once per scope, and hidden mobile
-  panels wait for the chat (`vk/45a2-make-workspace-c`).
+  panels wait for the chat (`vk/45a2-make-workspace-c`). Hidden tabs retain only
+  the latest pending log write per path and defer count-only list renders
+  (`vk/a6c9-twenty-resource`).
 - [auto-error-remediation.md](auto-error-remediation.md) — Manual Force Refresh investigations, workspace deduplication, restart recovery and self-spawned
   agent work: trigger at `finalize_task` and hand off over a broadcast
   channel. Subscribe before boot resumes agents. Reserve guard slots before

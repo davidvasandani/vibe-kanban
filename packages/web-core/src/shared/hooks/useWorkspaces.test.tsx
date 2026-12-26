@@ -191,7 +191,58 @@ afterEach(() => {
   client.clear();
   request.mockReset();
   host.id = null;
+  vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it('skips count-only renders while hidden and resumes both lists without reconnecting', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get');
+  function setVisibility(state: DocumentVisibilityState) {
+    visibility.mockReturnValue(state);
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+  }
+  await render();
+  for (const revision of [10, 20]) {
+    setVisibility('hidden');
+    const before = latest;
+    for (let i = 0; i < 10; i++) {
+      pushStats(false, revision + i, i + revision);
+      pushStats(true, revision + i, i + revision + 1);
+    }
+    expect(latest).toBe(before);
+    setVisibility('visible');
+    expect(latest.workspaces[0].filesChanged).toBe(revision + 9);
+    expect(latest.archivedWorkspaces[0].filesChanged).toBe(revision + 10);
+  }
+  pushStats(false, 30, 42);
+  expect(latest.workspaces[0].filesChanged).toBe(42);
+  expect(openSocket).toHaveBeenCalledTimes(2);
+});
+
+it('publishes row changes with current counts even while hidden', async () => {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  await render();
+  pushStats(false, 2, 9);
+  act(() =>
+    message(false, {
+      JsonPatch: [
+        { op: 'replace', path: '/workspaces/one/name', value: 'Renamed' },
+      ],
+    })
+  );
+  expect(latest.workspaces[0]).toMatchObject({
+    name: 'Renamed',
+    filesChanged: 9,
+  });
+  pushStats(false, 3, 10);
+  act(() => root.render(null));
+  const unmounted = latest;
+  act(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  expect(latest).toBe(unmounted);
 });
 
 it('applies counts to the matching list without a request and polls only at 60s', async () => {

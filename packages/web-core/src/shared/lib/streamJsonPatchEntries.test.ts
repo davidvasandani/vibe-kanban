@@ -69,6 +69,39 @@ describe('streamJsonPatchEntries settlement', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it('keeps final writes in last occurrence order without a frame', async () => {
+    const onEntries = vi.fn();
+    const { socket, onFinished } = await open({ onEntries });
+    socket.message(addEntry(1, 'superseded'));
+    socket.message(addEntry(0, 'first'));
+    for (let i = 0; i < 1000; i++) {
+      socket.message({
+        JsonPatch: [{ op: 'replace', path: '/entries/1', value: String(i) }],
+      });
+    }
+    expect(onEntries).not.toHaveBeenCalled();
+    socket.message({ finished: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onEntries).toHaveBeenCalledTimes(1);
+    expect(onFinished).toHaveBeenCalledWith(['first', '999']);
+  });
+
+  it.each(['error', 'close'])(
+    'drops pending work on %s before the next frame',
+    async (reason) => {
+      const onEntries = vi.fn();
+      const { socket, controller } = await open({ onEntries });
+      socket.message(addEntry(0, 'pending'));
+      // The browser can deliver the close event after an already scheduled frame.
+      socket.close.mockImplementation(() => {});
+      if (reason === 'error') socket.emit('error');
+      else controller.close();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(onEntries).not.toHaveBeenCalled();
+      expect(controller.getEntries()).toEqual([]);
+    }
+  );
+
   it('fails once when the socket closes cleanly without finished', async () => {
     const { socket, onError, onFinished } = await open();
 

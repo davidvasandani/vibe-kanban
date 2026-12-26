@@ -69,8 +69,9 @@ export function streamJsonPatchEntries<E = unknown>(
   const subscribers = new Set<(entries: E[]) => void>();
   if (opts.onEntries) subscribers.add(opts.onEntries);
 
-  // --- rAF batching state ---
-  let pendingOps: Operation[] = [];
+  // Frames can pause for the lifetime of a hidden tab. Keep only the last
+  // write per path as it arrives, instead of retaining every revision.
+  const pendingOps = new Map<string, Operation>();
   let rafId: number | null = null;
 
   const notify = () => {
@@ -85,10 +86,10 @@ export function streamJsonPatchEntries<E = unknown>(
 
   const flush = () => {
     rafId = null;
-    if (pendingOps.length === 0) return;
+    if (pendingOps.size === 0) return;
 
-    const ops = dedupeOps(pendingOps);
-    pendingOps = [];
+    const ops = Array.from(pendingOps.values());
+    pendingOps.clear();
 
     snapshot = produce(snapshot, (draft) => {
       applyUpsertPatch(draft, ops);
@@ -103,10 +104,17 @@ export function streamJsonPatchEntries<E = unknown>(
     }
   };
 
+  const discardPending = () => {
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    rafId = null;
+    pendingOps.clear();
+  };
+
   const fail = (err: unknown) => {
     if (settled || closed) return;
     settled = true;
     clearIdleTimer();
+    discardPending();
     ws?.close();
     opts.onError?.(err);
   };
@@ -133,7 +141,11 @@ export function streamJsonPatchEntries<E = unknown>(
       // Handle JsonPatch messages — accumulate ops for next rAF flush
       if (msg.JsonPatch) {
         const raw = msg.JsonPatch as Operation[];
-        pendingOps.push(...raw);
+        for (const op of raw) {
+          // Reinsertion preserves the order of the final occurrences.
+          pendingOps.delete(op.path);
+          pendingOps.set(op.path, op);
+        }
         if (rafId === null) {
           rafId = requestAnimationFrame(flush);
         }
@@ -182,10 +194,6 @@ export function streamJsonPatchEntries<E = unknown>(
 
       ws.addEventListener('close', (event) => {
         connected = false;
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
         fail(
           new Error(
             `stream closed before finished (code ${event.code}): ${url}`
@@ -216,30 +224,10 @@ export function streamJsonPatchEntries<E = unknown>(
     close(): void {
       closed = true;
       clearIdleTimer();
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
+      discardPending();
       ws?.close();
       subscribers.clear();
       connected = false;
     },
   };
-}
-
-/**
- * Dedupe multiple ops that touch the same path within a batch.
- * Last write for a path wins, while preserving the overall left-to-right
- * order of the *kept* final operations.
- *
- * Example:
- *   add /entries/4, replace /entries/4  -> keep only the final replace
- */
-function dedupeOps(ops: Operation[]): Operation[] {
-  const lastIndexByPath = new Map<string, number>();
-  ops.forEach((op, i) => lastIndexByPath.set(op.path, i));
-
-  // Keep only the last op for each path, in ascending order of their final index
-  const keptIndices = [...lastIndexByPath.values()].sort((a, b) => a - b);
-  return keptIndices.map((i) => ops[i]!);
 }
