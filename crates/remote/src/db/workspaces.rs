@@ -1,4 +1,4 @@
-use api_types::Workspace;
+use api_types::{IssueWorkspaceTargetLinks, Workspace};
 use chrono::{DateTime, Utc};
 use sqlx::{Executor, PgPool, Postgres};
 use thiserror::Error;
@@ -257,6 +257,33 @@ impl WorkspaceRepository {
         Ok(links)
     }
 
+    /// The linked local IDs and status used by the coordinator's target read.
+    /// An active link without a local ID can still indicate another host.
+    pub async fn target_links_for_issues(
+        pool: &PgPool,
+        project_id: Uuid,
+        issue_ids: &[Uuid],
+    ) -> Result<Vec<IssueWorkspaceTargetLinks>, WorkspaceError> {
+        let rows = sqlx::query_as(
+            "SELECT i.id AS issue_id, s.name AS status_name,
+                    links.active_local_ids, links.archived_count
+             FROM issues i
+             JOIN project_statuses s ON s.id = i.status_id AND s.project_id = i.project_id
+             CROSS JOIN LATERAL (
+                SELECT COALESCE(array_agg(w.local_workspace_id) FILTER (WHERE NOT w.archived),
+                                ARRAY[]::uuid[]) AS active_local_ids,
+                       COUNT(*) FILTER (WHERE w.archived) AS archived_count
+                FROM workspaces w WHERE w.issue_id = i.id
+             ) AS links
+             WHERE i.project_id = $1 AND i.id = ANY($2)",
+        )
+        .bind(project_id)
+        .bind(issue_ids)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Lists the non-archived workspaces linked to an issue. Generic over the
     /// executor so it can run inside an existing transaction.
     pub async fn list_active_by_issue_id<'e, E>(
@@ -506,6 +533,21 @@ mod lifecycle_tests {
             result,
             [(archived, false), (linked, true), (empty, false)].into()
         );
+        let catalog: std::collections::HashMap<_, _> =
+            WorkspaceRepository::target_links_for_issues(&pool, project, &requested)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|issue| (issue.issue_id, issue))
+                .collect();
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog[&archived].status_name, "dOnE");
+        assert_eq!(catalog[&archived].archived_count, 1);
+        assert!(catalog[&archived].active_local_ids.is_empty());
+        assert_eq!(catalog[&linked].active_local_ids, vec![None]);
+        assert_eq!(catalog[&linked].status_name, "IN PROGRESS");
+        assert_eq!(catalog[&empty].archived_count, 0);
+        assert!(catalog[&empty].active_local_ids.is_empty());
         sqlx::query("UPDATE workspaces SET archived = false WHERE id = $1")
             .bind(workspace)
             .execute(&pool)

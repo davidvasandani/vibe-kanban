@@ -10,13 +10,13 @@ use api_types::{
     CreateOrganizationResponse, CreateWorkspaceRequest, DeleteResponse, DeleteWorkspaceRequest,
     GetInvitationResponse, GetOrganizationResponse, HandoffInitRequest, HandoffInitResponse,
     HandoffRedeemRequest, HandoffRedeemResponse, Issue, IssueAssignee, IssueComment,
-    IssueRelationship, IssueTag, ListAttachmentsResponse, ListInvitationsResponse,
-    ListIssueAssigneesResponse, ListIssueCommentsResponse, ListIssueRelationshipsResponse,
-    ListIssueTagsResponse, ListIssueWorkspacesResponse, ListIssuesResponse, ListMembersResponse,
-    ListOrganizationsResponse, ListProjectStatusesResponse, ListProjectsResponse,
-    ListPullRequestsResponse, ListTagsResponse, LocalLoginRequest, LocalLoginResponse,
-    MutationResponse, Organization, ProfileResponse, PullRequest,
-    ResolvedOrganizationEnvVarsResponse, RevokeInvitationRequest, SearchIssuesRequest,
+    IssueRelationship, IssueTag, IssueWorkspaceTargetCatalog, ListAttachmentsResponse,
+    ListInvitationsResponse, ListIssueAssigneesResponse, ListIssueCommentsResponse,
+    ListIssueRelationshipsResponse, ListIssueTagsResponse, ListIssueWorkspacesResponse,
+    ListIssuesResponse, ListMembersResponse, ListOrganizationsResponse,
+    ListProjectStatusesResponse, ListProjectsResponse, ListPullRequestsResponse, ListTagsResponse,
+    LocalLoginRequest, LocalLoginResponse, MutationResponse, Organization, ProfileResponse,
+    PullRequest, ResolvedOrganizationEnvVarsResponse, RevokeInvitationRequest, SearchIssuesRequest,
     SingleUserLoginResponse, Tag, TokenRefreshRequest, TokenRefreshResponse, UpdateIssueRequest,
     UpdateMemberRoleRequest, UpdateMemberRoleResponse, UpdateOrganizationRequest,
     UpdatePullRequestApiRequest, UpdateWorkspaceRequest, UpsertPullRequestRequest, Workspace,
@@ -843,6 +843,14 @@ impl RemoteClient {
         request: &ActiveIssueWorkspaceLinksRequest,
     ) -> Result<ActiveIssueWorkspaceLinksResponse, RemoteClientError> {
         self.post_authed("/v1/issues/active-workspace-links", Some(request))
+            .await
+    }
+
+    pub async fn issue_workspace_target_catalog(
+        &self,
+        request: &ActiveIssueWorkspaceLinksRequest,
+    ) -> Result<IssueWorkspaceTargetCatalog, RemoteClientError> {
+        self.post_authed("/v1/issues/workspace-target-catalog", Some(request))
             .await
     }
 

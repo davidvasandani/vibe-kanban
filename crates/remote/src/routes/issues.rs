@@ -2,9 +2,10 @@ use std::collections::HashSet;
 
 use api_types::{
     ActiveIssueWorkspaceLinksRequest, ActiveIssueWorkspaceLinksResponse, CreateIssueRequest,
-    DeleteResponse, Issue, ListIssuesQuery, ListIssuesResponse, MutationResponse,
-    NotificationPayload, NotificationType, PullRequestStatus, ResolveLowDiskIssueRequest,
-    ResolveLowDiskIssueResponse, SearchIssuesRequest, UpdateIssueRequest,
+    DeleteResponse, Issue, IssueWorkspaceTargetCatalog, ListIssuesQuery, ListIssuesResponse,
+    MutationResponse, NotificationPayload, NotificationType, PullRequestStatus,
+    ResolveLowDiskIssueRequest, ResolveLowDiskIssueResponse, SearchIssuesRequest,
+    UpdateIssueRequest,
 };
 use axum::{
     Json,
@@ -53,6 +54,10 @@ pub fn router() -> axum::Router<AppState> {
             "/issues/active-workspace-links",
             post(active_workspace_links),
         )
+        .route(
+            "/issues/workspace-target-catalog",
+            post(workspace_target_catalog),
+        )
         .route("/issues/low-disk", post(resolve_low_disk_issue))
         .route("/issues/bulk", post(bulk_update_issues))
 }
@@ -63,22 +68,11 @@ async fn active_workspace_links(
     Json(request): Json<ActiveIssueWorkspaceLinksRequest>,
 ) -> Result<Json<ActiveIssueWorkspaceLinksResponse>, ErrorResponse> {
     let ids = &request.issue_ids;
-    if ids.is_empty() || ids.len() > 256 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
-        return Err(ErrorResponse::new(
-            StatusCode::BAD_REQUEST,
-            "expected 1 to 256 distinct issue IDs",
-        ));
-    }
-    ensure_project_access(state.pool(), ctx.user.id, request.project_id).await?;
+    authorize_workspace_lookup(&state, &ctx, &request).await?;
     let links = WorkspaceRepository::active_links_for_issues(state.pool(), request.project_id, ids)
         .await
         .map_err(|error| db_error(error, "failed to check issue workspace links"))?;
-    if links.len() != ids.len() {
-        return Err(ErrorResponse::new(
-            StatusCode::CONFLICT,
-            "issue workspace scope changed",
-        ));
-    }
+    require_complete_workspace_lookup(links.len(), ids.len())?;
     Ok(Json(ActiveIssueWorkspaceLinksResponse {
         project_id: request.project_id,
         checked: links.iter().map(|(id, _)| *id).collect(),
@@ -87,6 +81,52 @@ async fn active_workspace_links(
             .filter_map(|(id, linked)| linked.then_some(id))
             .collect(),
     }))
+}
+
+async fn workspace_target_catalog(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
+    Json(request): Json<ActiveIssueWorkspaceLinksRequest>,
+) -> Result<Json<IssueWorkspaceTargetCatalog>, ErrorResponse> {
+    authorize_workspace_lookup(&state, &ctx, &request).await?;
+    let issues = WorkspaceRepository::target_links_for_issues(
+        state.pool(),
+        request.project_id,
+        &request.issue_ids,
+    )
+    .await
+    .map_err(|error| db_error(error, "failed to read workspace target catalog"))?;
+    require_complete_workspace_lookup(issues.len(), request.issue_ids.len())?;
+    Ok(Json(IssueWorkspaceTargetCatalog {
+        project_id: request.project_id,
+        issues,
+    }))
+}
+
+async fn authorize_workspace_lookup(
+    state: &AppState,
+    ctx: &RequestContext,
+    request: &ActiveIssueWorkspaceLinksRequest,
+) -> Result<(), ErrorResponse> {
+    let ids = &request.issue_ids;
+    if ids.is_empty() || ids.len() > 256 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(ErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "expected 1 to 256 distinct issue IDs",
+        ));
+    }
+    ensure_project_access(state.pool(), ctx.user.id, request.project_id).await?;
+    Ok(())
+}
+
+fn require_complete_workspace_lookup(found: usize, requested: usize) -> Result<(), ErrorResponse> {
+    if found != requested {
+        return Err(ErrorResponse::new(
+            StatusCode::CONFLICT,
+            "issue workspace scope changed",
+        ));
+    }
+    Ok(())
 }
 
 #[instrument(name = "issues.resolve_low_disk", skip(state, ctx, payload), fields(project_id = %payload.project_id, node_id = %payload.node_id, user_id = %ctx.user.id))]

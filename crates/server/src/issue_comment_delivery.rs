@@ -29,8 +29,8 @@ use std::{
 };
 
 use api_types::{
-    CreateIssueCommentRequest, IssueComment, ListIssueWorkspacesResponse,
-    Workspace as RemoteWorkspace,
+    ActiveIssueWorkspaceLinksRequest, CreateIssueCommentRequest, IssueComment,
+    ListIssueWorkspacesResponse, Workspace as RemoteWorkspace,
 };
 use chrono::{DateTime, Utc};
 use cluster_protocol::JobState;
@@ -104,6 +104,32 @@ pub struct IssueAgentTargets {
     pub default_session_id: Option<Uuid>,
     /// Why no session is eligible, when none is.
     pub unavailable_reason: Option<IssueCommentDeliveryReason>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IssueAgentTargetsBatch {
+    pub project_id: Uuid,
+    pub targets: Vec<IssueAgentTargets>,
+}
+
+fn agent_targets_report(
+    issue_id: Uuid,
+    issue_active: bool,
+    candidates: Vec<DeliveryTargetCandidate>,
+    unavailable_reason: Option<IssueCommentDeliveryReason>,
+) -> IssueAgentTargets {
+    let default_session_id = if unavailable_reason.is_some() {
+        None
+    } else {
+        default_reply_session(&to_session_candidates(&candidates))
+    };
+    IssueAgentTargets {
+        issue_id,
+        issue_active,
+        candidates,
+        default_session_id,
+        unavailable_reason,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -614,12 +640,38 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
     ) -> Result<ResolvedCandidates, DeliveryError> {
         let issue = self.backend.issue_info(issue_id).await?;
         let links = self.backend.issue_workspaces(issue_id).await?;
+        let local_ids: Vec<_> = links
+            .workspaces
+            .iter()
+            .map(|link| link.local_workspace_id)
+            .collect();
+        let (candidates, unavailable_reason) = self
+            .resolve_workspace_targets(issue.active, &local_ids, links.archived_count)
+            .await?;
+        Ok(ResolvedCandidates {
+            issue,
+            candidates,
+            unavailable_reason,
+        })
+    }
 
+    async fn resolve_workspace_targets(
+        &self,
+        issue_active: bool,
+        local_ids: &[Option<Uuid>],
+        archived_count: i64,
+    ) -> Result<
+        (
+            Vec<DeliveryTargetCandidate>,
+            Option<IssueCommentDeliveryReason>,
+        ),
+        sqlx::Error,
+    > {
         let mut candidates = Vec::new();
         let mut local_archived = 0usize;
         let mut other_host = 0usize;
-        for link in &links.workspaces {
-            let Some(local_id) = link.local_workspace_id else {
+        for &local_id in local_ids {
+            let Some(local_id) = local_id else {
                 other_host += 1;
                 continue;
             };
@@ -649,13 +701,13 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             }
         }
 
-        let unavailable_reason = if !issue.active {
+        let unavailable_reason = if !issue_active {
             Some(IssueCommentDeliveryReason::IssueTerminal)
         } else if !candidates.is_empty() {
             None
-        } else if links.workspaces.is_empty() && links.archived_count == 0 {
+        } else if local_ids.is_empty() && archived_count == 0 {
             Some(IssueCommentDeliveryReason::NoLinkedWorkspace)
-        } else if local_archived > 0 || (links.workspaces.is_empty() && links.archived_count > 0) {
+        } else if local_archived > 0 || (local_ids.is_empty() && archived_count > 0) {
             Some(IssueCommentDeliveryReason::WorkspaceArchived)
         } else if other_host > 0 {
             Some(IssueCommentDeliveryReason::WorkspaceOtherHost)
@@ -663,28 +715,18 @@ impl<B: DeliveryBackend> IssueCommentDispatcher<B> {
             Some(IssueCommentDeliveryReason::NoSessions)
         };
 
-        Ok(ResolvedCandidates {
-            issue,
-            candidates,
-            unavailable_reason,
-        })
+        Ok((candidates, unavailable_reason))
     }
 
     /// `GET /api/issues/{issue_id}/agent-targets`.
     pub async fn agent_targets(&self, issue_id: Uuid) -> Result<IssueAgentTargets, DeliveryError> {
         let resolved = self.resolve_candidates(issue_id).await?;
-        let default_session_id = if resolved.unavailable_reason.is_some() {
-            None
-        } else {
-            default_reply_session(&to_session_candidates(&resolved.candidates))
-        };
-        Ok(IssueAgentTargets {
+        Ok(agent_targets_report(
             issue_id,
-            issue_active: resolved.issue.active,
-            candidates: resolved.candidates,
-            default_session_id,
-            unavailable_reason: resolved.unavailable_reason,
-        })
+            resolved.issue.active,
+            resolved.candidates,
+            resolved.unavailable_reason,
+        ))
     }
 
     /// The session of the agent posting a comment: the one given, else the
@@ -2257,6 +2299,60 @@ fn join_comments(
 // ── Lifecycle ───────────────────────────────────────────────────────────
 
 pub type Dispatcher = IssueCommentDispatcher<DeploymentBackend>;
+
+impl IssueCommentDispatcher<DeploymentBackend> {
+    /// Resolve current local sessions after one project-scoped remote read.
+    pub async fn batch_agent_targets(
+        &self,
+        request: ActiveIssueWorkspaceLinksRequest,
+    ) -> Result<IssueAgentTargetsBatch, DeliveryError> {
+        let catalog = self
+            .backend
+            .client()?
+            .issue_workspace_target_catalog(&request)
+            .await?;
+        let requested: HashSet<_> = request.issue_ids.iter().copied().collect();
+        if catalog.project_id != request.project_id
+            || catalog.issues.len() != request.issue_ids.len()
+            || catalog
+                .issues
+                .iter()
+                .map(|issue| issue.issue_id)
+                .collect::<HashSet<_>>()
+                != requested
+        {
+            return Err(RemoteClientError::Http {
+                status: 409,
+                body: "issue workspace catalog scope changed".into(),
+            }
+            .into());
+        }
+        let targets = stream::iter(catalog.issues)
+            .map(|issue| async move {
+                let active = is_active_status_name(&issue.status_name);
+                let (candidates, reason) = self
+                    .resolve_workspace_targets(
+                        active,
+                        &issue.active_local_ids,
+                        issue.archived_count,
+                    )
+                    .await?;
+                Ok::<_, sqlx::Error>(agent_targets_report(
+                    issue.issue_id,
+                    active,
+                    candidates,
+                    reason,
+                ))
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        Ok(IssueAgentTargetsBatch {
+            project_id: catalog.project_id,
+            targets,
+        })
+    }
+}
 
 static DISPATCHER: std::sync::OnceLock<Arc<Dispatcher>> = std::sync::OnceLock::new();
 
