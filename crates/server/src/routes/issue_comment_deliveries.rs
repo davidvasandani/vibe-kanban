@@ -17,14 +17,15 @@ use crate::{
     error::ApiError,
     issue_comment_delivery::{
         CreateIssueCommentResult, CreateIssueCommentWithIntent, IssueAgentTargets,
-        IssueCommentsWithDelivery, RequestIssueCommentDelivery, WorkspaceIssueComments, dispatcher,
-        issue_url,
+        IssueAgentTargetsBatch, IssueCommentsWithDelivery, RequestIssueCommentDelivery,
+        WorkspaceIssueComments, dispatcher, issue_url,
     },
 };
 
 pub fn router() -> Router<DeploymentImpl> {
     Router::new()
         .route("/issues/{issue_id}/agent-targets", get(get_agent_targets))
+        .route("/issue-agent-targets/batch", post(batch_agent_targets))
         .route("/issues/{issue_id}/comments", get(get_issue_comments))
         .route(
             "/issues/{issue_id}/comment-deliveries",
@@ -55,6 +56,14 @@ async fn get_agent_targets(
     Path(issue_id): Path<Uuid>,
 ) -> Result<ResponseJson<ApiResponse<IssueAgentTargets>>, ApiError> {
     let targets = dispatcher(&deployment).agent_targets(issue_id).await?;
+    Ok(ResponseJson(ApiResponse::success(targets)))
+}
+
+async fn batch_agent_targets(
+    State(deployment): State<DeploymentImpl>,
+    Json(request): Json<api_types::ActiveIssueWorkspaceLinksRequest>,
+) -> Result<ResponseJson<ApiResponse<IssueAgentTargetsBatch>>, ApiError> {
+    let targets = dispatcher(&deployment).batch_agent_targets(request).await?;
     Ok(ResponseJson(ApiResponse::success(targets)))
 }
 

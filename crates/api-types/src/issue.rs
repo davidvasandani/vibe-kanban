@@ -241,3 +241,17 @@ pub struct ActiveIssueWorkspaceLinksResponse {
     pub checked: Vec<Uuid>,
     pub linked: Vec<Uuid>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct IssueWorkspaceTargetLinks {
+    pub issue_id: Uuid,
+    pub status_name: String,
+    pub active_local_ids: Vec<Option<Uuid>>,
+    pub archived_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueWorkspaceTargetCatalog {
+    pub project_id: Uuid,
+    pub issues: Vec<IssueWorkspaceTargetLinks>,
+}
