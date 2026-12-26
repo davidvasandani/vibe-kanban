@@ -228,3 +228,16 @@ pub struct ListIssuesResponse {
     pub limit: usize,
     pub offset: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveIssueWorkspaceLinksRequest {
+    pub project_id: Uuid,
+    pub issue_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveIssueWorkspaceLinksResponse {
+    pub project_id: Uuid,
+    pub checked: Vec<Uuid>,
+    pub linked: Vec<Uuid>,
+}

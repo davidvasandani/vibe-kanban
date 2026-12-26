@@ -237,6 +237,26 @@ impl WorkspaceRepository {
         Ok(count)
     }
 
+    /// Checks the same active links as the per-issue workspace lookup.
+    /// Scope by the issue's project so a moved issue is never reported as empty.
+    pub async fn active_links_for_issues(
+        pool: &PgPool,
+        project_id: Uuid,
+        issue_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, bool)>, WorkspaceError> {
+        let links = sqlx::query_as(
+            "SELECT i.id, EXISTS (
+                SELECT 1 FROM workspaces w WHERE w.issue_id = i.id AND NOT w.archived
+             )
+             FROM issues i WHERE i.project_id = $1 AND i.id = ANY($2)",
+        )
+        .bind(project_id)
+        .bind(issue_ids)
+        .fetch_all(pool)
+        .await?;
+        Ok(links)
+    }
+
     /// Lists the non-archived workspaces linked to an issue. Generic over the
     /// executor so it can run inside an existing transaction.
     pub async fn list_active_by_issue_id<'e, E>(
@@ -443,6 +463,60 @@ mod lifecycle_tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn active_link_lookup_distinguishes_empty_archived_and_moved_issues(pool: PgPool) {
+        let (workspace, archived, _, progress) = fixture(&pool).await;
+        let project: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+            .bind(archived)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let linked = Uuid::new_v4();
+        let empty = Uuid::new_v4();
+        let moved = Uuid::new_v4();
+        let other_project = Uuid::new_v4();
+        sqlx::query("INSERT INTO issues (id, project_id, status_id) VALUES ($1,$4,$6), ($2,$4,$6), ($3,$5,$6)")
+            .bind(linked).bind(empty).bind(moved).bind(project).bind(other_project).bind(progress)
+            .execute(&pool).await.unwrap();
+        // An issue lookup follows active links by issue ID, even when a link
+        // was originally created in another project or lacks a local ID.
+        sqlx::query(
+            "INSERT INTO workspaces (id, project_id, owner_user_id, issue_id, archived)
+                     VALUES ($1,$2,$3,$4,false), ($5,$2,$3,$6,false)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(other_project)
+        .bind(Uuid::new_v4())
+        .bind(linked)
+        .bind(Uuid::new_v4())
+        .bind(moved)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let requested = [archived, linked, empty, moved, Uuid::new_v4()];
+        let result: std::collections::HashMap<_, _> =
+            WorkspaceRepository::active_links_for_issues(&pool, project, &requested)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            result,
+            [(archived, false), (linked, true), (empty, false)].into()
+        );
+        sqlx::query("UPDATE workspaces SET archived = false WHERE id = $1")
+            .bind(workspace)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            WorkspaceRepository::active_links_for_issues(&pool, project, &[archived])
+                .await
+                .unwrap(),
+            vec![(archived, true)]
+        );
     }
 
     async fn update(
