@@ -1,7 +1,7 @@
 use api_types::{
-    CreateIssueRequest, Issue, ListIssuesQuery, ListIssuesResponse, MutationResponse,
-    ResolveLowDiskIssueRequest, ResolveLowDiskIssueResponse, SearchIssuesRequest,
-    UpdateIssueRequest,
+    ActiveIssueWorkspaceLinksRequest, ActiveIssueWorkspaceLinksResponse, CreateIssueRequest, Issue,
+    ListIssuesQuery, ListIssuesResponse, MutationResponse, ResolveLowDiskIssueRequest,
+    ResolveLowDiskIssueResponse, SearchIssuesRequest, UpdateIssueRequest,
 };
 use axum::{
     Router,
@@ -19,6 +19,10 @@ pub(super) fn router() -> Router<DeploymentImpl> {
     Router::new()
         .route("/issues", get(list_issues).post(create_issue))
         .route("/issues/search", post(search_issues))
+        .route(
+            "/issues/active-workspace-links",
+            post(active_workspace_links),
+        )
         .route("/issues/low-disk", post(resolve_low_disk_issue))
         .route(
             "/issues/{issue_id}",
@@ -111,6 +115,15 @@ async fn search_issues(
 ) -> Result<ResponseJson<ApiResponse<ListIssuesResponse>>, ApiError> {
     let client = deployment.remote_client()?;
     let response = client.search_issues(&request).await?;
+    Ok(ResponseJson(ApiResponse::success(response)))
+}
+
+async fn active_workspace_links(
+    State(deployment): State<DeploymentImpl>,
+    Json(request): Json<ActiveIssueWorkspaceLinksRequest>,
+) -> Result<ResponseJson<ApiResponse<ActiveIssueWorkspaceLinksResponse>>, ApiError> {
+    let client = deployment.remote_client()?;
+    let response = client.active_issue_workspace_links(&request).await?;
     Ok(ResponseJson(ApiResponse::success(response)))
 }
 

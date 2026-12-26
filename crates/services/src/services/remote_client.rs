@@ -3,13 +3,14 @@
 use std::time::Duration;
 
 use api_types::{
-    AcceptInvitationResponse, AuthMethodsResponse, CreateInvitationRequest,
-    CreateInvitationResponse, CreateIssueAssigneeRequest, CreateIssueCommentRequest,
-    CreateIssueRelationshipRequest, CreateIssueRequest, CreateIssueTagRequest,
-    CreateOrganizationRequest, CreateOrganizationResponse, CreateWorkspaceRequest, DeleteResponse,
-    DeleteWorkspaceRequest, GetInvitationResponse, GetOrganizationResponse, HandoffInitRequest,
-    HandoffInitResponse, HandoffRedeemRequest, HandoffRedeemResponse, Issue, IssueAssignee,
-    IssueComment, IssueRelationship, IssueTag, ListAttachmentsResponse, ListInvitationsResponse,
+    AcceptInvitationResponse, ActiveIssueWorkspaceLinksRequest, ActiveIssueWorkspaceLinksResponse,
+    AuthMethodsResponse, CreateInvitationRequest, CreateInvitationResponse,
+    CreateIssueAssigneeRequest, CreateIssueCommentRequest, CreateIssueRelationshipRequest,
+    CreateIssueRequest, CreateIssueTagRequest, CreateOrganizationRequest,
+    CreateOrganizationResponse, CreateWorkspaceRequest, DeleteResponse, DeleteWorkspaceRequest,
+    GetInvitationResponse, GetOrganizationResponse, HandoffInitRequest, HandoffInitResponse,
+    HandoffRedeemRequest, HandoffRedeemResponse, Issue, IssueAssignee, IssueComment,
+    IssueRelationship, IssueTag, ListAttachmentsResponse, ListInvitationsResponse,
     ListIssueAssigneesResponse, ListIssueCommentsResponse, ListIssueRelationshipsResponse,
     ListIssueTagsResponse, ListIssueWorkspacesResponse, ListIssuesResponse, ListMembersResponse,
     ListOrganizationsResponse, ListProjectStatusesResponse, ListProjectsResponse,
@@ -835,6 +836,14 @@ impl RemoteClient {
         request: &SearchIssuesRequest,
     ) -> Result<ListIssuesResponse, RemoteClientError> {
         self.post_authed("/v1/issues/search", Some(request)).await
+    }
+
+    pub async fn active_issue_workspace_links(
+        &self,
+        request: &ActiveIssueWorkspaceLinksRequest,
+    ) -> Result<ActiveIssueWorkspaceLinksResponse, RemoteClientError> {
+        self.post_authed("/v1/issues/active-workspace-links", Some(request))
+            .await
     }
 
     /// Gets a single issue by ID.

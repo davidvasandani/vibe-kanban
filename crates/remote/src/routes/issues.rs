@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use api_types::{
-    CreateIssueRequest, DeleteResponse, Issue, ListIssuesQuery, ListIssuesResponse,
-    MutationResponse, NotificationPayload, NotificationType, PullRequestStatus,
-    ResolveLowDiskIssueRequest, ResolveLowDiskIssueResponse, SearchIssuesRequest,
-    UpdateIssueRequest,
+    ActiveIssueWorkspaceLinksRequest, ActiveIssueWorkspaceLinksResponse, CreateIssueRequest,
+    DeleteResponse, Issue, ListIssuesQuery, ListIssuesResponse, MutationResponse,
+    NotificationPayload, NotificationType, PullRequestStatus, ResolveLowDiskIssueRequest,
+    ResolveLowDiskIssueResponse, SearchIssuesRequest, UpdateIssueRequest,
 };
 use axum::{
     Json,
@@ -47,8 +49,44 @@ pub fn router() -> axum::Router<AppState> {
     mutation()
         .router()
         .route("/issues/search", post(search_issues))
+        .route(
+            "/issues/active-workspace-links",
+            post(active_workspace_links),
+        )
         .route("/issues/low-disk", post(resolve_low_disk_issue))
         .route("/issues/bulk", post(bulk_update_issues))
+}
+
+async fn active_workspace_links(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
+    Json(request): Json<ActiveIssueWorkspaceLinksRequest>,
+) -> Result<Json<ActiveIssueWorkspaceLinksResponse>, ErrorResponse> {
+    let ids = &request.issue_ids;
+    if ids.is_empty() || ids.len() > 256 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(ErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "expected 1 to 256 distinct issue IDs",
+        ));
+    }
+    ensure_project_access(state.pool(), ctx.user.id, request.project_id).await?;
+    let links = WorkspaceRepository::active_links_for_issues(state.pool(), request.project_id, ids)
+        .await
+        .map_err(|error| db_error(error, "failed to check issue workspace links"))?;
+    if links.len() != ids.len() {
+        return Err(ErrorResponse::new(
+            StatusCode::CONFLICT,
+            "issue workspace scope changed",
+        ));
+    }
+    Ok(Json(ActiveIssueWorkspaceLinksResponse {
+        project_id: request.project_id,
+        checked: links.iter().map(|(id, _)| *id).collect(),
+        linked: links
+            .into_iter()
+            .filter_map(|(id, linked)| linked.then_some(id))
+            .collect(),
+    }))
 }
 
 #[instrument(name = "issues.resolve_low_disk", skip(state, ctx, payload), fields(project_id = %payload.project_id, node_id = %payload.node_id, user_id = %ctx.user.id))]
