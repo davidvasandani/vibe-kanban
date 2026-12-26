@@ -213,6 +213,13 @@ const initialData = (): WorkspacesState => ({
   summary_stats: {},
 });
 
+function onlyStatsChanged(previous: WorkspacesState, next: WorkspacesState) {
+  return (
+    previous.workspaces === next.workspaces &&
+    previous.stats_epoch === next.stats_epoch
+  );
+}
+
 function useWorkspaceList(archived: boolean, hostId: string | null) {
   // No limit: keep backfill working when a workspace changes lists.
   const apiBasePath = hostId ? `/api/host/${hostId}` : '/api';
@@ -220,7 +227,8 @@ function useWorkspaceList(archived: boolean, hostId: string | null) {
   const stream = useJsonPatchWsStream<WorkspacesState>(
     endpoint,
     true,
-    initialData
+    initialData,
+    { deferWhileHidden: onlyStatsChanged }
   );
   const { data } = stream;
   const epoch = data?.stats_epoch;
