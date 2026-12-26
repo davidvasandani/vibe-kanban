@@ -136,7 +136,29 @@ reads terminate on their own).
   apart. Check the DOM instead: only `ConversationList`'s spinner sits inside
   the `w-chat` conversation wrapper.
 
+## Background tabs and paused frames
+
+A hidden tab may keep receiving socket events without drawing a frame.
+In `streamJsonPatchEntries`, keep one pending operation per path. Delete
+and reinsert on overwrite to preserve the order of *last* writes in the
+batch. This is the existing log-entry contract. General JSON Patch streams
+can depend on intermediate operations, so keep applying those in order.
+Drain log entries synchronously on finish and discard pending work on error
+or disposal.
+
+`useWorkspaces` continues to receive the shared stream. Its subscription
+can skip waking React for count-only changes while the document is hidden.
+Immer preserves the workspace map reference across these updates. A new
+map, coordinator epoch or connection state must still reach the view.
+Visibility restoration reads the latest snapshot without a new handshake.
+
+For a retention comparison, confirm `document.visibilityState` is actually
+`hidden` before sending data. Browser automation may keep both tabs visible.
+Sample JS heap after garbage collection before and after repeated writes to
+one path. Check that activating the tab shows the last revision exactly once.
+
 ## Contributed by
 
 - vk/5f70-not-loading-chat
 - vk/45a2-make-workspace-c
+- vk/a6c9-twenty-resource
